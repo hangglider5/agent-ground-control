@@ -1,0 +1,113 @@
+import Darwin
+import Foundation
+import XCTest
+
+@testable import SystemSupport
+
+final class CommandRunnerTests: XCTestCase {
+    func testCommandRunnerPassesArgumentsWithoutShellExpansion() async throws {
+        let literal = "$(printf shell-was-used)"
+        let result = try await CommandRunner().run(
+            CommandRequest(
+                executable: "/usr/bin/printf",
+                arguments: ["%s", literal],
+                environment: [:],
+                timeout: .seconds(1),
+                maximumOutputBytes: 1_024
+            ))
+
+        XCTAssertEqual(String(decoding: result.stdout, as: UTF8.self), literal)
+        XCTAssertEqual(result.stderr, Data())
+    }
+
+    func testCommandRunnerTerminatesAfterDeadline() async throws {
+        let started = Date()
+
+        do {
+            _ = try await CommandRunner().run(
+                CommandRequest(
+                    executable: "/bin/sleep",
+                    arguments: ["5"],
+                    environment: [:],
+                    timeout: .milliseconds(50),
+                    maximumOutputBytes: 1_024
+                ))
+            XCTFail("Expected timeout")
+        } catch CommandRunnerError.timedOut {
+            XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+        }
+    }
+
+    func testCommandRunnerRejectsOutputBeyondPerStreamLimit() async throws {
+        do {
+            _ = try await CommandRunner().run(
+                CommandRequest(
+                    executable: "/usr/bin/printf",
+                    arguments: ["%064d", 0.description],
+                    environment: [:],
+                    timeout: .seconds(1),
+                    maximumOutputBytes: 16
+                ))
+            XCTFail("Expected output limit error")
+        } catch CommandRunnerError.outputLimitExceeded {
+        }
+    }
+
+    func testCommandRunnerReportsNonzeroExit() async throws {
+        do {
+            _ = try await CommandRunner().run(
+                CommandRequest(
+                    executable: "/usr/bin/false",
+                    arguments: [],
+                    environment: [:],
+                    timeout: .seconds(1),
+                    maximumOutputBytes: 1_024
+                ))
+            XCTFail("Expected nonzero exit")
+        } catch CommandRunnerError.nonZeroExit(let code) {
+            XCTAssertEqual(code, 1)
+        }
+    }
+
+    func testTestClockAdvanceResumesSleepWithoutWallClockDelay() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let sleeper = Task {
+            try await clock.sleep(for: .seconds(5))
+            return true
+        }
+
+        await Task.yield()
+        clock.advance(by: .seconds(5))
+
+        let resumed = try await sleeper.value
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(clock.now, Date(timeIntervalSince1970: 105))
+    }
+
+    func testPathsCreatePrivateRuntimeDirectoryAndRejectLongSocketPath() throws {
+        let base = URL(
+            fileURLWithPath: "/tmp/agc-path-\(UUID().uuidString.prefix(8))",
+            isDirectory: true
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let paths = try GroundControlPaths(
+            databaseURL: base.appendingPathComponent("ground-control.sqlite3"),
+            runtimeDirectoryURL: base.appendingPathComponent("runtime", isDirectory: true),
+            socketURL: base.appendingPathComponent("runtime/agentd.sock"),
+            demoRegistryURL: base.appendingPathComponent("demo/registry.json")
+        )
+        let attributes = try FileManager.default.attributesOfItem(
+            atPath: paths.runtimeDirectoryURL.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+
+        let longName = String(repeating: "x", count: MemoryLayout<sockaddr_un>.size)
+        XCTAssertThrowsError(
+            try GroundControlPaths(
+                databaseURL: base.appendingPathComponent("db"),
+                runtimeDirectoryURL: base.appendingPathComponent("other", isDirectory: true),
+                socketURL: base.appendingPathComponent(longName),
+                demoRegistryURL: base.appendingPathComponent("registry")
+            ))
+    }
+}
