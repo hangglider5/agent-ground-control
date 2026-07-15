@@ -38,6 +38,51 @@ final class CommandRunnerTests: XCTestCase {
         }
     }
 
+    func testCommandRunnerTimeoutDoesNotWaitForChildIgnoringSIGTERM() async throws {
+        let started = Date()
+
+        do {
+            _ = try await CommandRunner().run(
+                CommandRequest(
+                    executable: "/usr/bin/python3",
+                    arguments: [
+                        "-c",
+                        "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(1)",
+                    ],
+                    environment: [:],
+                    timeout: .milliseconds(150),
+                    maximumOutputBytes: 1_024
+                ))
+            XCTFail("Expected timeout")
+        } catch CommandRunnerError.timedOut {
+            XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
+        }
+
+        try await ContinuousClock().sleep(for: .seconds(1))
+    }
+
+    func testCommandRunnerTimeoutDoesNotWaitForDescendantHoldingPipeWriter() async throws {
+        let started = Date()
+        let script =
+            "import subprocess,sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1)'])"
+
+        do {
+            _ = try await CommandRunner().run(
+                CommandRequest(
+                    executable: "/usr/bin/python3",
+                    arguments: ["-c", script],
+                    environment: [:],
+                    timeout: .milliseconds(150),
+                    maximumOutputBytes: 1_024
+                ))
+            XCTFail("Expected timeout")
+        } catch CommandRunnerError.timedOut {
+            XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
+        }
+
+        try await ContinuousClock().sleep(for: .seconds(1))
+    }
+
     func testCommandRunnerRejectsOutputBeyondPerStreamLimit() async throws {
         do {
             _ = try await CommandRunner().run(

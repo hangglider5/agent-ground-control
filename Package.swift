@@ -20,7 +20,7 @@ let package = Package(
         .testTarget(name: "GroundControlModelTests", dependencies: ["GroundControlModel"]),
         .testTarget(
             name: "RuntimeObserverTests",
-            dependencies: ["RuntimeObserver", "SystemSupport", "GroundControlModel"]
+            dependencies: ["RuntimeObserver", "SystemSupport", "GroundControlModel", "DemoLab"]
         ),
     ],
     swiftLanguageModes: [.v6]

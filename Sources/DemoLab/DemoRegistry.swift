@@ -143,7 +143,7 @@ public enum DemoProcessIdentity {
         return actual == expected
     }
 
-    private static func read(pid: pid_t) throws -> ProcessIdentity {
+    static func read(pid: pid_t) throws -> ProcessIdentity {
         var bsdInfo = proc_bsdinfo()
         let expectedSize = MemoryLayout<proc_bsdinfo>.size
         let bytesRead = withUnsafeMutablePointer(to: &bsdInfo) { pointer in

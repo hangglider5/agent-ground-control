@@ -7,15 +7,42 @@ import SystemSupport
 public enum DemoControllerError: Error, Equatable {
     case fixtureUnavailable
     case fixtureRegistrationTimedOut
+    case fixtureTerminationTimedOut
     case portAllocationFailed
+    case rollbackFailed
+}
+
+struct DemoFixtureLaunchRequest: Sendable {
+    let mode: String
+    let runID: RunID
+    let registryURL: URL
+    let port: UInt16?
+    let arguments: [String]
+    let workingDirectory: URL?
+}
+
+protocol DemoFixtureLaunching: Sendable {
+    func launch(_ request: DemoFixtureLaunchRequest) throws -> ProcessIdentity
+}
+
+protocol DemoProcessControlling: Sendable {
+    func terminateIfMatching(_ identity: ProcessIdentity)
+    func isRunningAndMatching(_ identity: ProcessIdentity) -> Bool
+}
+
+protocol DemoPortAllocating: Sendable {
+    func allocate() async throws -> UInt16
 }
 
 public actor DemoController {
     private let paths: GroundControlPaths
-    private let fixtureExecutableURL: URL
+    private let fixtureLauncher: any DemoFixtureLaunching
+    private let processController: any DemoProcessControlling
+    private let portAllocator: any DemoPortAllocating
     private let runner: any CommandRunning
     private let clock: any Clock
     private var createdDemoDirectory = false
+    private var launchedIdentities: Set<ProcessIdentity> = []
 
     public init(
         paths: GroundControlPaths,
@@ -23,12 +50,33 @@ public actor DemoController {
         runner: any CommandRunning = CommandRunner(),
         clock: any Clock = SystemClock()
     ) {
-        self.paths = paths
-        self.fixtureExecutableURL =
+        let executableURL =
             fixtureExecutableURL
             ?? URL(fileURLWithPath: CommandLine.arguments[0])
             .deletingLastPathComponent()
             .appendingPathComponent("agent-fixture")
+        self.init(
+            paths: paths,
+            fixtureLauncher: ProcessDemoFixtureLauncher(executableURL: executableURL),
+            processController: DarwinDemoProcessController(),
+            portAllocator: NWDemoPortAllocator(),
+            runner: runner,
+            clock: clock
+        )
+    }
+
+    init(
+        paths: GroundControlPaths,
+        fixtureLauncher: any DemoFixtureLaunching,
+        processController: any DemoProcessControlling,
+        portAllocator: any DemoPortAllocating,
+        runner: any CommandRunning,
+        clock: any Clock
+    ) {
+        self.paths = paths
+        self.fixtureLauncher = fixtureLauncher
+        self.processController = processController
+        self.portAllocator = portAllocator
         self.runner = runner
         self.clock = clock
     }
@@ -36,9 +84,6 @@ public actor DemoController {
     @discardableResult
     public func start(_ scenario: DemoScenarioID) async throws -> DemoRegistry {
         try await stop()
-        guard FileManager.default.isExecutableFile(atPath: fixtureExecutableURL.path) else {
-            throw DemoControllerError.fixtureUnavailable
-        }
 
         let demoDirectory = paths.demoDirectoryURL
         createdDemoDirectory = !FileManager.default.fileExists(atPath: demoDirectory.path)
@@ -48,54 +93,104 @@ public actor DemoController {
             attributes: [.posixPermissions: 0o700]
         )
 
+        do {
+            return try await startScenario(scenario)
+        } catch {
+            do {
+                try await stop()
+            } catch {
+                throw DemoControllerError.rollbackFailed
+            }
+            throw error
+        }
+    }
+
+    public func stop() async throws {
+        let store = DemoRegistryStore(url: paths.demoRegistryURL)
+        let registry =
+            FileManager.default.fileExists(atPath: paths.demoRegistryURL.path)
+            ? ((try? store.read()) ?? DemoRegistry()) : DemoRegistry()
+        let identities = Set(registry.runs.flatMap(\.fixtureProcessIdentities))
+            .union(launchedIdentities)
+        for identity in identities {
+            processController.terminateIfMatching(identity)
+        }
+
+        let deadline = clock.now.addingTimeInterval(3)
+        while clock.now < deadline,
+            identities.contains(where: processController.isRunningAndMatching)
+        {
+            try await clock.sleep(for: .milliseconds(25))
+        }
+        guard !identities.contains(where: processController.isRunningAndMatching) else {
+            throw DemoControllerError.fixtureTerminationTimedOut
+        }
+
+        launchedIdentities.removeAll()
+        if createdDemoDirectory,
+            FileManager.default.fileExists(atPath: paths.demoDirectoryURL.path)
+        {
+            try FileManager.default.removeItem(at: paths.demoDirectoryURL)
+        }
+        createdDemoDirectory = false
+    }
+
+    public func status() throws -> DemoRegistry {
+        try DemoRegistryStore(url: paths.demoRegistryURL).read()
+    }
+
+    private func startScenario(_ scenario: DemoScenarioID) async throws -> DemoRegistry {
         let store = DemoRegistryStore(url: paths.demoRegistryURL)
         let nonce = UUID().uuidString.lowercased()
         let expectedIdentityCount: Int
-        let registry: DemoRegistry
 
         switch scenario {
         case .orphanBrowser:
-            let port = try await allocateLoopbackPort()
+            let port = try await portAllocator.allocate()
             let runID = RunID("demo:orphanBrowser:\(nonce)")
-            registry = DemoRegistry(runs: [
-                DemoRegistryRun(
-                    runID: runID,
-                    ports: [port],
-                    intendedLifecycle: .ended
-                )
-            ])
-            try store.write(registry)
-            try spawn(
+            try store.write(
+                DemoRegistry(runs: [
+                    DemoRegistryRun(
+                        runID: runID,
+                        ports: [port],
+                        intendedLifecycle: .ended
+                    )
+                ]))
+            try launch(
                 mode: "root",
                 runID: runID,
+                port: port,
                 arguments: ["--child-port", "\(port)", "--exit-after", "1"]
             )
             expectedIdentityCount = 2
 
         case .portConflict:
-            let port = try await allocateLoopbackPort()
+            let port = try await portAllocator.allocate()
             let firstRun = RunID("demo:portConflict:first:\(nonce)")
             let secondRun = RunID("demo:portConflict:second:\(nonce)")
-            registry = DemoRegistry(runs: [
-                DemoRegistryRun(runID: firstRun, ports: [port], intendedLifecycle: .live),
-                DemoRegistryRun(runID: secondRun, ports: [port], intendedLifecycle: .live),
-            ])
-            try store.write(registry)
-            try spawn(
+            try store.write(
+                DemoRegistry(runs: [
+                    DemoRegistryRun(runID: firstRun, ports: [port], intendedLifecycle: .live),
+                    DemoRegistryRun(runID: secondRun, ports: [port], intendedLifecycle: .live),
+                ]))
+            try launch(
                 mode: "listener",
                 runID: firstRun,
+                port: port,
                 arguments: ["--listen", "\(port)", "--reuse-port"]
             )
-            try spawn(
+            try launch(
                 mode: "listener",
                 runID: secondRun,
+                port: port,
                 arguments: ["--listen", "\(port)", "--reuse-port"]
             )
             expectedIdentityCount = 2
 
         case .dirtyWorktree:
-            let port = try await allocateLoopbackPort()
-            let worktree = demoDirectory.appendingPathComponent("dirty-worktree", isDirectory: true)
+            let port = try await portAllocator.allocate()
+            let worktree = paths.demoDirectoryURL.appendingPathComponent(
+                "dirty-worktree", isDirectory: true)
             try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: true)
             _ = try await runner.run(
                 CommandRequest(
@@ -109,95 +204,68 @@ public actor DemoController {
                 to: worktree.appendingPathComponent("untracked-demo.txt")
             )
             let runID = RunID("demo:dirtyWorktree:\(nonce)")
-            registry = DemoRegistry(runs: [
-                DemoRegistryRun(
-                    runID: runID,
-                    ports: [port],
-                    worktreePaths: [worktree.path],
-                    intendedLifecycle: .ended
-                )
-            ])
-            try store.write(registry)
-            try spawn(
+            try store.write(
+                DemoRegistry(runs: [
+                    DemoRegistryRun(
+                        runID: runID,
+                        ports: [port],
+                        worktreePaths: [worktree.path],
+                        intendedLifecycle: .ended
+                    )
+                ]))
+            try launch(
                 mode: "root",
                 runID: runID,
+                port: port,
                 arguments: ["--child-port", "\(port)", "--exit-after", "1"],
                 workingDirectory: worktree
             )
             expectedIdentityCount = 2
 
         case .adapterTimeout:
-            let port = try await allocateLoopbackPort()
+            let port = try await portAllocator.allocate()
             let runID = RunID("demo:adapterTimeout:\(nonce)")
-            registry = DemoRegistry(runs: [
-                DemoRegistryRun(runID: runID, ports: [port], intendedLifecycle: .live)
-            ])
-            try store.write(registry)
-            try spawn(mode: "root", runID: runID, arguments: ["--child-port", "\(port)"])
+            try store.write(
+                DemoRegistry(runs: [
+                    DemoRegistryRun(runID: runID, ports: [port], intendedLifecycle: .live)
+                ]))
+            try launch(
+                mode: "root",
+                runID: runID,
+                port: port,
+                arguments: ["--child-port", "\(port)"]
+            )
             expectedIdentityCount = 2
         }
 
         return try await waitForRegistrations(count: expectedIdentityCount, store: store)
     }
 
-    public func stop() async throws {
-        let store = DemoRegistryStore(url: paths.demoRegistryURL)
-        let registry =
-            FileManager.default.fileExists(atPath: paths.demoRegistryURL.path)
-            ? ((try? store.read()) ?? DemoRegistry()) : DemoRegistry()
-        let identities = registry.runs.flatMap(\.fixtureProcessIdentities)
-        for identity in identities where DemoProcessIdentity.stillMatches(identity) {
-            _ = kill(identity.pid, SIGTERM)
-        }
-
-        let deadline = clock.now.addingTimeInterval(3)
-        while clock.now < deadline,
-            identities.contains(where: DemoProcessIdentity.stillMatches)
-        {
-            try await clock.sleep(for: .milliseconds(25))
-        }
-
-        if createdDemoDirectory,
-            FileManager.default.fileExists(atPath: paths.demoDirectoryURL.path)
-        {
-            try FileManager.default.removeItem(at: paths.demoDirectoryURL)
-        }
-        createdDemoDirectory = false
-    }
-
-    public func status() throws -> DemoRegistry {
-        try DemoRegistryStore(url: paths.demoRegistryURL).read()
-    }
-
-    private func spawn(
+    private func launch(
         mode: String,
         runID: RunID,
+        port: UInt16,
         arguments: [String],
         workingDirectory: URL? = nil
     ) throws {
-        let process = Process()
-        process.executableURL = fixtureExecutableURL
-        process.arguments =
-            [
-                mode,
-                "--run-id",
-                runID.rawValue,
-                "--registry",
-                paths.demoRegistryURL.path,
-            ] + arguments
-        process.environment = ["LC_ALL": "C"]
-        process.currentDirectoryURL = workingDirectory
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
+        let identity = try fixtureLauncher.launch(
+            DemoFixtureLaunchRequest(
+                mode: mode,
+                runID: runID,
+                registryURL: paths.demoRegistryURL,
+                port: port,
+                arguments: arguments,
+                workingDirectory: workingDirectory
+            ))
+        launchedIdentities.insert(identity)
     }
 
     private func waitForRegistrations(
         count: Int,
         store: DemoRegistryStore
     ) async throws -> DemoRegistry {
-        let deadline = Date().addingTimeInterval(5)
-        while Date() < deadline {
+        let deadline = clock.now.addingTimeInterval(5)
+        while clock.now < deadline {
             let registry = try store.read()
             if registry.runs.flatMap(\.fixtureProcessIdentities).count >= count {
                 return registry
@@ -206,8 +274,55 @@ public actor DemoController {
         }
         throw DemoControllerError.fixtureRegistrationTimedOut
     }
+}
 
-    private func allocateLoopbackPort() async throws -> UInt16 {
+private struct ProcessDemoFixtureLauncher: DemoFixtureLaunching {
+    let executableURL: URL
+
+    func launch(_ request: DemoFixtureLaunchRequest) throws -> ProcessIdentity {
+        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
+            throw DemoControllerError.fixtureUnavailable
+        }
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments =
+            [
+                request.mode,
+                "--run-id",
+                request.runID.rawValue,
+                "--registry",
+                request.registryURL.path,
+            ] + request.arguments
+        process.environment = ["LC_ALL": "C"]
+        process.currentDirectoryURL = request.workingDirectory
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        do {
+            return try DemoProcessIdentity.read(pid: process.processIdentifier)
+        } catch {
+            if process.isRunning {
+                process.terminate()
+            }
+            throw error
+        }
+    }
+}
+
+private struct DarwinDemoProcessController: DemoProcessControlling {
+    func terminateIfMatching(_ identity: ProcessIdentity) {
+        if DemoProcessIdentity.stillMatches(identity) {
+            _ = kill(identity.pid, SIGTERM)
+        }
+    }
+
+    func isRunningAndMatching(_ identity: ProcessIdentity) -> Bool {
+        DemoProcessIdentity.stillMatches(identity)
+    }
+}
+
+private struct NWDemoPortAllocator: DemoPortAllocating {
+    func allocate() async throws -> UInt16 {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)

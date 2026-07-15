@@ -24,7 +24,7 @@ public struct WorktreeObserver: WorktreeObserving {
                     ]))
                 guard let root = firstLine(of: rootResult.stdout), !root.isEmpty else { continue }
                 sourceIDsByRoot[root, default: []].formUnion(sources.map(\.1))
-            } catch {
+            } catch CommandRunnerError.nonZeroExit {
                 continue
             }
         }
@@ -44,7 +44,7 @@ public struct WorktreeObserver: WorktreeObserving {
                             $0.rawValue < $1.rawValue
                         }
                     ))
-            } catch {
+            } catch CommandRunnerError.nonZeroExit {
                 continue
             }
         }
