@@ -95,8 +95,12 @@ public struct GraphBuilder: GraphBuilding, Sendable {
         )
         let processByObservedID = processesByObservedID(processes)
         let processByCanonicalID = Dictionary(uniqueKeysWithValues: processes.map { ($0.id, $0) })
-        let processByPID = uniqueProcessesByPID(processes)
-        let contradictoryProcessIDs = ownershipContradictoryProcessIDs(processes)
+        let processesByPID = groupedProcessesByPID(processes)
+        let uniqueProcessByPID = uniqueProcessesByPID(processesByPID)
+        let contradictoryProcessIDs = ownershipContradictoryProcessIDs(
+            processes,
+            processesByPID: processesByPID
+        )
         let services = canonicalServices(batch.services)
         let worktrees = canonicalWorktrees(batch.worktrees)
         let identities = canonicalIdentities(batch.identities)
@@ -172,7 +176,8 @@ public struct GraphBuilder: GraphBuilding, Sendable {
                 runID: runID,
                 root: root,
                 identityEvidence: evidence,
-                processByPID: processByPID,
+                processes: processes,
+                processesByPID: processesByPID,
                 contradictoryProcessIDs: contradictoryProcessIDs,
                 forceUnknown: canonicalIdentity.isOwnershipContradictory,
                 resources: resources,
@@ -193,7 +198,7 @@ public struct GraphBuilder: GraphBuilding, Sendable {
 
         addGenericRuns(
             processes: processes,
-            processByPID: processByPID,
+            processesByPID: processesByPID,
             contradictoryProcessIDs: contradictoryProcessIDs,
             claimedOfficialProcessIDs: claimedOfficialProcessIDs,
             resources: resources,
@@ -210,7 +215,7 @@ public struct GraphBuilder: GraphBuilding, Sendable {
         )
         attachServices(
             services,
-            processByPID: processByPID,
+            processByPID: uniqueProcessByPID,
             runs: runs,
             observedAt: batch.observedAt,
             edges: &edges
@@ -277,7 +282,8 @@ public struct GraphBuilder: GraphBuilding, Sendable {
     }
 
     private func ownershipContradictoryProcessIDs(
-        _ processes: [ObservedProcess]
+        _ processes: [ObservedProcess],
+        processesByPID: [Int32: [ObservedProcess]]
     ) -> Set<ResourceID> {
         var result = Set(processes.filter(\.isOwnershipContradictory).map(\.id))
         var canonicalIDsByObservedID: [ResourceID: Set<ResourceID>] = [:]
@@ -289,18 +295,24 @@ public struct GraphBuilder: GraphBuilding, Sendable {
         for canonicalIDs in canonicalIDsByObservedID.values where canonicalIDs.count > 1 {
             result.formUnion(canonicalIDs)
         }
-        let processesByPID = Dictionary(grouping: processes) {
-            $0.observation.identity.pid
-        }
         for candidates in processesByPID.values where candidates.count > 1 {
             result.formUnion(candidates.map(\.id))
         }
         return result
     }
 
-    private func uniqueProcessesByPID(_ processes: [ObservedProcess]) -> [Int32: ObservedProcess] {
-        let grouped = Dictionary(grouping: processes, by: { $0.observation.identity.pid })
-        return grouped.compactMapValues { candidates in
+    private func groupedProcessesByPID(
+        _ processes: [ObservedProcess]
+    ) -> [Int32: [ObservedProcess]] {
+        Dictionary(grouping: processes, by: { $0.observation.identity.pid }).mapValues {
+            $0.sorted { $0.id.rawValue < $1.id.rawValue }
+        }
+    }
+
+    private func uniqueProcessesByPID(
+        _ processesByPID: [Int32: [ObservedProcess]]
+    ) -> [Int32: ObservedProcess] {
+        processesByPID.compactMapValues { candidates in
             candidates.count == 1 ? candidates[0] : nil
         }
     }
@@ -479,7 +491,8 @@ public struct GraphBuilder: GraphBuilding, Sendable {
         runID: RunID,
         root: ObservedProcess,
         identityEvidence: [EvidenceReference],
-        processByPID: [Int32: ObservedProcess],
+        processes: [ObservedProcess],
+        processesByPID: [Int32: [ObservedProcess]],
         contradictoryProcessIDs: Set<ResourceID>,
         forceUnknown: Bool,
         resources: [ResourceID: Resource],
@@ -499,7 +512,11 @@ public struct GraphBuilder: GraphBuilding, Sendable {
             evidence: rootEvidence,
             edges: &edges
         )
-        for process in descendants(of: root, processByPID: processByPID) {
+        for process in descendants(
+            of: root,
+            processes: processes,
+            processesByPID: processesByPID
+        ) {
             let parentEvidence = process.parentPIDs.sorted().map { parentPID in
                 EvidenceReference(
                     source: "process_parent",
@@ -508,16 +525,26 @@ public struct GraphBuilder: GraphBuilding, Sendable {
                     observedAt: observedAt
                 )
             }
+            let parentContradictionEvidence = process.parentPIDs.sorted().flatMap { parentPID in
+                let candidates = processesByPID[parentPID] ?? []
+                guard candidates.count > 1 else { return [EvidenceReference]() }
+                return candidates.map { candidate in
+                    contradictionEvidence(
+                        key: "parent-pid:\(parentPID):\(candidate.id.rawValue)",
+                        observedAt: observedAt
+                    )
+                }
+            }
             let isContradictory =
                 forceUnknown
                 || lineageContainsOwnershipContradiction(
                     process,
                     root: root,
-                    processByPID: processByPID,
+                    processesByPID: processesByPID,
                     contradictoryProcessIDs: contradictoryProcessIDs
                 )
             let evidence =
-                identityEvidence + parentEvidence
+                identityEvidence + parentEvidence + parentContradictionEvidence
                 + (isContradictory
                     ? [contradictionEvidence(key: process.id.rawValue, observedAt: observedAt)] : [])
             addEdge(
@@ -555,18 +582,20 @@ public struct GraphBuilder: GraphBuilding, Sendable {
 
     private func descendants(
         of root: ObservedProcess,
-        processByPID: [Int32: ObservedProcess]
+        processes: [ObservedProcess],
+        processesByPID: [Int32: [ObservedProcess]]
     ) -> [ObservedProcess] {
-        processByPID.values.filter { candidate in
+        processes.filter { candidate in
             guard candidate.id != root.id else { return false }
             var pending = [candidate]
             var visited: Set<ResourceID> = []
             while let current = pending.popLast() {
                 guard visited.insert(current.id).inserted else { continue }
                 for parentPID in current.parentPIDs.sorted() {
-                    guard let parent = processByPID[parentPID] else { continue }
-                    if parent.id == root.id { return true }
-                    pending.append(parent)
+                    for parent in processesByPID[parentPID] ?? [] {
+                        if parent.id == root.id { return true }
+                        pending.append(parent)
+                    }
                 }
             }
             return false
@@ -576,7 +605,7 @@ public struct GraphBuilder: GraphBuilding, Sendable {
     private func lineageContainsOwnershipContradiction(
         _ process: ObservedProcess,
         root: ObservedProcess,
-        processByPID: [Int32: ObservedProcess],
+        processesByPID: [Int32: [ObservedProcess]],
         contradictoryProcessIDs: Set<ResourceID>
     ) -> Bool {
         if contradictoryProcessIDs.contains(root.id) { return true }
@@ -587,8 +616,7 @@ public struct GraphBuilder: GraphBuilding, Sendable {
             if contradictoryProcessIDs.contains(current.id) { return true }
             if current.id == root.id { continue }
             for parentPID in current.parentPIDs.sorted() {
-                guard let parent = processByPID[parentPID] else { continue }
-                pending.append(parent)
+                pending.append(contentsOf: processesByPID[parentPID] ?? [])
             }
         }
         return false
@@ -653,7 +681,7 @@ public struct GraphBuilder: GraphBuilding, Sendable {
 
     private func addGenericRuns(
         processes: [ObservedProcess],
-        processByPID: [Int32: ObservedProcess],
+        processesByPID: [Int32: [ObservedProcess]],
         contradictoryProcessIDs: Set<ResourceID>,
         claimedOfficialProcessIDs: Set<ResourceID>,
         resources: [ResourceID: Resource],
@@ -665,7 +693,7 @@ public struct GraphBuilder: GraphBuilding, Sendable {
         let roots = processes.filter { process in
             !alreadyOwned.contains(process.id)
                 && !claimedOfficialProcessIDs.contains(process.id)
-                && processByPID[process.observation.parentPID] == nil
+                && process.parentPIDs.allSatisfy { (processesByPID[$0] ?? []).isEmpty }
                 && Self.browserFamily(process.observation.identity.executablePath) == nil
         }
         for root in roots.sorted(by: { $0.id.rawValue < $1.id.rawValue }) {
@@ -700,7 +728,8 @@ public struct GraphBuilder: GraphBuilding, Sendable {
                 runID: runID,
                 root: root,
                 identityEvidence: evidence,
-                processByPID: processByPID,
+                processes: processes,
+                processesByPID: processesByPID,
                 contradictoryProcessIDs: contradictoryProcessIDs,
                 forceUnknown: isContradictory,
                 resources: resources,

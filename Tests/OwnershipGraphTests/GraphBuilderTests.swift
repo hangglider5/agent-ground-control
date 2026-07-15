@@ -527,6 +527,101 @@ final class GraphBuilderTests: XCTestCase {
         XCTAssertFalse(evaluation.findings.contains { $0.actionability == .eligible })
     }
 
+    func testShuffledAmbiguousParentPIDFansOutWithoutGenericRun() throws {
+        let rootA = GraphTestFixtures.process(
+            pid: 40,
+            startedAt: 10,
+            executable: "/usr/local/bin/codex",
+            parentPID: 1,
+            workingDirectory: "/repo/a"
+        )
+        let rootB = GraphTestFixtures.process(
+            pid: 40,
+            startedAt: 20,
+            executable: "/usr/local/bin/hermes",
+            parentPID: 1,
+            workingDirectory: "/repo/b"
+        )
+        let child = GraphTestFixtures.process(
+            pid: 60,
+            startedAt: 30,
+            executable: "/usr/local/bin/node",
+            parentPID: 40,
+            workingDirectory: "/repo/shared"
+        )
+        let identities = [
+            AgentIdentityObservation(
+                agentKind: .codex,
+                externalID: "A",
+                displayName: "Codex A",
+                lifecycle: .ended,
+                rootProcessIdentity: rootA.identity,
+                workingDirectory: rootA.workingDirectory,
+                evidence: [GraphTestFixtures.evidence(source: "codex", key: "A")]
+            ),
+            AgentIdentityObservation(
+                agentKind: .hermes,
+                externalID: "B",
+                displayName: "Hermes B",
+                lifecycle: .ended,
+                rootProcessIdentity: rootB.identity,
+                workingDirectory: rootB.workingDirectory,
+                evidence: [GraphTestFixtures.evidence(source: "hermes", key: "B")]
+            ),
+        ]
+        let observations = [rootA, rootB, child]
+
+        let first = try GraphBuilder().build(
+            batch: GraphTestFixtures.batch(processes: observations, identities: identities),
+            previous: nil
+        )
+        let replay = try GraphBuilder().build(
+            batch: GraphTestFixtures.batch(
+                processes: Array(observations.reversed()),
+                identities: Array(identities.reversed())
+            ),
+            previous: nil
+        )
+
+        XCTAssertEqual(first, replay)
+        XCTAssertEqual(first.runs.map(\.id), [RunID("codex:A"), RunID("hermes:B")])
+        XCTAssertFalse(first.runs.contains { $0.agentKind == .generic })
+
+        let childID = ResourceIdentity.process(child.identity)
+        let childEdges = first.edges.filter { $0.resourceID == childID }
+        XCTAssertEqual(childEdges.map(\.runID), [RunID("codex:A"), RunID("hermes:B")])
+        XCTAssertTrue(childEdges.allSatisfy { $0.confidence == .unknown })
+        let expectedAmbiguousParents = Set([
+            "parent-pid:40:\(ResourceIdentity.process(rootA.identity).rawValue)",
+            "parent-pid:40:\(ResourceIdentity.process(rootB.identity).rawValue)",
+        ])
+        for edge in childEdges {
+            XCTAssertTrue(
+                edge.evidence.contains {
+                    $0.source == "process_parent" && $0.key == "60->40"
+                }
+            )
+            let ambiguousParents = Set(
+                edge.evidence.filter {
+                    $0.source == "observation_contradiction"
+                        && $0.key.hasPrefix("parent-pid:40:")
+                }.map(\.key)
+            )
+            XCTAssertEqual(ambiguousParents, expectedAmbiguousParents)
+        }
+
+        let evaluation = RuleEngine.default.evaluate(
+            graph: first,
+            previousFindings: [],
+            now: GraphTestFixtures.now
+        )
+        XCTAssertEqual(evaluation.runStates[RunID("codex:A")], .unknown)
+        XCTAssertEqual(evaluation.runStates[RunID("hermes:B")], .unknown)
+        XCTAssertFalse(evaluation.findings.isEmpty)
+        XCTAssertTrue(evaluation.findings.allSatisfy { $0.actionability == .blocked })
+        XCTAssertFalse(evaluation.findings.contains { $0.actionability == .eligible })
+    }
+
     func testShuffledDuplicateServiceOwnershipContradictionBecomesUnknown() throws {
         let root = GraphTestFixtures.process(
             pid: 40,
