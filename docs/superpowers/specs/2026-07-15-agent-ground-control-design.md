@@ -3,7 +3,7 @@
 - **Date:** 2026-07-15
 - **Status:** Design complete; awaiting written-spec review
 - **Primary Build Week category:** Developer Tools
-- **Initial platform:** macOS 14 or later; Apple Silicon first
+- **Initial platform:** macOS 14 or later on Apple Silicon; Intel is outside the MVP support promise
 - **Product shape:** Native menu bar application + CLI + unprivileged user daemon
 
 ## 1. Executive summary
@@ -92,7 +92,7 @@ No model participates in resource attribution, health classification, conflict d
 
 ### 4.3 Unknown is a safety state
 
-`Unknown` is not a low-confidence version of `Orphaned`. It means the system lacks sufficient evidence. Unknown resources are visible but never eligible for automatic cleanup.
+`Unknown` is not a low-confidence version of `Orphaned`. It means the system lacks sufficient evidence. Unknown resources are visible but never eligible for cleanup.
 
 ### 4.4 Preview and revalidate
 
@@ -141,7 +141,7 @@ The cleanup preview lists:
 - the preferred control mechanism and fallback;
 - blocking preconditions;
 - what will not be changed;
-- the receipt ID and expiry time.
+- the one-time confirmation token and expiry time.
 
 The user cannot confirm a stale preview. A changed PID identity, ownership edge, Run state, port owner, or worktree state invalidates the plan and requires a new preview.
 
@@ -195,7 +195,7 @@ The packaged application registers the user LaunchAgent through supported macOS 
 | `AgentAdapters` | Identity-only Codex, OpenClaw, Hermes capability probes | Model + local protocols |
 | `OwnershipGraph` | Resource nodes, edges, provenance, conflict representation | Model |
 | `RuleEngine` | Run states and Findings from graph snapshots | Model + graph |
-| `ActionPlanner` | Immutable plans, blockers, TTL, receipt tokens | Model + rules |
+| `ActionPlanner` | Immutable plans, blockers, TTL, confirmation tokens | Model + rules |
 | `NativeExecutor` | Approved control API, `launchctl`, and `SIGTERM` actions | Model |
 | `Persistence` | SQLite snapshots, findings, plans, receipts, migrations | Model + SQLite |
 | `LocalProtocol` | Unix-socket request/response and event messages | Model |
@@ -259,6 +259,8 @@ An `AgentRun` is the primary user-visible unit. It contains:
 - working directory or workspace root;
 - references to owned resources and Findings.
 
+When an official external Run identity exists, the local Run ID is scoped to the Agent kind and that external ID. Generic Runs use the root process identity `(user ID, PID, process start time, executable identity)`. A PID without its start time is never a stable identity.
+
 Resource node kinds are:
 
 - `ProcessResource`;
@@ -279,7 +281,7 @@ Every node and edge records:
 - confidence tier: `verified`, `corroborated`, `heuristic`, or `unknown`;
 - expiry policy.
 
-An edge is `verified` only when an official Agent identity or stable operating-system identity supports it. A heuristic name match can make a resource visible but cannot by itself authorize cleanup.
+An edge is `verified` only when an official Agent identity or stable operating-system identity supports it. `Corroborated` requires at least two independent non-contradictory observations. Cleanup requires verified target process identities and ownership edges that are verified or corroborated. A heuristic name match can make a resource visible but cannot authorize cleanup.
 
 ### 8.3 Run states
 
@@ -311,7 +313,7 @@ Findings include severity, actionability, affected resources, rule version, evid
 5. The daemon persists the latest snapshot summary, Finding lifecycle, and capability errors in one transaction.
 6. App and CLI clients receive the new snapshot version over the local socket.
 7. A cleanup request forces a fresh scan before the Action Planner evaluates eligibility.
-8. The planner creates a short-lived immutable plan and confirmation receipt.
+8. The planner creates a short-lived immutable plan and a one-time confirmation token.
 9. Confirmation forces precondition revalidation, then the executor performs the least invasive approved operation.
 10. A post-action scan records the result and closes or updates the Finding.
 
@@ -329,7 +331,7 @@ A resource is ineligible for cleanup when any of these is true:
 - the worktree is dirty;
 - an affected path is outside the observed workspace boundary;
 - the plan depends on a stale or failed capability;
-- the receipt expired;
+- the plan or confirmation token expired;
 - the user identity differs from the resource owner.
 
 ### 10.2 Action order
@@ -342,7 +344,7 @@ The executor uses the first applicable mechanism:
 
 The MVP does not use `SIGKILL`, remove files, delete worktrees, or edit Agent configuration. A failed graceful action produces a receipt with next-step guidance and leaves the Finding open.
 
-### 10.3 Action Plan and receipt
+### 10.3 Action Plan, confirmation token, and Action Receipt
 
 An Action Plan records:
 
@@ -351,9 +353,9 @@ An Action Plan records:
 - proposed operations in order;
 - preconditions and blockers;
 - creation and expiry timestamps;
-- a one-time confirmation receipt ID.
+- a one-time confirmation token bound to that plan and client-visible snapshot.
 
-The default plan TTL is 30 seconds. Confirmation is single-use. Every attempt, including a blocked or failed attempt, creates a local receipt.
+The default plan TTL is 30 seconds. The confirmation token is single-use and is not itself a receipt. Every confirmation attempt, including a blocked or failed attempt, creates an immutable local Action Receipt containing the precondition and execution result.
 
 ## 11. CLI contract
 
@@ -365,9 +367,10 @@ agentctl runs list [--json]
 agentctl runs inspect <run-id> [--json]
 agentctl findings list [--json]
 agentctl cleanup <finding-id> --dry-run [--json]
-agentctl cleanup <finding-id> --confirm <receipt-id> [--json]
+agentctl cleanup <finding-id> --confirm <confirmation-token> [--json]
 agentctl receipts list [--json]
 agentctl demo start|stop|status [--json]
+agentctl data reset --confirm [--json]
 ```
 
 Human output is concise and terminal-friendly. JSON output contains a top-level schema version and stable IDs. New optional fields may be added within a schema version; renaming, removal, or semantic changes require a version increment.
@@ -386,19 +389,19 @@ The daemon stores:
 - Action Plans and receipts;
 - schema and rule versions.
 
-Rolling observation summaries are retained for seven days. Action receipts are retained for thirty days. The user can purge both from Settings or `agentctl` in a later milestone; the MVP may provide a single `Reset local data` action.
+Rolling observation summaries are retained for seven days. Action Receipts are retained for thirty days. The MVP provides `Reset local data` in Settings and `agentctl data reset --confirm`; reset removes observation history and receipts, recreates an empty database, and leaves application binaries and Agent-owned resources untouched.
 
-The store never contains prompts, replies, reasoning, message history, token usage, environment variables, secrets, file contents, stdout/stderr, or network payloads.
+The store never contains prompts, replies, reasoning, message history, token usage, environment variables, secrets, file contents, stdout/stderr, or network payloads. Raw Adapter responses are parsed in memory, reduced to the identity schema, and neither persisted nor written to diagnostic logs.
 
 ### 12.2 Local protocol
 
 App and CLI communicate with `agentd` over a per-user Unix-domain socket. The protocol provides versioned JSON request/response messages plus snapshot-change notifications. It does not open a TCP listening port.
 
-The socket resides in a user-owned runtime directory with restrictive permissions. Mutating requests require the receipt created for the same client-visible Action Plan; possession of the socket alone cannot bypass plan validation.
+The socket resides in a user-owned runtime directory with restrictive permissions. Mutating requests require the unexpired one-time confirmation token created for the same client-visible Action Plan; possession of the socket alone cannot bypass plan validation.
 
 ### 12.3 Optional Codex handoff
 
-A stretch action may copy or send a user-reviewed, sanitized Finding snapshot to an already installed Codex client. The payload contains only the displayed resource graph and rule evidence. It has no execution authority, is never automatic, and is not required for core operation or eligibility.
+A stretch action may copy or send a user-reviewed, sanitized Finding snapshot to an already installed Codex client. The payload contains only the displayed resource graph and rule evidence. Ground Control grants no execution capability; any later Codex action remains governed by Codex's own sandbox and approval policy. The handoff is never automatic and is not required for core operation or eligibility.
 
 ## 13. Error handling and degradation
 
@@ -421,7 +424,7 @@ Errors are local operational facts. The product does not ask a model to reinterp
 - Graph edge construction and expiry.
 - Every Run-state and Finding rule.
 - Action eligibility invariants.
-- Receipt TTL and single-use behavior.
+- Confirmation-token TTL and single-use behavior, plus Action Receipt immutability.
 - JSON protocol and CLI golden fixtures.
 - SQLite migrations and retention.
 
@@ -456,7 +459,7 @@ Release acceptance targets on a representative Apple Silicon Mac are:
 - a material process/port change appears within five seconds;
 - menu bar popover becomes interactive within 200 ms of opening;
 - direct-download package remains below 25 MB;
-- no outbound network connections during scan, classification, preview, or cleanup;
+- no non-loopback outbound network connections during scan, classification, preview, or cleanup;
 - no prohibited transcript or secret fields appear in SQLite, receipts, logs, or sanitized export.
 
 Performance thresholds are release gates, not marketing claims, until measured on the shipping build.
@@ -465,7 +468,7 @@ Performance thresholds are release gates, not marketing claims, until measured o
 
 The MVP is complete when:
 
-1. A signed development or release build runs on macOS 14 or later without root access.
+1. A signed development or release build runs on macOS 14 or later on Apple Silicon without root access.
 2. Live detection shows Codex, OpenClaw, and Hermes at the capability level available on the machine, with explicit fallback states.
 3. Demo Lab deterministically creates an orphan browser, a port conflict, a dirty-worktree block, and an Adapter timeout.
 4. Menu bar, Inspector, and `agentctl --json` agree on Run state, Finding IDs, and evidence.
@@ -535,8 +538,7 @@ Inspect Run ownership and rule evidence
                  ↓
 Preview action and blocking preconditions
                  ↓
-Confirm short-lived receipt
+Confirm with short-lived one-time token
                  ↓
 Revalidate, execute gracefully, rescan, record receipt
 ```
-
