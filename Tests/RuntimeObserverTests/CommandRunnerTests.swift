@@ -83,6 +83,38 @@ final class CommandRunnerTests: XCTestCase {
         try await ContinuousClock().sleep(for: .seconds(1))
     }
 
+    func testCancellationDuringLaunchDoesNotLeaveChildRunning() async throws {
+        let launcher = BlockingProcessLauncher()
+        let runner = CommandRunner(processLauncher: launcher)
+        let task = Task {
+            try await runner.run(
+                CommandRequest(
+                    executable: "/bin/cat",
+                    arguments: [],
+                    environment: [:],
+                    timeout: .seconds(5),
+                    maximumOutputBytes: 1_024
+                ))
+        }
+        defer { launcher.terminateAndWait() }
+
+        XCTAssertTrue(launcher.waitUntilLaunchIsBlocked())
+        task.cancel()
+        launcher.allowLaunchToFinish()
+
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {
+        }
+
+        XCTAssertTrue(
+            launcher.waitUntilChildExits(),
+            "Cancellation during launch left the direct child running"
+        )
+        XCTAssertFalse(launcher.isChildRunning)
+    }
+
     func testCommandRunnerRejectsOutputBeyondPerStreamLimit() async throws {
         do {
             _ = try await CommandRunner().run(
@@ -154,5 +186,53 @@ final class CommandRunnerTests: XCTestCase {
                 socketURL: base.appendingPathComponent(longName),
                 demoRegistryURL: base.appendingPathComponent("registry")
             ))
+    }
+}
+
+private final class BlockingProcessLauncher: CommandProcessLaunching, @unchecked Sendable {
+    private let lock = NSLock()
+    private let launchEntered = DispatchSemaphore(value: 0)
+    private let launchMayFinish = DispatchSemaphore(value: 0)
+    private let childExited = DispatchGroup()
+    private let standardInput = Pipe()
+    private var process: Process?
+
+    func launch(_ process: Process) throws {
+        process.standardInput = standardInput
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        launchEntered.signal()
+        launchMayFinish.wait()
+        try process.run()
+        lock.withLock { self.process = process }
+        childExited.enter()
+        DispatchQueue.global().async { [childExited] in
+            process.waitUntilExit()
+            childExited.leave()
+        }
+    }
+
+    var isChildRunning: Bool {
+        lock.withLock { process?.isRunning ?? false }
+    }
+
+    func waitUntilLaunchIsBlocked() -> Bool {
+        launchEntered.wait(timeout: .now() + 1) == .success
+    }
+
+    func allowLaunchToFinish() {
+        launchMayFinish.signal()
+    }
+
+    func waitUntilChildExits() -> Bool {
+        childExited.wait(timeout: .now() + 1) == .success
+    }
+
+    func terminateAndWait() {
+        let process = lock.withLock { self.process }
+        if process?.isRunning == true {
+            process?.terminate()
+        }
+        _ = childExited.wait(timeout: .now() + 1)
     }
 }

@@ -44,12 +44,30 @@ public enum CommandRunnerError: Error, Equatable {
     case nonZeroExit(Int32)
 }
 
+protocol CommandProcessLaunching: Sendable {
+    func launch(_ process: Process) throws
+}
+
+private struct FoundationCommandProcessLauncher: CommandProcessLaunching {
+    func launch(_ process: Process) throws {
+        try process.run()
+    }
+}
+
 public struct CommandRunner: CommandRunning {
-    public init() {}
+    private let processLauncher: any CommandProcessLaunching
+
+    public init() {
+        processLauncher = FoundationCommandProcessLauncher()
+    }
+
+    init(processLauncher: any CommandProcessLaunching) {
+        self.processLauncher = processLauncher
+    }
 
     public func run(_ request: CommandRequest) async throws -> CommandResult {
         precondition(request.maximumOutputBytes > 0)
-        let execution = CommandExecution(request: request)
+        let execution = CommandExecution(request: request, processLauncher: processLauncher)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 execution.start(continuation)
@@ -61,12 +79,26 @@ public struct CommandRunner: CommandRunning {
 }
 
 private final class CommandExecution: @unchecked Sendable {
+    private enum Lifecycle {
+        case pending
+        case launching
+        case launched
+        case finished
+    }
+
+    private enum PostLaunchAction {
+        case continueRunning
+        case cancel
+        case alreadyFinished
+    }
+
     private enum Stream {
         case stdout
         case stderr
     }
 
     private let request: CommandRequest
+    private let processLauncher: any CommandProcessLaunching
     private let process = Process()
     private let stdoutPipe = Pipe()
     private let stderrPipe = Pipe()
@@ -79,10 +111,11 @@ private final class CommandExecution: @unchecked Sendable {
     private var stderrEnded = false
     private var exitCode: Int32?
     private var cancelRequested = false
-    private var finished = false
+    private var lifecycle = Lifecycle.pending
 
-    init(request: CommandRequest) {
+    init(request: CommandRequest, processLauncher: any CommandProcessLaunching) {
         self.request = request
+        self.processLauncher = processLauncher
         process.executableURL = URL(fileURLWithPath: request.executable)
         process.arguments = request.arguments
         process.environment = request.environment.merging(["LC_ALL": "C"]) { _, required in
@@ -94,9 +127,11 @@ private final class CommandExecution: @unchecked Sendable {
 
     func start(_ continuation: CheckedContinuation<CommandResult, Error>) {
         let shouldStart = lock.withLock { () -> Bool in
-            guard !finished else { return false }
+            guard lifecycle != .finished else { return false }
             self.continuation = continuation
-            return !cancelRequested
+            guard !cancelRequested else { return false }
+            lifecycle = .launching
+            return true
         }
         guard shouldStart else {
             complete(.failure(CancellationError()), terminate: false)
@@ -114,21 +149,40 @@ private final class CommandExecution: @unchecked Sendable {
         }
 
         do {
-            try process.run()
-            try? stdoutPipe.fileHandleForWriting.close()
-            try? stderrPipe.fileHandleForWriting.close()
-            scheduleTimeout()
+            try processLauncher.launch(process)
+            let action = lock.withLock { () -> PostLaunchAction in
+                guard lifecycle != .finished else { return .alreadyFinished }
+                lifecycle = .launched
+                return cancelRequested ? .cancel : .continueRunning
+            }
+            switch action {
+            case .continueRunning:
+                try? stdoutPipe.fileHandleForWriting.close()
+                try? stderrPipe.fileHandleForWriting.close()
+                scheduleTimeout()
+            case .cancel:
+                complete(.failure(CancellationError()), terminate: true)
+            case .alreadyFinished:
+                if process.isRunning {
+                    process.terminate()
+                }
+            }
         } catch {
             complete(.failure(error), terminate: false)
         }
     }
 
     func cancel() {
-        let hasContinuation = lock.withLock { () -> Bool in
+        let shouldComplete = lock.withLock { () -> Bool in
             cancelRequested = true
-            return continuation != nil
+            switch lifecycle {
+            case .pending, .launched:
+                return continuation != nil
+            case .launching, .finished:
+                return false
+            }
         }
-        if hasContinuation {
+        if shouldComplete {
             complete(.failure(CancellationError()), terminate: true)
         }
     }
@@ -143,7 +197,7 @@ private final class CommandExecution: @unchecked Sendable {
             self?.complete(.failure(CommandRunnerError.timedOut), terminate: true)
         }
         let cancelImmediately = lock.withLock { () -> Bool in
-            guard !finished else { return true }
+            guard lifecycle != .finished else { return true }
             timeoutTask = task
             return false
         }
@@ -164,7 +218,7 @@ private final class CommandExecution: @unchecked Sendable {
 
     private func nextReadSize(for stream: Stream) -> Int? {
         lock.withLock {
-            guard !finished else { return nil }
+            guard lifecycle != .finished else { return nil }
             let count = stream == .stdout ? stdout.count : stderr.count
             return min(64 * 1_024, request.maximumOutputBytes - count + 1)
         }
@@ -174,7 +228,7 @@ private final class CommandExecution: @unchecked Sendable {
         var result: Result<CommandResult, Error>?
         var terminate = false
         lock.withLock {
-            guard !finished else { return }
+            guard lifecycle != .finished else { return }
             if data.isEmpty {
                 if stream == .stdout {
                     stdoutEnded = true
@@ -203,7 +257,7 @@ private final class CommandExecution: @unchecked Sendable {
 
     private func processExited(with status: Int32) {
         let result = lock.withLock { () -> Result<CommandResult, Error>? in
-            guard !finished else { return nil }
+            guard lifecycle != .finished else { return nil }
             exitCode = status
             return completedResultLocked()
         }
@@ -221,18 +275,21 @@ private final class CommandExecution: @unchecked Sendable {
     }
 
     private func complete(_ result: Result<CommandResult, Error>, terminate: Bool) {
-        let completion = lock.withLock { () -> CheckedContinuation<CommandResult, Error>? in
-            guard !finished else { return nil }
-            finished = true
+        let completion = lock.withLock {
+            () -> (CheckedContinuation<CommandResult, Error>, Result<CommandResult, Error>, Bool)? in
+            guard lifecycle != .finished, let continuation else { return nil }
+            lifecycle = .finished
             timeoutTask?.cancel()
             timeoutTask = nil
-            let completion = continuation
-            continuation = nil
-            return completion
+            self.continuation = nil
+            if cancelRequested {
+                return (continuation, .failure(CancellationError()), true)
+            }
+            return (continuation, result, terminate)
         }
         guard let completion else { return }
 
-        if terminate, process.isRunning {
+        if completion.2, process.isRunning {
             process.terminate()
         }
         process.terminationHandler = nil
@@ -242,6 +299,6 @@ private final class CommandExecution: @unchecked Sendable {
         try? stderrPipe.fileHandleForReading.close()
         try? stdoutPipe.fileHandleForWriting.close()
         try? stderrPipe.fileHandleForWriting.close()
-        completion.resume(with: result)
+        completion.0.resume(with: completion.1)
     }
 }
