@@ -1,5 +1,6 @@
 import Foundation
 import GroundControlModel
+import RuleEngine
 import RuntimeObserver
 import XCTest
 
@@ -307,7 +308,7 @@ final class GraphBuilderTests: XCTestCase {
         let duplicate = ProcessObservation(
             identity: sample.identity,
             resourceID: sample.resourceID,
-            parentPID: 99,
+            parentPID: sample.parentPID,
             commandName: sample.commandName,
             cpuPercent: 2,
             residentBytes: 2_048,
@@ -329,6 +330,95 @@ final class GraphBuilderTests: XCTestCase {
         }
         XCTAssertEqual(process.parentPID, 1)
         XCTAssertEqual(process.cpuPercent, 0)
+    }
+
+    func testShuffledDuplicateProcessOwnershipContradictionBecomesUnknown() throws {
+        let sample = GraphTestFixtures.process(
+            pid: 80,
+            startedAt: 50,
+            executable: "/usr/local/bin/node",
+            parentPID: 1,
+            workingDirectory: "/repo/a"
+        )
+        let contradiction = ProcessObservation(
+            identity: sample.identity,
+            resourceID: sample.resourceID,
+            parentPID: 99,
+            commandName: sample.commandName,
+            cpuPercent: sample.cpuPercent,
+            residentBytes: sample.residentBytes,
+            workingDirectory: "/repo/b"
+        )
+        let identity = GraphTestFixtures.official(root: sample)
+
+        let first = try GraphBuilder().build(
+            batch: GraphTestFixtures.batch(
+                processes: [sample, contradiction],
+                identities: [identity]
+            ),
+            previous: nil
+        )
+        let replay = try GraphBuilder().build(
+            batch: GraphTestFixtures.batch(
+                processes: [contradiction, sample],
+                identities: [identity]
+            ),
+            previous: nil
+        )
+
+        XCTAssertEqual(first, replay)
+        let processID = ResourceIdentity.process(sample.identity)
+        XCTAssertEqual(first.edges.first { $0.resourceID == processID }?.confidence, .unknown)
+
+        let evaluation = RuleEngine.default.evaluate(
+            graph: first,
+            previousFindings: [],
+            now: GraphTestFixtures.now
+        )
+        XCTAssertEqual(evaluation.runStates[RunID("codex:thr_123")], .unknown)
+        XCTAssertFalse(evaluation.findings.contains { $0.actionability == .eligible })
+    }
+
+    func testShuffledDuplicateServiceOwnershipContradictionBecomesUnknown() throws {
+        let root = GraphTestFixtures.process(
+            pid: 40,
+            startedAt: 10,
+            executable: "/usr/local/bin/codex",
+            parentPID: 1,
+            workingDirectory: "/repo"
+        )
+        let running = ServiceObservation(label: "codex.helper", status: "running", ownerPID: 40)
+        let loaded = ServiceObservation(label: "codex.helper", status: "loaded", ownerPID: nil)
+        let identity = GraphTestFixtures.official(root: root)
+
+        let first = try GraphBuilder().build(
+            batch: GraphTestFixtures.batch(
+                processes: [root],
+                services: [running, loaded],
+                identities: [identity]
+            ),
+            previous: nil
+        )
+        let replay = try GraphBuilder().build(
+            batch: GraphTestFixtures.batch(
+                processes: [root],
+                services: [loaded, running],
+                identities: [identity]
+            ),
+            previous: nil
+        )
+
+        XCTAssertEqual(first, replay)
+        let serviceID = ResourceIdentity.service(label: "codex.helper")
+        XCTAssertEqual(first.edges.first { $0.resourceID == serviceID }?.confidence, .unknown)
+
+        let evaluation = RuleEngine.default.evaluate(
+            graph: first,
+            previousFindings: [],
+            now: GraphTestFixtures.now
+        )
+        XCTAssertEqual(evaluation.runStates[RunID("codex:thr_123")], .unknown)
+        XCTAssertFalse(evaluation.findings.contains { $0.actionability == .eligible })
     }
 
     func testConflictingDuplicateIdentityLifecycleBecomesUnavailableDeterministically() throws {
@@ -369,7 +459,72 @@ final class GraphBuilderTests: XCTestCase {
 
         XCTAssertEqual(first, replay)
         XCTAssertEqual(first.runs.first?.lifecycle, .unavailable)
-        XCTAssertEqual(first.edges.first?.evidence.map(\.source), ["codex_a", "codex_b"])
+        let sources = try XCTUnwrap(first.edges.first?.evidence.map(\.source))
+        XCTAssertTrue(sources.contains("codex_a"))
+        XCTAssertTrue(sources.contains("codex_b"))
+        XCTAssertTrue(sources.contains("observation_contradiction"))
+        XCTAssertEqual(first.edges.first?.confidence, .unknown)
+    }
+
+    func testShuffledConflictingOfficialRootsDowngradePreviousOwnership() throws {
+        let rootA = GraphTestFixtures.process(
+            pid: 40,
+            startedAt: 10,
+            executable: "/usr/local/bin/codex",
+            parentPID: 1,
+            workingDirectory: "/repo/a"
+        )
+        let rootB = GraphTestFixtures.process(
+            pid: 50,
+            startedAt: 20,
+            executable: "/usr/local/bin/codex",
+            parentPID: 1,
+            workingDirectory: "/repo/b"
+        )
+        let previous = try GraphBuilder().build(
+            batch: GraphTestFixtures.batch(
+                processes: [rootA],
+                identities: [GraphTestFixtures.official(root: rootA)]
+            ),
+            previous: nil
+        )
+        let claims = [
+            GraphTestFixtures.official(root: rootA, lifecycle: .ended),
+            GraphTestFixtures.official(root: rootB, lifecycle: .ended),
+        ]
+
+        let first = try GraphBuilder().build(
+            batch: GraphTestFixtures.batch(
+                processes: [rootA, rootB],
+                identities: claims
+            ),
+            previous: previous
+        )
+        let replay = try GraphBuilder().build(
+            batch: GraphTestFixtures.batch(
+                processes: [rootB, rootA],
+                identities: Array(claims.reversed())
+            ),
+            previous: previous
+        )
+
+        XCTAssertEqual(first, replay)
+        XCTAssertEqual(first.runs.count, 1)
+        XCTAssertEqual(first.runs.first?.id, RunID("codex:thr_123"))
+        XCTAssertEqual(first.runs.first?.lifecycle, .unavailable)
+        XCTAssertTrue(
+            first.edges.filter { $0.runID == RunID("codex:thr_123") }
+                .allSatisfy { $0.confidence == .unknown }
+        )
+
+        let evaluation = RuleEngine.default.evaluate(
+            graph: first,
+            previousFindings: [],
+            now: GraphTestFixtures.now
+        )
+        XCTAssertEqual(evaluation.runStates[RunID("codex:thr_123")], .unknown)
+        XCTAssertFalse(evaluation.findings.isEmpty)
+        XCTAssertTrue(evaluation.findings.allSatisfy { $0.actionability == .blocked })
     }
 
     func testSameStableBrowserCanRetainPreviousOwnershipAfterConfirmedRunEnd() throws {

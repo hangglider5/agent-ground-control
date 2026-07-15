@@ -27,6 +27,11 @@ public protocol RuleEvaluating: Sendable {
 }
 
 public struct RuleEngine: RuleEvaluating, Sendable {
+    private struct PreviousFindingState {
+        let firstObservedAt: Date
+        let dismissed: Bool
+    }
+
     public static let `default` = RuleEngine(rules: [
         OrphanProcessRule(),
         OrphanBrowserRule(),
@@ -47,9 +52,14 @@ public struct RuleEngine: RuleEvaluating, Sendable {
         previousFindings: [Finding],
         now: Date
     ) -> RuleEvaluation {
-        let previousByID = Dictionary(uniqueKeysWithValues: previousFindings.map { ($0.id, $0) })
+        let previousByID = Dictionary(grouping: previousFindings, by: \.id).mapValues {
+            PreviousFindingState(
+                firstObservedAt: $0.map(\.firstObservedAt).min() ?? now,
+                dismissed: $0.allSatisfy(\.dismissed)
+            )
+        }
         let current = rules.flatMap { $0.evaluate(graph: graph, now: now) }
-        let findings = current.map { finding in
+        let persisted = current.map { finding in
             guard let previous = previousByID[finding.id] else { return finding }
             return Finding(
                 id: finding.id,
@@ -65,10 +75,63 @@ public struct RuleEngine: RuleEvaluating, Sendable {
                 dismissed: previous.dismissed
             )
         }
+        let runStates = resolveRunStates(graph: graph)
+        let findings = reconcileCleanupActionability(
+            graph: graph,
+            runStates: runStates,
+            findings: persisted
+        )
         return RuleEvaluation(
-            runStates: resolveRunStates(graph: graph),
+            runStates: runStates,
             findings: findings
         )
+    }
+
+    private func reconcileCleanupActionability(
+        graph: ResourceOwnershipGraph,
+        runStates: [RunID: RunState],
+        findings: [Finding]
+    ) -> [Finding] {
+        let blockers = findings.filter {
+            $0.kind == .ownershipAmbiguous
+                || $0.kind == .portOwnershipConflict
+                || $0.kind == .dirtyWorktreeRisk
+        }
+        return findings.map { finding in
+            guard finding.actionability == .eligible else { return finding }
+
+            let runIDs = Set(finding.runIDs)
+            let resourceIDs = Set(finding.resourceIDs)
+            let affectedEdges = graph.edges.filter {
+                runIDs.contains($0.runID) || resourceIDs.contains($0.resourceID)
+            }
+            let hasUnsafeState = finding.runIDs.contains {
+                runStates[$0] != .orphaned
+            }
+            let hasWeakOwnership = affectedEdges.contains {
+                $0.confidence == .unknown || $0.confidence == .heuristic
+            }
+            let hasOverlappingBlocker = blockers.contains { blocker in
+                !runIDs.isDisjoint(with: blocker.runIDs)
+                    || !resourceIDs.isDisjoint(with: blocker.resourceIDs)
+            }
+            guard hasUnsafeState || hasWeakOwnership || hasOverlappingBlocker else {
+                return finding
+            }
+            return Finding(
+                id: finding.id,
+                kind: finding.kind,
+                severity: finding.severity,
+                actionability: .blocked,
+                runIDs: finding.runIDs,
+                resourceIDs: finding.resourceIDs,
+                ruleVersion: finding.ruleVersion,
+                evidence: finding.evidence,
+                firstObservedAt: finding.firstObservedAt,
+                lastObservedAt: finding.lastObservedAt,
+                dismissed: finding.dismissed
+            )
+        }
     }
 
     private func resolveRunStates(graph: ResourceOwnershipGraph) -> [RunID: RunState] {

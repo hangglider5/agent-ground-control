@@ -28,7 +28,7 @@ let package = Package(
         ),
         .testTarget(
             name: "OwnershipGraphTests",
-            dependencies: ["OwnershipGraph", "RuntimeObserver", "GroundControlModel"]
+            dependencies: ["OwnershipGraph", "RuntimeObserver", "GroundControlModel", "RuleEngine"]
         ),
         .testTarget(
             name: "RuleEngineTests",

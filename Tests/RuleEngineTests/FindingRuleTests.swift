@@ -134,6 +134,8 @@ final class FindingRuleTests: XCTestCase {
         XCTAssertEqual(risk.ruleVersion, "dirty-worktree-risk/v1")
         XCTAssertEqual(risk.actionability, .blocked)
         XCTAssertEqual(risk.resourceIDs, [process.id, dirty.id].sorted { $0.rawValue < $1.rawValue })
+        let cleanup = try XCTUnwrap(result.findings.first { $0.kind == .orphanProcessTree })
+        XCTAssertEqual(cleanup.actionability, .blocked)
 
         let liveGraph = ResourceOwnershipGraph(
             runs: [RuleTestFixtures.run(id: "codex:A", lifecycle: .live)],
@@ -272,5 +274,218 @@ final class FindingRuleTests: XCTestCase {
 
         XCTAssertEqual(first.findings.map(\.id), replay.findings.map(\.id))
         XCTAssertEqual(first.findings.map(\.kind), replay.findings.map(\.kind))
+    }
+
+    func testCleanupEligibilityIsReconciledAgainstEveryGlobalBlocker() throws {
+        let target = RuleTestFixtures.process(id: "process:target")
+        let shared = RuleTestFixtures.process(id: "process:B")
+        let uncertain = RuleTestFixtures.worktree(id: "worktree:uncertain", isDirty: false)
+        let dirty = RuleTestFixtures.worktree(id: "worktree:dirty", isDirty: true)
+        let port = RuleTestFixtures.port()
+        let ended = RuleTestFixtures.run(id: "codex:A", lifecycle: .ended)
+        let other = RuleTestFixtures.run(id: "hermes:B", lifecycle: .live, kind: .hermes)
+        let targetEdge = RuleTestFixtures.edge(
+            run: ended.id,
+            resource: target.id,
+            confidence: .corroborated
+        )
+        let scenarios: [(name: String, graph: ResourceOwnershipGraph)] = [
+            (
+                "unknown ownership edge",
+                ResourceOwnershipGraph(
+                    runs: [ended],
+                    resources: [.process(target), .worktree(uncertain)],
+                    edges: [
+                        targetEdge,
+                        RuleTestFixtures.edge(
+                            run: ended.id,
+                            resource: uncertain.id,
+                            confidence: .unknown
+                        ),
+                    ]
+                )
+            ),
+            (
+                "heuristic ownership edge",
+                ResourceOwnershipGraph(
+                    runs: [ended],
+                    resources: [.process(target), .worktree(uncertain)],
+                    edges: [
+                        targetEdge,
+                        RuleTestFixtures.edge(
+                            run: ended.id,
+                            resource: uncertain.id,
+                            confidence: .heuristic
+                        ),
+                    ]
+                )
+            ),
+            (
+                "ambiguous shared resource",
+                ResourceOwnershipGraph(
+                    runs: [ended, other],
+                    resources: [.process(target), .process(shared)],
+                    edges: [
+                        targetEdge,
+                        RuleTestFixtures.edge(
+                            run: ended.id,
+                            resource: shared.id,
+                            confidence: .unknown
+                        ),
+                        RuleTestFixtures.edge(
+                            run: other.id,
+                            resource: shared.id,
+                            confidence: .unknown
+                        ),
+                    ]
+                )
+            ),
+            (
+                "shared port",
+                ResourceOwnershipGraph(
+                    runs: [ended, other],
+                    resources: [.process(target), .port(port)],
+                    edges: [
+                        targetEdge,
+                        RuleTestFixtures.edge(run: ended.id, resource: port.id),
+                        RuleTestFixtures.edge(run: other.id, resource: port.id),
+                    ]
+                )
+            ),
+            (
+                "dirty worktree",
+                ResourceOwnershipGraph(
+                    runs: [ended],
+                    resources: [.process(target), .worktree(dirty)],
+                    edges: [
+                        targetEdge,
+                        RuleTestFixtures.edge(run: ended.id, resource: dirty.id),
+                    ]
+                )
+            ),
+        ]
+
+        for scenario in scenarios {
+            let result = RuleEngine.default.evaluate(
+                graph: scenario.graph,
+                previousFindings: [],
+                now: RuleTestFixtures.now
+            )
+            let cleanup = try XCTUnwrap(
+                result.findings.first { $0.kind == .orphanProcessTree },
+                scenario.name
+            )
+            XCTAssertEqual(cleanup.actionability, .blocked, scenario.name)
+            XCTAssertFalse(
+                result.findings.contains {
+                    [.orphanProcessTree, .orphanBrowser, .staleAgentService].contains($0.kind)
+                        && $0.actionability == .eligible
+                },
+                scenario.name
+            )
+        }
+    }
+
+    func testActiveRunDowngradesEligibleCleanupWithoutChangingIdentityOrEvidence() throws {
+        let process = RuleTestFixtures.process(cpuPercent: 0.75)
+        let run = RuleTestFixtures.run(id: "codex:A", lifecycle: .live)
+        let graph = ResourceOwnershipGraph(
+            runs: [run],
+            resources: [.process(process)],
+            edges: [RuleTestFixtures.edge(run: run.id, resource: process.id)]
+        )
+        let evidence = [RuleTestFixtures.evidence(source: "static", key: "cleanup")]
+        let original = Finding(
+            id: FindingID("finding:static-cleanup"),
+            kind: .orphanProcessTree,
+            severity: .warning,
+            actionability: .eligible,
+            runIDs: [run.id],
+            resourceIDs: [process.id],
+            ruleVersion: "static-cleanup/v1",
+            evidence: evidence,
+            firstObservedAt: RuleTestFixtures.now,
+            lastObservedAt: RuleTestFixtures.now,
+            dismissed: false
+        )
+
+        let result = RuleEngine(rules: [StaticFindingRule(finding: original)]).evaluate(
+            graph: graph,
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+        let reconciled = try XCTUnwrap(result.findings.first)
+
+        XCTAssertEqual(result.runStates[run.id], .active)
+        XCTAssertEqual(reconciled.actionability, .blocked)
+        XCTAssertEqual(reconciled.id, original.id)
+        XCTAssertEqual(reconciled.evidence, original.evidence)
+    }
+
+    func testDuplicatePreviousFindingIDsMergeDeterministicallyWithoutCrashing() throws {
+        let graph = RuleTestFixtures.singleProcessGraph(lifecycle: .ended)
+        let current = try XCTUnwrap(
+            RuleEngine.default.evaluate(
+                graph: graph,
+                previousFindings: [],
+                now: RuleTestFixtures.now
+            ).findings.first
+        )
+        let earliest = RuleTestFixtures.now.addingTimeInterval(-600)
+        let later = RuleTestFixtures.now.addingTimeInterval(-300)
+        let dismissed = current.copyForHistory(firstObservedAt: earliest, dismissed: true)
+        let active = current.copyForHistory(firstObservedAt: later, dismissed: false)
+        let alsoDismissed = current.copyForHistory(firstObservedAt: later, dismissed: true)
+
+        let first = RuleEngine.default.evaluate(
+            graph: graph,
+            previousFindings: [dismissed, active],
+            now: RuleTestFixtures.now
+        )
+        let replay = RuleEngine.default.evaluate(
+            graph: graph,
+            previousFindings: [active, dismissed],
+            now: RuleTestFixtures.now
+        )
+
+        XCTAssertEqual(first, replay)
+        XCTAssertEqual(first.findings.first?.firstObservedAt, earliest)
+        XCTAssertEqual(first.findings.first?.dismissed, false)
+
+        let allDismissed = RuleEngine.default.evaluate(
+            graph: graph,
+            previousFindings: [alsoDismissed, dismissed],
+            now: RuleTestFixtures.now
+        )
+        XCTAssertEqual(allDismissed.findings.first?.firstObservedAt, earliest)
+        XCTAssertEqual(allDismissed.findings.first?.dismissed, true)
+    }
+}
+
+private struct StaticFindingRule: FindingRule {
+    let finding: Finding
+
+    var version: String { finding.ruleVersion }
+
+    func evaluate(graph _: ResourceOwnershipGraph, now _: Date) -> [Finding] {
+        [finding]
+    }
+}
+
+private extension Finding {
+    func copyForHistory(firstObservedAt: Date, dismissed: Bool) -> Finding {
+        Finding(
+            id: id,
+            kind: kind,
+            severity: severity,
+            actionability: actionability,
+            runIDs: runIDs,
+            resourceIDs: resourceIDs,
+            ruleVersion: ruleVersion,
+            evidence: evidence,
+            firstObservedAt: firstObservedAt,
+            lastObservedAt: firstObservedAt,
+            dismissed: dismissed
+        )
     }
 }
