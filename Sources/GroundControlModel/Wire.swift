@@ -102,20 +102,85 @@ public struct WireRequest: Codable, Equatable, Sendable {
 public struct WireResponse: Codable, Equatable, Sendable {
     public static let currentProtocolVersion = 1
 
+    public static func success(
+        protocolVersion: Int = Self.currentProtocolVersion,
+        requestID: String,
+        body: ResponseBody
+    ) -> Self {
+        Self.init(protocolVersion: protocolVersion, requestID: requestID, payload: .body(body))
+    }
+
     public let protocolVersion: Int
     public let requestID: String
-    public let body: ResponseBody?
-    public let failure: WireFailure?
+    private let payload: Payload
+
+    public var body: ResponseBody? {
+        guard case .body(let body) = payload else { return nil }
+        return body
+    }
+
+    public var failure: WireFailure? {
+        guard case .failure(let failure) = payload else { return nil }
+        return failure
+    }
 
     public init(
         protocolVersion: Int = Self.currentProtocolVersion,
         requestID: String,
-        body: ResponseBody?,
-        failure: WireFailure?
+        failure: WireFailure
     ) {
+        self.init(protocolVersion: protocolVersion, requestID: requestID, payload: .failure(failure))
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let protocolVersion = try container.decode(Int.self, forKey: .protocolVersion)
+        let requestID = try container.decode(String.self, forKey: .requestID)
+
+        switch (container.contains(.body), container.contains(.failure)) {
+        case (true, false):
+            let body = try container.decode(ResponseBody.self, forKey: .body)
+            self.init(protocolVersion: protocolVersion, requestID: requestID, payload: .body(body))
+        case (false, true):
+            let failure = try container.decode(WireFailure.self, forKey: .failure)
+            self.init(protocolVersion: protocolVersion, requestID: requestID, payload: .failure(failure))
+        case (true, true), (false, false):
+            throw DecodingError.dataCorruptedError(
+                forKey: .body,
+                in: container,
+                debugDescription: "WireResponse must contain exactly one of body or failure"
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(protocolVersion, forKey: .protocolVersion)
+        try container.encode(requestID, forKey: .requestID)
+
+        switch payload {
+        case .body(let body):
+            try container.encode(body, forKey: .body)
+        case .failure(let failure):
+            try container.encode(failure, forKey: .failure)
+        }
+    }
+
+    private init(protocolVersion: Int, requestID: String, payload: Payload) {
         self.protocolVersion = protocolVersion
         self.requestID = requestID
-        self.body = body
-        self.failure = failure
+        self.payload = payload
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case protocolVersion
+        case requestID
+        case body
+        case failure
+    }
+
+    private enum Payload: Equatable, Sendable {
+        case body(ResponseBody)
+        case failure(WireFailure)
     }
 }
