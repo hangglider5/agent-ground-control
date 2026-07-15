@@ -14,6 +14,7 @@ public struct GraphBuilder: GraphBuilding, Sendable {
         let observation: ProcessObservation
         let id: ResourceID
         let observedIDs: Set<ResourceID>
+        let parentPIDs: Set<Int32>
         let isOwnershipContradictory: Bool
     }
 
@@ -256,6 +257,7 @@ public struct GraphBuilder: GraphBuilding, Sendable {
                 observation: selected,
                 id: id,
                 observedIDs: Set(candidates.map(\.resourceID)),
+                parentPIDs: Set(candidates.map(\.parentPID)),
                 isOwnershipContradictory: ownershipFingerprints.count > 1
             )
         }.sorted { $0.id.rawValue < $1.id.rawValue }
@@ -286,6 +288,12 @@ public struct GraphBuilder: GraphBuilding, Sendable {
         }
         for canonicalIDs in canonicalIDsByObservedID.values where canonicalIDs.count > 1 {
             result.formUnion(canonicalIDs)
+        }
+        let processesByPID = Dictionary(grouping: processes) {
+            $0.observation.identity.pid
+        }
+        for candidates in processesByPID.values where candidates.count > 1 {
+            result.formUnion(candidates.map(\.id))
         }
         return result
     }
@@ -492,12 +500,14 @@ public struct GraphBuilder: GraphBuilding, Sendable {
             edges: &edges
         )
         for process in descendants(of: root, processByPID: processByPID) {
-            let parentEvidence = EvidenceReference(
-                source: "process_parent",
-                key: "\(process.observation.identity.pid)->\(process.observation.parentPID)",
-                confidence: .verified,
-                observedAt: observedAt
-            )
+            let parentEvidence = process.parentPIDs.sorted().map { parentPID in
+                EvidenceReference(
+                    source: "process_parent",
+                    key: "\(process.observation.identity.pid)->\(parentPID)",
+                    confidence: .verified,
+                    observedAt: observedAt
+                )
+            }
             let isContradictory =
                 forceUnknown
                 || lineageContainsOwnershipContradiction(
@@ -507,7 +517,7 @@ public struct GraphBuilder: GraphBuilding, Sendable {
                     contradictoryProcessIDs: contradictoryProcessIDs
                 )
             let evidence =
-                identityEvidence + [parentEvidence]
+                identityEvidence + parentEvidence
                 + (isContradictory
                     ? [contradictionEvidence(key: process.id.rawValue, observedAt: observedAt)] : [])
             addEdge(
@@ -549,15 +559,15 @@ public struct GraphBuilder: GraphBuilding, Sendable {
     ) -> [ObservedProcess] {
         processByPID.values.filter { candidate in
             guard candidate.id != root.id else { return false }
-            var current = candidate
+            var pending = [candidate]
             var visited: Set<ResourceID> = []
-            while visited.insert(current.id).inserted,
-                let parent = processByPID[current.observation.parentPID]
-            {
-                if parent.id == root.id {
-                    return true
+            while let current = pending.popLast() {
+                guard visited.insert(current.id).inserted else { continue }
+                for parentPID in current.parentPIDs.sorted() {
+                    guard let parent = processByPID[parentPID] else { continue }
+                    if parent.id == root.id { return true }
+                    pending.append(parent)
                 }
-                current = parent
             }
             return false
         }.sorted { $0.id.rawValue < $1.id.rawValue }
@@ -570,15 +580,18 @@ public struct GraphBuilder: GraphBuilding, Sendable {
         contradictoryProcessIDs: Set<ResourceID>
     ) -> Bool {
         if contradictoryProcessIDs.contains(root.id) { return true }
-        var current = process
+        var pending = [process]
         var visited: Set<ResourceID> = []
-        while visited.insert(current.id).inserted {
+        while let current = pending.popLast() {
+            guard visited.insert(current.id).inserted else { continue }
             if contradictoryProcessIDs.contains(current.id) { return true }
-            if current.id == root.id { return false }
-            guard let parent = processByPID[current.observation.parentPID] else { return false }
-            current = parent
+            if current.id == root.id { continue }
+            for parentPID in current.parentPIDs.sorted() {
+                guard let parent = processByPID[parentPID] else { continue }
+                pending.append(parent)
+            }
         }
-        return true
+        return false
     }
 
     private func carryStableOwnership(
