@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="architecture-svg-v2" width="2480" height="1560" viewBox="0 0 1240 780" role="img" aria-labelledby="architecture-title-v2 architecture-desc-v2">
+      <title id="architecture-title-v2">Agent Ground Control revised architecture without runtime LLM dependency</title>
+      <desc id="architecture-desc-v2">Existing agent product interfaces remain responsible for subagent lists and logs. Ground Control reads only identity metadata plus macOS runtime evidence, builds a deterministic resource graph, classifies health and leftovers, and provides safe local actions through a menu bar app and CLI. An optional user-triggered export to an installed Codex client is outside the core and has no execution authority.</desc>
+      <style>
+        .arch-bg { fill: #ffffff; }
+        .lane { fill: #f5f5f7; stroke: #d1d1d6; stroke-width: 1.5; }
+        .node { fill: #ffffff; stroke: #d1d1d6; stroke-width: 1.5; }
+        .node-accent { fill: #e8f4fd; stroke: #0071e3; stroke-width: 2; }
+        .node-safe { fill: #eaf7ee; stroke: #34c759; stroke-width: 2; }
+        .node-warn { fill: #fff6e6; stroke: #ff9f0a; stroke-width: 2; }
+        .node-muted { fill: #f5f5f7; stroke: #aeaeb2; stroke-width: 1.5; }
+        .node-optional { fill: #f5f5f7; stroke: #aeaeb2; stroke-width: 1.5; stroke-dasharray: 6 5; }
+        .boundary { fill: none; stroke: #ff9f0a; stroke-width: 2; stroke-dasharray: 7 6; }
+        .edge { fill: none; stroke: #86868b; stroke-width: 2; marker-end: url(#arrow-v2); }
+        .edge-control { fill: none; stroke: #0071e3; stroke-width: 2.5; marker-end: url(#arrow-accent-v2); }
+        .edge-dashed { fill: none; stroke: #86868b; stroke-width: 1.8; stroke-dasharray: 6 5; marker-end: url(#arrow-v2); }
+        .title { fill: #1d1d1f; font: 600 19px system-ui, -apple-system, sans-serif; }
+        .lane-title { fill: #86868b; font: 600 13px system-ui, -apple-system, sans-serif; letter-spacing: 1px; }
+        .node-title { fill: #1d1d1f; font: 600 15px system-ui, -apple-system, sans-serif; }
+        .node-copy { fill: #86868b; font: 400 12px system-ui, -apple-system, sans-serif; }
+        .tiny { fill: #86868b; font: 400 11px system-ui, -apple-system, sans-serif; }
+        .warning-copy { fill: #c76f00; font: 600 12px system-ui, -apple-system, sans-serif; }
+      </style>
+      <defs>
+        <marker id="arrow-v2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#86868b" />
+        </marker>
+        <marker id="arrow-accent-v2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#0071e3" />
+        </marker>
+      </defs>
+      <rect class="arch-bg" x="0" y="0" width="1240" height="780" rx="16" />
+
+      <rect class="lane" x="25" y="45" width="1190" height="150" rx="16" />
+      <text class="lane-title" x="50" y="76">AGENT PRODUCT CONTROL PLANE — EXISTING UI OWNS THIS</text>
+      <text class="title" x="50" y="105">任务、子 Agent、状态摘要与日志</text>
+
+      <rect class="node-muted" x="50" y="125" width="215" height="50" rx="11" />
+      <text class="node-title" x="74" y="155">Codex UI</text>
+      <text class="tiny" x="145" y="155">Subagents · task logs</text>
+      <rect class="node-muted" x="290" y="125" width="215" height="50" rx="11" />
+      <text class="node-title" x="314" y="155">OpenClaw UI</text>
+      <text class="tiny" x="407" y="155">profiles · gateway</text>
+      <rect class="node-muted" x="530" y="125" width="215" height="50" rx="11" />
+      <text class="node-title" x="554" y="155">Hermes UI</text>
+      <text class="tiny" x="631" y="155">sessions · tools</text>
+      <rect class="node-warn" x="815" y="116" width="365" height="68" rx="12" />
+      <text class="node-title" x="840" y="144">明确不做</text>
+      <text class="node-copy" x="840" y="165">不重建子 Agent 列表 · 不展示 transcript · 不做 token dashboard</text>
+
+      <path class="boundary" d="M 25 218 L 1215 218" />
+      <text class="warning-copy" x="455" y="211">GROUND CONTROL 只跨过边界读取最少身份信息，不复制日志内容</text>
+
+      <rect class="lane" x="25" y="240" width="355" height="485" rx="16" />
+      <text class="lane-title" x="50" y="272">MACHINE RUNTIME TRUTH</text>
+      <text class="title" x="50" y="301">macOS 只读证据</text>
+
+      <rect class="node" x="50" y="326" width="305" height="118" rx="13" />
+      <text class="node-title" x="75" y="357">Native Observers</text>
+      <text class="node-copy" x="75" y="383">进程树 · parent · cwd · CPU · RSS</text>
+      <text class="node-copy" x="75" y="407">监听端口 · launchd service · open files</text>
+      <text class="node-copy" x="75" y="431">Git worktree · dirty 状态 · 生命周期时间</text>
+
+      <rect class="node" x="50" y="470" width="305" height="156" rx="13" />
+      <text class="node-title" x="75" y="501">Identity-only Adapters</text>
+      <text class="node-copy" x="75" y="527">Codex：thread / turn / app-server ID</text>
+      <text class="node-copy" x="75" y="551">OpenClaw：gateway / launchd label / profile</text>
+      <text class="node-copy" x="75" y="575">Hermes：session ID / JSON-RPC / browser ID</text>
+      <text class="tiny" x="75" y="603">读取标识符与健康端点；不保存 prompt、回复或完整日志</text>
+
+      <rect class="node-muted" x="50" y="650" width="305" height="52" rx="11" />
+      <text class="node-title" x="75" y="680">Generic Fallback</text>
+      <text class="node-copy" x="195" y="680">未知 Agent 只显示系统资源</text>
+
+      <path class="edge" d="M 380 386 C 420 386, 420 404, 455 404" />
+      <path class="edge" d="M 380 548 C 420 548, 420 460, 455 460" />
+
+      <rect class="lane" x="410" y="240" width="390" height="485" rx="16" />
+      <text class="lane-title" x="435" y="272">DETERMINISTIC CORE</text>
+      <text class="title" x="435" y="301">归因、判断与冲突检测</text>
+
+      <rect class="node-accent" x="455" y="345" width="300" height="155" rx="14" />
+      <text class="node-title" x="480" y="378">Resource Ownership Graph</text>
+      <text class="node-copy" x="480" y="405">Agent Run → process / MCP / browser</text>
+      <text class="node-copy" x="480" y="429">→ port / service / worktree</text>
+      <text class="node-copy" x="480" y="453">每条边都有来源、时间和置信度</text>
+      <text class="node-copy" x="480" y="477">同一资源可暴露跨 Agent 所有权冲突</text>
+
+      <path class="edge" d="M 605 500 L 605 530" />
+      <rect class="node" x="455" y="530" width="300" height="140" rx="14" />
+      <text class="node-title" x="480" y="562">Rule Engine</text>
+      <text class="node-copy" x="480" y="588">Active · Idle · Unhealthy · Orphaned · Unknown</text>
+      <text class="node-copy" x="480" y="612">Findings：端口冲突 · 僵尸子树 · dirty worktree</text>
+      <text class="node-copy" x="480" y="636">规则版本化、可测试、同样输入得到同样结果</text>
+      <text class="tiny" x="480" y="657">没有模型判断路径</text>
+
+      <path class="edge" d="M 800 430 C 840 430, 840 350, 875 350" />
+      <path class="edge-control" d="M 800 600 C 840 600, 840 570, 875 570" />
+
+      <rect class="lane" x="830" y="240" width="385" height="485" rx="16" />
+      <text class="lane-title" x="855" y="272">LOCAL SURFACES &amp; CONTROL</text>
+      <text class="title" x="855" y="301">看机器、处理机器</text>
+
+      <rect class="node" x="875" y="326" width="305" height="118" rx="14" />
+      <text class="node-title" x="900" y="358">Menu Bar App + agentctl</text>
+      <text class="node-copy" x="900" y="384">Agent Run 的资源占用、归属与健康</text>
+      <text class="node-copy" x="900" y="408">跨 Agent 端口 / worktree / service 冲突</text>
+      <text class="node-copy" x="900" y="432">不显示对话日志</text>
+
+      <rect class="node-safe" x="875" y="500" width="305" height="148" rx="14" />
+      <text class="node-title" x="900" y="532">Safety Gate + Native Executor</text>
+      <text class="node-copy" x="900" y="558">Preview 影响范围 → 重新验证身份</text>
+      <text class="node-copy" x="900" y="582">Active / Unknown 拒绝 → 用户确认</text>
+      <text class="node-copy" x="900" y="606">官方 control API 优先，进程信号兜底</text>
+      <text class="node-copy" x="900" y="630">本地操作收据 · 无后台自动删除</text>
+
+      <rect class="node-optional" x="875" y="670" width="305" height="38" rx="10" />
+      <text class="tiny" x="895" y="694">可选：用户主动把脱敏快照交给已安装的 Codex；核心不依赖、无执行权</text>
+      <path class="edge-dashed" d="M 1028 670 L 1028 648" />
+    </svg>
