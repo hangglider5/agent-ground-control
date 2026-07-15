@@ -1,0 +1,276 @@
+import Foundation
+import GroundControlModel
+import XCTest
+
+@testable import RuleEngine
+
+final class FindingRuleTests: XCTestCase {
+    func testTwoRunsListeningOnSamePortCreateOneStableConflict() throws {
+        let result = RuleEngine.default.evaluate(
+            graph: RuleTestFixtures.portConflict,
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+
+        let finding = try XCTUnwrap(result.findings.first)
+        XCTAssertEqual(result.findings.count, 1)
+        XCTAssertEqual(finding.kind, .portOwnershipConflict)
+        XCTAssertEqual(finding.runIDs, [RunID("codex:A"), RunID("hermes:B")])
+        XCTAssertEqual(finding.resourceIDs, [ResourceID("port:tcp:127.0.0.1:3000")])
+        XCTAssertEqual(
+            finding.id,
+            FindingID("finding:56c84cbad661a8d173fb5e543548ffa9194ab603c57a25516c836082ea57170a")
+        )
+        XCTAssertEqual(finding.ruleVersion, "port-conflict/v1")
+        XCTAssertEqual(finding.actionability, .blocked)
+    }
+
+    func testOrphanProcessRuleEmitsEligibleVersionedFinding() throws {
+        let result = RuleEngine.default.evaluate(
+            graph: RuleTestFixtures.singleProcessGraph(lifecycle: .ended),
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+
+        let finding = try XCTUnwrap(result.findings.first { $0.kind == .orphanProcessTree })
+        XCTAssertEqual(finding.ruleVersion, "orphan-process/v1")
+        XCTAssertEqual(finding.actionability, .eligible)
+        XCTAssertEqual(finding.severity, .warning)
+    }
+
+    func testOrphanBrowserRuleDoesNotDuplicateBackingProcessFinding() throws {
+        let result = RuleEngine.default.evaluate(
+            graph: RuleTestFixtures.endedHermesWithBrowser,
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+
+        XCTAssertEqual(result.findings.map(\.kind), [.orphanBrowser])
+        XCTAssertEqual(result.findings.first?.ruleVersion, "orphan-browser/v1")
+        XCTAssertEqual(result.findings.first?.actionability, .eligible)
+    }
+
+    func testLoadedServiceOnLiveRunCreatesBlockedStaleServiceFinding() throws {
+        let run = RuleTestFixtures.run(id: "codex:A", lifecycle: .live)
+        let service = RuleTestFixtures.service(id: "service:codex", status: "loaded")
+        let graph = ResourceOwnershipGraph(
+            runs: [run],
+            resources: [.service(service)],
+            edges: [RuleTestFixtures.edge(run: run.id, resource: service.id, kind: "managedBy")]
+        )
+
+        let result = RuleEngine.default.evaluate(
+            graph: graph,
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+
+        let finding = try XCTUnwrap(result.findings.first)
+        XCTAssertEqual(finding.kind, .staleAgentService)
+        XCTAssertEqual(finding.ruleVersion, "stale-service/v1")
+        XCTAssertEqual(finding.actionability, .blocked)
+    }
+
+    func testConflictingClaimsCreateBlockedOwnershipAmbiguousFinding() throws {
+        let process = RuleTestFixtures.process()
+        let codex = RuleTestFixtures.run(id: "codex:A", lifecycle: .live)
+        let hermes = RuleTestFixtures.run(id: "hermes:B", lifecycle: .live, kind: .hermes)
+        let graph = ResourceOwnershipGraph(
+            runs: [hermes, codex],
+            resources: [.process(process)],
+            edges: [
+                RuleTestFixtures.edge(
+                    run: codex.id,
+                    resource: process.id,
+                    confidence: .unknown,
+                    source: "codex"
+                ),
+                RuleTestFixtures.edge(
+                    run: hermes.id,
+                    resource: process.id,
+                    confidence: .unknown,
+                    source: "hermes"
+                ),
+            ]
+        )
+
+        let result = RuleEngine.default.evaluate(
+            graph: graph,
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+
+        let finding = try XCTUnwrap(result.findings.first)
+        XCTAssertEqual(finding.kind, .ownershipAmbiguous)
+        XCTAssertEqual(finding.ruleVersion, "ownership-ambiguous/v1")
+        XCTAssertEqual(finding.actionability, .blocked)
+        XCTAssertEqual(finding.runIDs, [codex.id, hermes.id])
+    }
+
+    func testDirtyWorktreeRiskAttachesOnlyToCleanupCandidateAndIsNeverEligible() throws {
+        let process = RuleTestFixtures.process()
+        let dirty = RuleTestFixtures.worktree()
+        let run = RuleTestFixtures.run(
+            id: "codex:A",
+            lifecycle: .ended,
+            resourceIDs: [process.id, dirty.id]
+        )
+        let graph = ResourceOwnershipGraph(
+            runs: [run],
+            resources: [.worktree(dirty), .process(process)],
+            edges: [
+                RuleTestFixtures.edge(run: run.id, resource: process.id, kind: "identityMatches"),
+                RuleTestFixtures.edge(run: run.id, resource: dirty.id, kind: "usesWorktree"),
+            ]
+        )
+
+        let result = RuleEngine.default.evaluate(
+            graph: graph,
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+
+        let risk = try XCTUnwrap(result.findings.first { $0.kind == .dirtyWorktreeRisk })
+        XCTAssertEqual(risk.ruleVersion, "dirty-worktree-risk/v1")
+        XCTAssertEqual(risk.actionability, .blocked)
+        XCTAssertEqual(risk.resourceIDs, [process.id, dirty.id].sorted { $0.rawValue < $1.rawValue })
+
+        let liveGraph = ResourceOwnershipGraph(
+            runs: [RuleTestFixtures.run(id: "codex:A", lifecycle: .live)],
+            resources: [.worktree(dirty)],
+            edges: [RuleTestFixtures.edge(run: RunID("codex:A"), resource: dirty.id)]
+        )
+        let liveResult = RuleEngine.default.evaluate(
+            graph: liveGraph,
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+        XCTAssertFalse(liveResult.findings.contains { $0.kind == .dirtyWorktreeRisk })
+    }
+
+    func testEveryFindingCarriesEvidenceAndObservationTimes() {
+        let graphs = [
+            RuleTestFixtures.singleProcessGraph(lifecycle: .ended),
+            RuleTestFixtures.endedHermesWithBrowser,
+            RuleTestFixtures.portConflict,
+        ]
+        let findings = graphs.flatMap {
+            RuleEngine.default.evaluate(
+                graph: $0,
+                previousFindings: [],
+                now: RuleTestFixtures.now
+            ).findings
+        }
+
+        XCTAssertFalse(findings.isEmpty)
+        XCTAssertTrue(findings.allSatisfy { !$0.evidence.isEmpty })
+        XCTAssertTrue(findings.allSatisfy { $0.firstObservedAt == RuleTestFixtures.now })
+        XCTAssertTrue(findings.allSatisfy { $0.lastObservedAt == RuleTestFixtures.now })
+    }
+
+    func testStableFindingIDPreservesDismissalAndFirstObservedTime() throws {
+        let graph = RuleTestFixtures.singleProcessGraph(lifecycle: .ended)
+        let original = try XCTUnwrap(
+            RuleEngine.default.evaluate(
+                graph: graph,
+                previousFindings: [],
+                now: RuleTestFixtures.now
+            ).findings.first
+        )
+        let oldFirstObserved = RuleTestFixtures.now.addingTimeInterval(-300)
+        let dismissed = Finding(
+            id: original.id,
+            kind: original.kind,
+            severity: original.severity,
+            actionability: original.actionability,
+            runIDs: original.runIDs,
+            resourceIDs: original.resourceIDs,
+            ruleVersion: original.ruleVersion,
+            evidence: original.evidence,
+            firstObservedAt: oldFirstObserved,
+            lastObservedAt: RuleTestFixtures.now.addingTimeInterval(-60),
+            dismissed: true
+        )
+        let later = RuleTestFixtures.now.addingTimeInterval(60)
+
+        let replay = try XCTUnwrap(
+            RuleEngine.default.evaluate(
+                graph: graph,
+                previousFindings: [dismissed],
+                now: later
+            ).findings.first
+        )
+
+        XCTAssertEqual(replay.id, original.id)
+        XCTAssertEqual(replay.firstObservedAt, oldFirstObserved)
+        XCTAssertEqual(replay.lastObservedAt, later)
+        XCTAssertTrue(replay.dismissed)
+    }
+
+    func testMaterialResourceChangeCreatesNewUndismissedFinding() throws {
+        let oldGraph = RuleTestFixtures.singleProcessGraph(
+            lifecycle: .ended,
+            processID: "process:A"
+        )
+        let old = try XCTUnwrap(
+            RuleEngine.default.evaluate(
+                graph: oldGraph,
+                previousFindings: [],
+                now: RuleTestFixtures.now
+            ).findings.first
+        )
+        let dismissed = Finding(
+            id: old.id,
+            kind: old.kind,
+            severity: old.severity,
+            actionability: old.actionability,
+            runIDs: old.runIDs,
+            resourceIDs: old.resourceIDs,
+            ruleVersion: old.ruleVersion,
+            evidence: old.evidence,
+            firstObservedAt: RuleTestFixtures.now,
+            lastObservedAt: RuleTestFixtures.now,
+            dismissed: true
+        )
+        let later = RuleTestFixtures.now.addingTimeInterval(60)
+        let changedGraph = RuleTestFixtures.singleProcessGraph(
+            lifecycle: .ended,
+            processID: "process:B"
+        )
+
+        let changed = try XCTUnwrap(
+            RuleEngine.default.evaluate(
+                graph: changedGraph,
+                previousFindings: [dismissed],
+                now: later
+            ).findings.first
+        )
+
+        XCTAssertNotEqual(changed.id, old.id)
+        XCTAssertEqual(changed.firstObservedAt, later)
+        XCTAssertFalse(changed.dismissed)
+    }
+
+    func testFindingOrderingAndIDsAreStableAcrossShuffledGraphInput() {
+        let graph = RuleTestFixtures.portConflict
+        let shuffled = ResourceOwnershipGraph(
+            runs: Array(graph.runs.reversed()),
+            resources: Array(graph.resources.reversed()),
+            edges: Array(graph.edges.reversed())
+        )
+
+        let first = RuleEngine.default.evaluate(
+            graph: graph,
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+        let replay = RuleEngine.default.evaluate(
+            graph: shuffled,
+            previousFindings: [],
+            now: RuleTestFixtures.now
+        )
+
+        XCTAssertEqual(first.findings.map(\.id), replay.findings.map(\.id))
+        XCTAssertEqual(first.findings.map(\.kind), replay.findings.map(\.kind))
+    }
+}

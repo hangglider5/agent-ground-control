@@ -8,6 +8,8 @@ let package = Package(
         .library(name: "GroundControlModel", targets: ["GroundControlModel"]),
         .library(name: "SystemSupport", targets: ["SystemSupport"]),
         .library(name: "RuntimeObserver", targets: ["RuntimeObserver"]),
+        .library(name: "OwnershipGraph", targets: ["OwnershipGraph"]),
+        .library(name: "RuleEngine", targets: ["RuleEngine"]),
         .library(name: "DemoLab", targets: ["DemoLab"]),
         .executable(name: "agent-fixture", targets: ["AgentFixture"]),
     ],
@@ -15,12 +17,22 @@ let package = Package(
         .target(name: "GroundControlModel"),
         .target(name: "SystemSupport", dependencies: ["GroundControlModel"]),
         .target(name: "RuntimeObserver", dependencies: ["GroundControlModel", "SystemSupport"]),
+        .target(name: "OwnershipGraph", dependencies: ["GroundControlModel", "RuntimeObserver"]),
+        .target(name: "RuleEngine", dependencies: ["GroundControlModel", "OwnershipGraph"]),
         .target(name: "DemoLab", dependencies: ["GroundControlModel", "SystemSupport"]),
         .executableTarget(name: "AgentFixture", dependencies: ["DemoLab", "SystemSupport"]),
         .testTarget(name: "GroundControlModelTests", dependencies: ["GroundControlModel"]),
         .testTarget(
             name: "RuntimeObserverTests",
             dependencies: ["RuntimeObserver", "SystemSupport", "GroundControlModel", "DemoLab"]
+        ),
+        .testTarget(
+            name: "OwnershipGraphTests",
+            dependencies: ["OwnershipGraph", "RuntimeObserver", "GroundControlModel"]
+        ),
+        .testTarget(
+            name: "RuleEngineTests",
+            dependencies: ["RuleEngine", "OwnershipGraph", "GroundControlModel"]
         ),
     ],
     swiftLanguageModes: [.v6]

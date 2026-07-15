@@ -31,6 +31,7 @@ public struct AgentRun: Codable, Equatable, Sendable, Identifiable {
     public let agentKind: AgentKind
     public let externalID: String?
     public let displayName: String
+    public let lifecycle: RunLifecycle
     public var state: RunState
     public let startedAt: Date?
     public let lastObservedAt: Date
@@ -44,6 +45,7 @@ public struct AgentRun: Codable, Equatable, Sendable, Identifiable {
         agentKind: AgentKind,
         externalID: String?,
         displayName: String,
+        lifecycle: RunLifecycle,
         state: RunState,
         startedAt: Date?,
         lastObservedAt: Date,
@@ -56,6 +58,7 @@ public struct AgentRun: Codable, Equatable, Sendable, Identifiable {
         self.agentKind = agentKind
         self.externalID = externalID
         self.displayName = displayName
+        self.lifecycle = lifecycle
         self.state = state
         self.startedAt = startedAt
         self.lastObservedAt = lastObservedAt

@@ -23,6 +23,7 @@ final class ModelRoundTripTests: XCTestCase {
             agentKind: .codex,
             externalID: "thr_123",
             displayName: "Codex · Project",
+            lifecycle: .ended,
             state: .active,
             startedAt: process.identity.startedAt,
             lastObservedAt: process.identity.startedAt,
@@ -44,6 +45,8 @@ final class ModelRoundTripTests: XCTestCase {
         let data = try JSONEncoder.groundControl.encode(snapshot)
         let decoded = try JSONDecoder.groundControl.decode(RuntimeSnapshot.self, from: data)
         XCTAssertEqual(decoded, snapshot)
+        XCTAssertEqual(decoded.runs[0].lifecycle, .ended)
+        XCTAssertEqual(decoded.runs[0].state, .active)
         XCTAssertEqual(
             decoded.runs[0].startedAt!.timeIntervalSince1970,
             1_768_000_000.123_456,
