@@ -90,7 +90,7 @@ final class PlanningTests: XCTestCase {
         }
     }
 
-    func testEligibleOrphanGetsThirtySecondTokenAndLeafFirstPlan() async throws {
+    func testEligibleOrphanGetsTokenFreeThirtySecondLeafFirstPlan() async throws {
         let snapshot = PlannerFixtures.snapshot(includeChild: true)
         let envelope = await PlannerFixtures.planner().plan(
             findingID: PlannerFixtures.findingID,
@@ -98,7 +98,7 @@ final class PlanningTests: XCTestCase {
         )
 
         XCTAssertTrue(envelope.plan.blockers.isEmpty)
-        XCTAssertNotNil(envelope.confirmationToken)
+        XCTAssertNil(envelope.confirmationToken)
         XCTAssertEqual(envelope.plan.createdAt, PlannerFixtures.now)
         XCTAssertEqual(envelope.plan.expiresAt, PlannerFixtures.now.addingTimeInterval(30))
         XCTAssertEqual(
@@ -137,25 +137,26 @@ final class PlanningTests: XCTestCase {
         )
     }
 
-    func testCanonicalPlanBytesAndIDAreIndependentOfTokenRandomness() async throws {
+    func testCanonicalPlanBytesAndIDAreDeterministicWithoutIssuingToken() async throws {
         let snapshot = PlannerFixtures.snapshot(includeChild: true)
-        let first = await PlannerFixtures.planner(randomByte: 1).plan(
+        let first = await PlannerFixtures.planner().plan(
             findingID: PlannerFixtures.findingID,
             snapshot: snapshot
         )
-        let second = await PlannerFixtures.planner(randomByte: 2).plan(
+        let second = await PlannerFixtures.planner().plan(
             findingID: PlannerFixtures.findingID,
             snapshot: snapshot
         )
 
-        XCTAssertNotEqual(first.confirmationToken, second.confirmationToken)
+        XCTAssertNil(first.confirmationToken)
+        XCTAssertNil(second.confirmationToken)
         XCTAssertEqual(first.plan.id, second.plan.id)
         XCTAssertEqual(
             try JSONEncoder.groundControl.encode(first.plan),
             try JSONEncoder.groundControl.encode(second.plan)
         )
-        let json = String(decoding: try JSONEncoder.groundControl.encode(first.plan), as: UTF8.self)
-        XCTAssertFalse(json.contains(try XCTUnwrap(first.confirmationToken)))
+        let json = String(decoding: try JSONEncoder.groundControl.encode(first), as: UTF8.self)
+        XCTAssertFalse(json.contains("confirmationToken"))
     }
 
     func testPlanIDBindsAffectedRunClosure() async {
@@ -237,15 +238,10 @@ enum PlannerFixtures {
         executablePath: "/opt/homebrew/bin/openclaw"
     )
 
-    static func planner(randomByte: UInt8 = 7) -> ActionPlanner {
+    static func planner() -> ActionPlanner {
         let clock = TestClock(now: now)
-        let vault = ConfirmationVault(
-            clock: clock,
-            randomBytes: { Data(repeating: randomByte, count: 32) }
-        )
         return ActionPlanner(
             clock: clock,
-            vault: vault,
             validator: ActionValidator(currentUID: rootIdentity.uid)
         )
     }

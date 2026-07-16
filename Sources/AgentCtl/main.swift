@@ -11,7 +11,9 @@ struct AgentCtlMain {
             let command = try CommandParser.parse(Array(CommandLine.arguments.dropFirst()))
             let client = DaemonClient(socketURL: try GroundControlPaths.live().socketURL)
             let response = try await client.send(command.requestBody)
-            print(try Renderer.render(command: command, response: response))
+            let result = try CommandExecution.result(command: command, response: response)
+            print(result.output)
+            if result.exitCode != 0 { exit(result.exitCode) }
         } catch CommandParserError.invalidInput {
             exit(2)
         } catch RendererError.wireFailure(let code) {

@@ -333,7 +333,20 @@ struct SecureSQLiteStorage {
         guard unlink(url.path) == 0 else { throw PersistenceError.cleanupFailed }
     }
 
-    func scavengePrivateCopies() throws {
+    func scavengePrivateCopies(currentQuarantineLast: URL? = nil) throws {
+        let directories = try validatedPrivateCopyDirectories()
+        let ordered =
+            directories.filter { $0 != currentQuarantineLast }
+            + directories.filter { $0 == currentQuarantineLast }
+        for directory in ordered {
+            try Self.removePrivateDirectory(
+                directory,
+                databaseName: files.databaseURL.lastPathComponent
+            )
+        }
+    }
+
+    private func validatedPrivateCopyDirectories() throws -> [URL] {
         let names: [String]
         do {
             names = try FileManager.default.contentsOfDirectory(atPath: files.parentURL.path)
@@ -341,6 +354,7 @@ struct SecureSQLiteStorage {
             throw PersistenceError.cleanupFailed
         }
         let prefixes = [".reset-quarantine-", ".sqlite-preflight-"]
+        var directories: [URL] = []
         for name in names.sorted() where prefixes.contains(where: name.hasPrefix) {
             guard
                 let prefix = prefixes.first(where: name.hasPrefix),
@@ -349,14 +363,29 @@ struct SecureSQLiteStorage {
                 throw PersistenceError.untrustedStorage
             }
             let directory = files.parentURL.appendingPathComponent(name, isDirectory: true)
-            try Self.removePrivateDirectory(
+            try Self.validatePrivateDirectory(
                 directory,
                 databaseName: files.databaseURL.lastPathComponent
             )
+            directories.append(directory)
         }
+        return directories
     }
 
     static func removePrivateDirectory(_ url: URL, databaseName: String) throws {
+        let names = try validatePrivateDirectory(url, databaseName: databaseName)
+        for name in names.sorted() {
+            let member = url.appendingPathComponent(name)
+            try validateRegularFile(member)
+            guard unlink(member.path) == 0 else { throw PersistenceError.cleanupFailed }
+        }
+        guard rmdir(url.path) == 0 else { throw PersistenceError.cleanupFailed }
+    }
+
+    @discardableResult
+    private static func validatePrivateDirectory(_ url: URL, databaseName: String) throws
+        -> [String]
+    {
         var info = stat()
         guard lstat(url.path, &info) == 0,
             info.st_mode & S_IFMT == S_IFDIR,
@@ -374,12 +403,8 @@ struct SecureSQLiteStorage {
         guard names.allSatisfy(allowed.contains) else {
             throw PersistenceError.untrustedStorage
         }
-        for name in names.sorted() {
-            let member = url.appendingPathComponent(name)
-            try validateRegularFile(member)
-            guard unlink(member.path) == 0 else { throw PersistenceError.cleanupFailed }
-        }
-        guard rmdir(url.path) == 0 else { throw PersistenceError.cleanupFailed }
+        try names.forEach { try validateRegularFile(url.appendingPathComponent($0)) }
+        return names
     }
 
     private static func copyExactRegularFile(from source: URL, to destination: URL) throws {

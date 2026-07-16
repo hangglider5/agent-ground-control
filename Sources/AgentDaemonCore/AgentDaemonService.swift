@@ -29,10 +29,15 @@ public final class AgentDaemonService: @unchecked Sendable {
         do {
             let store = try GroundControlStore(paths: paths)
             let clock = SystemClock()
+            let fixtureURL = URL(fileURLWithPath: CommandLine.arguments[0])
+                .resolvingSymlinksInPath()
+                .deletingLastPathComponent()
+                .appendingPathComponent("agent-fixture")
             let coordinator = ScanCoordinator(
                 scanner: DemoRuntimeScanner(
                     base: RuntimeScanner(),
-                    registryURL: paths.demoRegistryURL
+                    registryURL: paths.demoRegistryURL,
+                    fixtureExecutableURL: fixtureURL
                 ),
                 graphBuilder: GraphBuilder(),
                 ruleEvaluator: RuleEngine.default,
@@ -58,7 +63,7 @@ public final class AgentDaemonService: @unchecked Sendable {
                 store: store,
                 startupFailure: nil,
                 actionCoordinator: actions,
-                demoController: DemoController(paths: paths),
+                demoController: DemoController(paths: paths, fixtureExecutableURL: fixtureURL),
                 recoveryReset: nil
             )
         } catch {
@@ -248,13 +253,33 @@ public final class AgentDaemonService: @unchecked Sendable {
         }
         switch command {
         case .start:
-            let registry = try await demoController.start(.orphanBrowser)
-            _ = try await scanCoordinator.scanNow(reason: .manual)
-            return try Self.registryString(registry)
+            let lease = await scanCoordinator.beginExclusiveScanPause()
+            do {
+                let registry = try await demoController.startAll()
+                _ = try await scanCoordinator.scanWhilePaused(
+                    lease: lease,
+                    reason: .manual
+                )
+                await scanCoordinator.endExclusiveScanPause(lease)
+                return try Self.registryString(registry)
+            } catch {
+                await scanCoordinator.endExclusiveScanPause(lease)
+                throw error
+            }
         case .stop:
-            try await demoController.stop()
-            _ = try await scanCoordinator.scanNow(reason: .manual)
-            return "stopped"
+            let lease = await scanCoordinator.beginExclusiveScanPause()
+            do {
+                try await demoController.stop()
+                _ = try await scanCoordinator.scanWhilePaused(
+                    lease: lease,
+                    reason: .manual
+                )
+                await scanCoordinator.endExclusiveScanPause(lease)
+                return "stopped"
+            } catch {
+                await scanCoordinator.endExclusiveScanPause(lease)
+                throw error
+            }
         case .status:
             return try Self.registryString(try await demoController.status())
         }
@@ -329,6 +354,7 @@ public enum AgentDaemonServiceError: Error, Sendable { case readOnly, invalidDem
 
 protocol DemoControlling: Actor {
     func start(_ scenario: DemoScenarioID) async throws -> DemoRegistry
+    func startAll() async throws -> DemoRegistry
     func stop() async throws
     func status() throws -> DemoRegistry
 }

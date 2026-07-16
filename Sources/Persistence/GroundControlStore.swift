@@ -73,7 +73,6 @@ public actor GroundControlStore: GroundControlStoring {
             }
             try hooks.reset(.beforeInstallReplacement(0))
             _ = try GroundControlStore(paths: paths)
-            try storage.scavengePrivateCopies()
         } catch {
             do {
                 try removeFileSet(storage.files)
@@ -91,6 +90,12 @@ public actor GroundControlStore: GroundControlStoring {
                 throw PersistenceError.recoveryRequired
             }
             throw PersistenceError.resetFailed
+        }
+        do {
+            try hooks.reset(.beforeQuarantineCleanup)
+            try storage.scavengePrivateCopies(currentQuarantineLast: quarantine)
+        } catch {
+            throw PersistenceError.cleanupFailed
         }
     }
 

@@ -64,6 +64,19 @@ public struct DemoRegistryStore: Sendable {
         }
     }
 
+    public func appendRuns(_ runs: [DemoRegistryRun]) throws {
+        try withFileLock {
+            var registry = try readUnlocked()
+            let existing = Set(registry.runs.map(\.runID))
+            guard existing.isDisjoint(with: Set(runs.map(\.runID))) else {
+                throw DemoRegistryStoreError.duplicateRun
+            }
+            registry.runs.append(contentsOf: runs)
+            registry.runs.sort { $0.runID.rawValue < $1.runID.rawValue }
+            try writeUnlocked(registry)
+        }
+    }
+
     public func registerFixture(
         runID: RunID,
         identity: ProcessIdentity,
@@ -127,6 +140,20 @@ public struct DemoRegistryStore: Sendable {
             ofItemAtPath: url.path
         )
     }
+
+    private func readUnlocked() throws -> DemoRegistry {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return DemoRegistry()
+        }
+        return try JSONDecoder.groundControl.decode(
+            DemoRegistry.self,
+            from: Data(contentsOf: url)
+        )
+    }
+}
+
+public enum DemoRegistryStoreError: Error, Equatable {
+    case duplicateRun
 }
 
 public enum DemoProcessIdentityError: Error, Equatable {

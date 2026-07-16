@@ -1,5 +1,6 @@
 import ActionPlanner
 import CryptoKit
+import Darwin
 import Foundation
 import GroundControlModel
 import NativeExecutor
@@ -28,6 +29,7 @@ actor ActionCoordinator {
     private let store: any GroundControlStoring
     private let clock: any Clock
     private let eventPublisher: @Sendable (WireEvent) async -> Void
+    private let confirmationGate = ConfirmationGate()
     private var pendingPlans: [FindingID: ActionPlan] = [:]
 
     init(
@@ -69,6 +71,21 @@ actor ActionCoordinator {
     }
 
     func confirm(findingID: FindingID, token: String) async throws -> ActionReceipt {
+        try await confirmationGate.acquire()
+        do {
+            try Task.checkCancellation()
+            let receipt = try await performConfirmation(findingID: findingID, token: token)
+            await confirmationGate.release()
+            return receipt
+        } catch {
+            await confirmationGate.release()
+            throw error
+        }
+    }
+
+    private func performConfirmation(findingID: FindingID, token: String) async throws
+        -> ActionReceipt
+    {
         guard let plan = pendingPlans[findingID] else {
             throw Self.failure(.staleConfirmation, "No pending cleanup preview")
         }
@@ -106,22 +123,33 @@ actor ActionCoordinator {
         do {
             postActionSnapshot = try await scanner.scanNow(reason: .postAction)
         } catch {
+            let failedResults = Self.observationFailedResults(results)
             let receipt = makeReceipt(
                 plan: plan,
-                outcome: Self.outcome(results: results, expectedCount: plan.operations.count),
+                outcome: Self.outcome(
+                    results: failedResults,
+                    expectedCount: plan.operations.count
+                ),
                 blockers: [],
-                results: results,
+                results: failedResults,
                 postActionSnapshotID: nil
             )
             _ = try await persistAndPublish(receipt)
             throw Self.failure(.actionFailed, "Post-action observation failed")
         }
 
+        let verifiedResults = Self.postconditionResults(
+            results,
+            snapshot: postActionSnapshot
+        )
         let receipt = makeReceipt(
             plan: plan,
-            outcome: Self.outcome(results: results, expectedCount: plan.operations.count),
+            outcome: Self.outcome(
+                results: verifiedResults,
+                expectedCount: plan.operations.count
+            ),
             blockers: [],
-            results: results,
+            results: verifiedResults,
             postActionSnapshotID: postActionSnapshot.id
         )
         return try await persistAndPublish(receipt)
@@ -175,8 +203,154 @@ actor ActionCoordinator {
         return .failed
     }
 
+    private static func observationFailedResults(_ results: [OperationResult])
+        -> [OperationResult]
+    {
+        results.map { result in
+            guard result.succeeded else { return result }
+            return OperationResult(
+                operation: result.operation,
+                succeeded: false,
+                errorCode: "post_action_observation_failed"
+            )
+        }
+    }
+
+    private static func postconditionResults(
+        _ results: [OperationResult],
+        snapshot: RuntimeSnapshot
+    ) -> [OperationResult] {
+        results.map { result in
+            guard result.succeeded, postconditionSatisfied(result.operation, snapshot: snapshot)
+            else {
+                guard result.succeeded else { return result }
+                return OperationResult(
+                    operation: result.operation,
+                    succeeded: false,
+                    errorCode: "postcondition_failed"
+                )
+            }
+            return result
+        }
+    }
+
+    private static func postconditionSatisfied(
+        _ operation: PlannedOperation,
+        snapshot: RuntimeSnapshot
+    ) -> Bool {
+        switch operation {
+        case .terminate(let identity):
+            return !containsProcess(identity, snapshot: snapshot)
+        case .agentControl(let agent, let action, _, let executableIdentity):
+            guard agent == .openClaw, let action = AgentControlAction(rawValue: action) else {
+                return false
+            }
+            guard !containsProcess(executableIdentity, snapshot: snapshot) else { return false }
+            switch action {
+            case .gatewayStop:
+                return true
+            case .gatewayRestart:
+                let canonicalPath = URL(fileURLWithPath: executableIdentity.executablePath)
+                    .standardizedFileURL.path
+                return snapshot.resources.contains { resource in
+                    guard case .process(let process) = resource else { return false }
+                    return process.identity != executableIdentity
+                        && process.identity.uid == getuid()
+                        && URL(fileURLWithPath: process.identity.executablePath)
+                            .standardizedFileURL.path == canonicalPath
+                }
+            }
+        case .launchctl(let label, let action):
+            let statuses = snapshot.resources.compactMap { resource -> String? in
+                guard case .service(let service) = resource, service.label == label else {
+                    return nil
+                }
+                return service.status.lowercased()
+            }
+            switch LaunchctlAction(rawValue: action) {
+            case .bootout:
+                return statuses.isEmpty
+                    || statuses.allSatisfy {
+                        ["inactive", "stopped", "unloaded", "exited"].contains($0)
+                    }
+            case .kickstart:
+                return !statuses.isEmpty
+                    && statuses.allSatisfy {
+                        ["active", "running", "loaded"].contains($0)
+                    }
+            case nil:
+                return false
+            }
+        }
+    }
+
+    private static func containsProcess(
+        _ identity: ProcessIdentity,
+        snapshot: RuntimeSnapshot
+    ) -> Bool {
+        snapshot.resources.contains { resource in
+            guard case .process(let process) = resource else { return false }
+            return process.identity == identity
+        }
+    }
+
     private static func failure(_ code: WireErrorCode, _ message: String) -> WireFailure {
         WireFailure(code: code, message: message, retryable: false)
+    }
+}
+
+private actor ConfirmationGate {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private var isLocked = false
+    private var waiters: [Waiter] = []
+    private var cancelledBeforeEnqueue: Set<UUID> = []
+
+    func acquire() async throws {
+        let id = UUID()
+        try Task.checkCancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                enqueue(id: id, continuation: continuation)
+            }
+        } onCancel: {
+            Task { await self.cancel(id: id) }
+        }
+    }
+
+    func release() {
+        guard !waiters.isEmpty else {
+            isLocked = false
+            return
+        }
+        let next = waiters.removeFirst()
+        next.continuation.resume()
+    }
+
+    private func enqueue(
+        id: UUID,
+        continuation: CheckedContinuation<Void, Error>
+    ) {
+        if cancelledBeforeEnqueue.remove(id) != nil || Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+        } else if !isLocked {
+            isLocked = true
+            continuation.resume()
+        } else {
+            waiters.append(Waiter(id: id, continuation: continuation))
+        }
+    }
+
+    private func cancel(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+            cancelledBeforeEnqueue.insert(id)
+            return
+        }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
     }
 }
 

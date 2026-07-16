@@ -35,23 +35,19 @@ public struct ActionPlanner: ActionPlanning, Sendable {
     }
 
     private let clock: any Clock
-    private let vault: ConfirmationVault
     private let validator: any ActionValidating
 
     public init() {
         let clock = SystemClock()
         self.clock = clock
-        vault = ConfirmationVault(clock: clock)
         validator = ActionValidator()
     }
 
     init(
         clock: any Clock,
-        vault: ConfirmationVault? = nil,
         validator: any ActionValidating = ActionValidator()
     ) {
         self.clock = clock
-        self.vault = vault ?? ConfirmationVault(clock: clock)
         self.validator = validator
     }
 
@@ -132,8 +128,7 @@ public struct ActionPlanner: ActionPlanning, Sendable {
         guard normalizedBlockers.isEmpty else {
             return PlanEnvelope(plan: plan, confirmationToken: nil)
         }
-        let token = await vault.issue(planID: plan.id, expiresAt: expiresAt)
-        return PlanEnvelope(plan: plan, confirmationToken: token)
+        return PlanEnvelope(plan: plan, confirmationToken: nil)
     }
 
     private func blockedEnvelope(

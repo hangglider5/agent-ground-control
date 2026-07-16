@@ -71,6 +71,56 @@ final class StoreTests: PersistenceTestCase {
         XCTAssertEqual(info.st_mode & S_IFMT, S_IFLNK)
     }
 
+    func testRecoveryCleanupRejectsLaterInvalidStaleCopyWithoutLosingNewOrQuarantinedOldStore()
+        async throws
+    {
+        let paths = try makePaths()
+        try Data("not a sqlite database".utf8).write(to: paths.databaseURL)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: paths.databaseURL.path
+        )
+        let oldArtifact = try FileArtifactSnapshot(url: paths.databaseURL)
+        let root = paths.databaseURL.deletingLastPathComponent()
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        XCTAssertEqual(chmod(outside.path, 0o755), 0)
+        let sentinel = outside.appendingPathComponent("sentinel")
+        try Data("outside-stale-target".utf8).write(to: sentinel)
+        let outsideBefore = try DirectoryArtifactSnapshot(url: outside)
+        let sentinelBefore = try FileArtifactSnapshot(url: sentinel)
+        let staleLink = root.appendingPathComponent(
+            ".sqlite-preflight-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        XCTAssertEqual(symlink(outside.path, staleLink.path), 0)
+
+        XCTAssertThrowsError(try GroundControlStore.recoverLocalData(paths: paths)) { error in
+            XCTAssertEqual(error as? PersistenceError, .cleanupFailed)
+        }
+
+        let recovered = try GroundControlStore(paths: paths)
+        let latest = try await recovered.latestSnapshot()
+        XCTAssertNil(latest)
+        let quarantine = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: nil
+            ).first { $0.lastPathComponent.hasPrefix(".reset-quarantine-") }
+        )
+        XCTAssertEqual(
+            try FileArtifactSnapshot(
+                url: quarantine.appendingPathComponent(paths.databaseURL.lastPathComponent)
+            ),
+            oldArtifact
+        )
+        XCTAssertEqual(try DirectoryArtifactSnapshot(url: outside), outsideBefore)
+        XCTAssertEqual(try FileArtifactSnapshot(url: sentinel), sentinelBefore)
+        var info = stat()
+        XCTAssertEqual(lstat(staleLink.path, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFLNK)
+    }
+
     func testLatestSnapshotRoundTripsCanonicalJSON() async throws {
         let paths = try makePaths()
         let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))

@@ -90,6 +90,46 @@ final class ActionCommandTests: XCTestCase {
             try Renderer.canonicalPlanData(from: response)
         )
     }
+
+    func testFailedAndPartiallySucceededReceiptsRenderBeforeCommandExitsSix() throws {
+        for outcome in [ActionOutcome.failed, .partiallySucceeded] {
+            let receipt = actionReceipt(outcome: outcome)
+            let response = WireResponse.success(
+                requestID: "confirm-\(outcome.rawValue)",
+                body: .receipt(receipt)
+            )
+
+            let result = try CommandExecution.result(
+                command: .cleanupConfirm(
+                    findingID: receipt.findingID,
+                    token: "must-not-render",
+                    json: false
+                ),
+                response: response
+            )
+
+            XCTAssertEqual(result.exitCode, 6)
+            XCTAssertTrue(result.output.contains(receipt.id.rawValue))
+            XCTAssertTrue(result.output.contains(outcome.rawValue))
+            XCTAssertFalse(result.output.contains("must-not-render"))
+        }
+    }
+
+    func testSucceededReceiptRendersAndExitsZero() throws {
+        let receipt = actionReceipt(outcome: .succeeded)
+        let result = try CommandExecution.result(
+            command: .cleanupConfirm(
+                findingID: receipt.findingID,
+                token: "must-not-render",
+                json: true
+            ),
+            response: .success(requestID: "confirm-success", body: .receipt(receipt))
+        )
+
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertTrue(result.output.contains(receipt.id.rawValue))
+        XCTAssertFalse(result.output.contains("must-not-render"))
+    }
 }
 
 private func actionPlan() -> ActionPlan {
@@ -109,5 +149,25 @@ private func actionPlan() -> ActionPlan {
         blockers: [],
         affectedRunIDs: [RunID("demo:one")],
         affectedResourceIDs: [ResourceID("process:one")]
+    )
+}
+
+private func actionReceipt(outcome: ActionOutcome) -> ActionReceipt {
+    let plan = actionPlan()
+    return ActionReceipt(
+        id: ActionReceiptID("receipt:\(outcome.rawValue)"),
+        planID: plan.id,
+        findingID: plan.findingID,
+        createdAt: plan.createdAt,
+        outcome: outcome,
+        preconditionResults: [],
+        operationResults: [
+            OperationResult(
+                operation: plan.operations[0],
+                succeeded: outcome == .succeeded,
+                errorCode: outcome == .succeeded ? nil : "postcondition_failed"
+            )
+        ],
+        postActionSnapshotID: SnapshotID("snapshot:after")
     )
 }

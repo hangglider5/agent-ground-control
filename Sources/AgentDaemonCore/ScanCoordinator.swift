@@ -13,11 +13,29 @@ public enum ScanReason: String, Codable, Sendable {
 
 protocol DaemonScanning: Actor {
     func scanNow(reason: ScanReason) async throws -> RuntimeSnapshot
+    func beginExclusiveScanPause() async -> ScanPauseLease
+    func scanWhilePaused(lease: ScanPauseLease, reason: ScanReason) async throws -> RuntimeSnapshot
+    func endExclusiveScanPause(_ lease: ScanPauseLease)
     func latestSnapshot() async throws -> RuntimeSnapshot?
     func startPeriodicScan(interval: Duration)
     func stopPeriodicScan()
     func dismissFinding(_ findingID: FindingID) async throws -> RuntimeSnapshot
     func prepareForDataReset() async throws
+}
+
+struct ScanPauseLease: Equatable, Sendable {
+    fileprivate let id: UUID
+    fileprivate let periodicInterval: Duration?
+
+    init(resumesPeriodicScanning: Bool) {
+        id = UUID()
+        periodicInterval = resumesPeriodicScanning ? .seconds(2) : nil
+    }
+
+    fileprivate init(periodicInterval: Duration?) {
+        id = UUID()
+        self.periodicInterval = periodicInterval
+    }
 }
 
 public actor ScanCoordinator {
@@ -36,6 +54,9 @@ public actor ScanCoordinator {
     private var currentSnapshot: RuntimeSnapshot?
     private var periodicTask: Task<Void, Never>?
     private var periodicGeneration: UUID?
+    private var periodicInterval: Duration?
+    private var scanPauseLease: ScanPauseLease?
+    private var scanPauseWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(
         scanner: any RuntimeScanning,
@@ -54,6 +75,69 @@ public actor ScanCoordinator {
     }
 
     public func scanNow(reason: ScanReason) async throws -> RuntimeSnapshot {
+        await waitForExclusiveScanPause()
+        try Task.checkCancellation()
+        return try await scanWithoutPauseCheck(reason: reason)
+    }
+
+    func beginExclusiveScanPause() async -> ScanPauseLease {
+        while scanPauseLease != nil { await waitForExclusiveScanPause() }
+        let lease = ScanPauseLease(
+            periodicInterval: periodicTask == nil ? nil : periodicInterval
+        )
+        scanPauseLease = lease
+        stopPeriodicScan()
+        while let running = inFlight {
+            _ = try? await awaitAndFinish(running)
+        }
+        return lease
+    }
+
+    func scanWhilePaused(
+        lease: ScanPauseLease,
+        reason: ScanReason
+    ) async throws -> RuntimeSnapshot {
+        guard scanPauseLease == lease else { throw ScanCoordinatorError.invalidPauseLease }
+        try Task.checkCancellation()
+        return try await scanWithoutPauseCheck(reason: reason)
+    }
+
+    func endExclusiveScanPause(_ lease: ScanPauseLease) {
+        guard scanPauseLease == lease else { return }
+        scanPauseLease = nil
+        if let interval = lease.periodicInterval { startPeriodicScan(interval: interval) }
+        let waiters = Array(scanPauseWaiters.values)
+        scanPauseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    func exclusiveScanPauseWaiterCount() -> Int { scanPauseWaiters.count }
+
+    func hasExclusiveScanPause() -> Bool { scanPauseLease != nil }
+
+    func hasPeriodicScanTask() -> Bool { periodicTask != nil }
+
+    private func waitForExclusiveScanPause() async {
+        guard scanPauseLease != nil else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || scanPauseLease == nil {
+                    continuation.resume()
+                } else {
+                    scanPauseWaiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelScanPauseWaiter(id) }
+        }
+    }
+
+    private func cancelScanPauseWaiter(_ id: UUID) {
+        scanPauseWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    private func scanWithoutPauseCheck(reason: ScanReason) async throws -> RuntimeSnapshot {
         if reason == .periodic, let running = inFlight {
             return try await awaitAndFinish(running)
         }
@@ -166,6 +250,7 @@ public actor ScanCoordinator {
 
     public func startPeriodicScan(interval: Duration = .seconds(2)) {
         guard periodicTask == nil else { return }
+        periodicInterval = interval
         let generation = UUID()
         periodicGeneration = generation
         let clock = self.clock
@@ -186,6 +271,7 @@ public actor ScanCoordinator {
         periodicGeneration = nil
         periodicTask?.cancel()
         periodicTask = nil
+        periodicInterval = nil
     }
 
     private func isCurrentPeriodicGeneration(_ generation: UUID) -> Bool {
@@ -240,4 +326,4 @@ public actor ScanCoordinator {
 
 extension ScanCoordinator: DaemonScanning {}
 
-enum ScanCoordinatorError: Error { case findingNotFound }
+enum ScanCoordinatorError: Error { case findingNotFound, invalidPauseLease }

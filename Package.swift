@@ -104,7 +104,7 @@ let package = Package(
             dependencies: [
                 "AgentDaemonCore", "AgentCtlCore", "DemoLab", "GroundControlModel",
                 "ActionPlanner", "NativeExecutor", "Persistence", "RuntimeObserver",
-                "OwnershipGraph", "RuleEngine", "SystemSupport",
+                "OwnershipGraph", "RuleEngine", "SystemSupport", "LocalProtocol",
             ]
         ),
     ],

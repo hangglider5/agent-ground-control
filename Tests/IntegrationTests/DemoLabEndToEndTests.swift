@@ -3,6 +3,7 @@ import Darwin
 import DemoLab
 import Foundation
 import GroundControlModel
+import LocalProtocol
 import NativeExecutor
 import OwnershipGraph
 import Persistence
@@ -15,20 +16,19 @@ import XCTest
 
 final class DemoLabEndToEndTests: XCTestCase {
     func testParentExitLeavesBrowserOrphan() async throws {
-        let harness = try Harness()
+        let harness = try await Harness()
         addTeardownBlock { try await harness.close() }
         _ = try await harness.controller.start(.orphanBrowser)
-        _ = try await harness.coordinator.scanNow(reason: .manual)
-        try await Task.sleep(for: .milliseconds(1_200))
-
-        let snapshot = try await harness.coordinator.scanNow(reason: .manual)
+        let snapshot = try await harness.scanUntil {
+            $0.findings.contains { $0.kind == .orphanBrowser }
+        }
 
         XCTAssertTrue(snapshot.findings.contains { $0.kind == .orphanBrowser })
         XCTAssertTrue(snapshot.runs.contains { $0.agentKind == .demo && $0.state == .orphaned })
     }
 
     func testTwoFixtureRunsProduceOnePortOwnershipConflict() async throws {
-        let harness = try Harness()
+        let harness = try await Harness()
         addTeardownBlock { try await harness.close() }
         _ = try await harness.controller.start(.portConflict)
 
@@ -40,12 +40,14 @@ final class DemoLabEndToEndTests: XCTestCase {
     }
 
     func testDirtyWorktreeBlocksPreviewAndIssuesNoToken() async throws {
-        let harness = try Harness()
+        let harness = try await Harness()
         addTeardownBlock { try await harness.close() }
         _ = try await harness.controller.start(.dirtyWorktree)
-        _ = try await harness.coordinator.scanNow(reason: .manual)
-        try await Task.sleep(for: .milliseconds(1_200))
-        let snapshot = try await harness.coordinator.scanNow(reason: .manual)
+        let snapshot = try await harness.scanUntil {
+            $0.findings.contains {
+                $0.kind == .orphanBrowser || $0.kind == .orphanProcessTree
+            }
+        }
         let finding = try XCTUnwrap(
             snapshot.findings.first {
                 $0.kind == .orphanBrowser || $0.kind == .orphanProcessTree
@@ -59,7 +61,7 @@ final class DemoLabEndToEndTests: XCTestCase {
     }
 
     func testAdapterTimeoutKeepsProcessObservationsAvailable() async throws {
-        let harness = try Harness()
+        let harness = try await Harness()
         addTeardownBlock { try await harness.close() }
         _ = try await harness.controller.start(.adapterTimeout)
 
@@ -77,21 +79,29 @@ final class DemoLabEndToEndTests: XCTestCase {
     }
 
     func testEligibleOrphanTerminatesAndRecordsSucceededReceipt() async throws {
-        let harness = try Harness()
+        let harness = try await Harness()
         addTeardownBlock { try await harness.close() }
         _ = try await harness.controller.start(.orphanBrowser)
-        _ = try await harness.coordinator.scanNow(reason: .manual)
-        try await Task.sleep(for: .milliseconds(1_200))
-        let orphaned = try await harness.coordinator.scanNow(reason: .manual)
+        let orphaned = try await harness.scanUntil {
+            $0.findings.contains { $0.kind == .orphanBrowser }
+        }
         let finding = try XCTUnwrap(orphaned.findings.first { $0.kind == .orphanBrowser })
         let affectedBefore = Set(finding.resourceIDs)
-        let preview = try await harness.actions.preview(findingID: finding.id)
+        let previewResponse = try await harness.client.send(.planCleanup(finding.id))
+        guard case .plan(let preview)? = previewResponse.body else {
+            return XCTFail("Expected cleanup plan over daemon socket")
+        }
         let token = try XCTUnwrap(
             preview.confirmationToken,
             "blockers: \(preview.plan.blockers.map(\.code))"
         )
 
-        let receipt = try await harness.actions.confirm(findingID: finding.id, token: token)
+        let confirmResponse = try await harness.client.send(
+            .confirmCleanup(findingID: finding.id, confirmationToken: token)
+        )
+        guard case .receipt(let receipt)? = confirmResponse.body else {
+            return XCTFail("Expected cleanup receipt over daemon socket")
+        }
         let latestSnapshot = try await harness.store.latestSnapshot()
         let after = try XCTUnwrap(latestSnapshot)
         let receipts = try await harness.store.listReceipts(limit: 10)
@@ -103,7 +113,7 @@ final class DemoLabEndToEndTests: XCTestCase {
     }
 
     func testUnknownRunReturnsNoToken() async throws {
-        let harness = try Harness(ruleEvaluator: UnknownEligibleEvaluator())
+        let harness = try await Harness(ruleEvaluator: UnknownEligibleEvaluator())
         addTeardownBlock { try await harness.close() }
         _ = try await harness.controller.start(.adapterTimeout)
         let snapshot = try await harness.coordinator.scanNow(reason: .manual)
@@ -114,6 +124,32 @@ final class DemoLabEndToEndTests: XCTestCase {
         XCTAssertNil(preview.confirmationToken)
         XCTAssertTrue(preview.plan.blockers.contains { $0.code == .unknownRun })
     }
+
+    func testWireDemoStartCreatesCompleteSuiteAndStopCleansEveryScenario() async throws {
+        let harness = try await Harness()
+        addTeardownBlock { try await harness.close() }
+
+        let started = try await harness.client.send(.demo(.start))
+        guard case .demoStatus(let startedJSON)? = started.body else {
+            return XCTFail("Expected demo status over daemon socket")
+        }
+        let registry = try JSONDecoder.groundControl.decode(
+            DemoRegistry.self,
+            from: Data(startedJSON.utf8)
+        )
+        XCTAssertEqual(registry.runs.count, 5)
+        XCTAssertEqual(
+            Set(registry.runs.map { $0.runID.rawValue.split(separator: ":")[1] }),
+            Set(DemoScenarioID.allCases.map { Substring($0.rawValue) })
+        )
+
+        let status = try await harness.client.send(.demo(.status))
+        XCTAssertEqual(status.body, .demoStatus(startedJSON))
+        let stopped = try await harness.client.send(.demo(.stop))
+        XCTAssertEqual(stopped.body, .demoStatus("stopped"))
+        let afterStop = try await harness.demoStatus()
+        XCTAssertEqual(afterStop, DemoRegistry())
+    }
 }
 
 private final class Harness: @unchecked Sendable {
@@ -122,9 +158,11 @@ private final class Harness: @unchecked Sendable {
     let coordinator: ScanCoordinator
     let actions: ActionCoordinator
     let store: GroundControlStore
+    let client: DaemonClient
     private let paths: GroundControlPaths
+    private let server: DaemonServer
 
-    init(ruleEvaluator: any RuleEvaluating = RuleEngine.default) throws {
+    init(ruleEvaluator: any RuleEvaluating = RuleEngine.default) async throws {
         root = URL(
             fileURLWithPath: "/private/tmp/agc-e2e-\(UUID().uuidString)",
             isDirectory: true
@@ -138,11 +176,13 @@ private final class Harness: @unchecked Sendable {
         self.paths = paths
         let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(".build/debug/agent-fixture")
+            .resolvingSymlinksInPath()
         controller = DemoController(paths: paths, fixtureExecutableURL: fixtureURL)
         store = try GroundControlStore(paths: paths)
         let scanner = DemoRuntimeScanner(
             base: RuntimeScanner(),
-            registryURL: paths.demoRegistryURL
+            registryURL: paths.demoRegistryURL,
+            fixtureExecutableURL: fixtureURL
         )
         let coordinator = ScanCoordinator(
             scanner: scanner,
@@ -163,10 +203,21 @@ private final class Harness: @unchecked Sendable {
             clock: SystemClock(),
             eventPublisher: { _ in }
         )
+        let service = AgentDaemonService(
+            scanCoordinator: coordinator,
+            store: store,
+            startupFailure: nil,
+            actionCoordinator: actions,
+            demoController: controller
+        )
+        server = try DaemonServer(socketURL: paths.socketURL)
+        client = DaemonClient(socketURL: paths.socketURL)
+        try await server.start { request in await service.handle(request) }
     }
 
     func close() async throws {
         let registry = try? await controller.status()
+        await server.stop()
         try await controller.stop()
         for identity in registry?.runs.flatMap(\.fixtureProcessIdentities) ?? []
         where DemoProcessIdentity.stillMatches(identity) {
@@ -184,6 +235,24 @@ private final class Harness: @unchecked Sendable {
         guard !FileManager.default.fileExists(atPath: root.path) else {
             throw IntegrationCleanupError.temporaryRootStillPresent
         }
+    }
+
+    func scanUntil(
+        timeout: Duration = .seconds(5),
+        _ predicate: (RuntimeSnapshot) -> Bool
+    ) async throws -> RuntimeSnapshot {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        repeat {
+            let snapshot = try await coordinator.scanNow(reason: .manual)
+            if predicate(snapshot) { return snapshot }
+            try await clock.sleep(for: .milliseconds(50))
+        } while clock.now < deadline
+        throw IntegrationCleanupError.deadlineExceeded
+    }
+
+    func demoStatus() async throws -> DemoRegistry {
+        try await controller.status()
     }
 
     private static func canBind(port: UInt16) -> Bool {
@@ -208,6 +277,7 @@ private enum IntegrationCleanupError: Error {
     case portStillListening(UInt16)
     case socketStillPresent
     case temporaryRootStillPresent
+    case deadlineExceeded
 }
 
 private struct UnknownEligibleEvaluator: RuleEvaluating {
