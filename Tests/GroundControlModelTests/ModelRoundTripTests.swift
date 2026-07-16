@@ -28,6 +28,23 @@ final class ModelRoundTripTests: XCTestCase {
         )
         XCTAssertEqual(first.adapterMetadata, second.adapterMetadata)
         XCTAssertEqual(first.adapterMetadata.count, 1)
+        XCTAssertEqual(
+            first.adapterMetadata[0].capability,
+            .degraded(reason: "adapter_metadata_conflict")
+        )
+        XCTAssertNil(first.adapterMetadata[0].detectedVersion)
+
+        let duplicateAvailable = RuntimeSnapshot(
+            id: SnapshotID("snapshot:duplicate-available"),
+            observedAt: Date(timeIntervalSince1970: 1),
+            runs: [], resources: [], edges: [], findings: [], capabilityErrors: [],
+            adapterMetadata: [available, available]
+        )
+        XCTAssertEqual(
+            duplicateAvailable.adapterMetadata[0].capability,
+            .degraded(reason: "adapter_metadata_conflict")
+        )
+        XCTAssertEqual(duplicateAvailable.adapterMetadata[0].detectedVersion, "2")
 
         var object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: JSONEncoder.groundControl.encode(first))

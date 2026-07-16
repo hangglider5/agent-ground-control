@@ -37,28 +37,39 @@ indirect enum StrictJSONValue: Sendable {
 }
 
 enum StrictJSON {
-    static func parse(_ data: Data) -> StrictJSONValue? {
-        var parser = Parser(bytes: Array(data))
+    static let defaultMaximumDepth = 64
+
+    static func parse(
+        _ data: Data,
+        maximumDepth: Int = defaultMaximumDepth
+    ) -> StrictJSONValue? {
+        guard maximumDepth > 0 else { return nil }
+        var parser = Parser(bytes: Array(data), maximumDepth: maximumDepth)
         return try? parser.parseDocument()
     }
 
     private struct Parser {
         let bytes: [UInt8]
+        let maximumDepth: Int
         var index = 0
 
         mutating func parseDocument() throws -> StrictJSONValue {
             skipWhitespace()
-            let value = try parseValue()
+            let value = try parseValue(depth: 0)
             skipWhitespace()
             guard index == bytes.count else { throw ParseError.invalid }
             return value
         }
 
-        mutating func parseValue() throws -> StrictJSONValue {
+        mutating func parseValue(depth: Int) throws -> StrictJSONValue {
             guard index < bytes.count else { throw ParseError.invalid }
             switch bytes[index] {
-            case 0x7B: return try parseObject()
-            case 0x5B: return try parseArray()
+            case 0x7B:
+                guard depth < maximumDepth else { throw ParseError.invalid }
+                return try parseObject(depth: depth + 1)
+            case 0x5B:
+                guard depth < maximumDepth else { throw ParseError.invalid }
+                return try parseArray(depth: depth + 1)
             case 0x22: return .string(try parseString())
             case 0x74: try consume("true"); return .bool(true)
             case 0x66: try consume("false"); return .bool(false)
@@ -68,7 +79,7 @@ enum StrictJSON {
             }
         }
 
-        mutating func parseObject() throws -> StrictJSONValue {
+        mutating func parseObject(depth: Int) throws -> StrictJSONValue {
             index += 1
             skipWhitespace()
             var object = [String: StrictJSONValue]()
@@ -80,7 +91,7 @@ enum StrictJSON {
                 skipWhitespace()
                 guard consumeIf(0x3A) else { throw ParseError.invalid }
                 skipWhitespace()
-                object[key] = try parseValue()
+                object[key] = try parseValue(depth: depth)
                 skipWhitespace()
                 if consumeIf(0x7D) { return .object(object) }
                 guard consumeIf(0x2C) else { throw ParseError.invalid }
@@ -88,13 +99,13 @@ enum StrictJSON {
             }
         }
 
-        mutating func parseArray() throws -> StrictJSONValue {
+        mutating func parseArray(depth: Int) throws -> StrictJSONValue {
             index += 1
             skipWhitespace()
             var array = [StrictJSONValue]()
             if consumeIf(0x5D) { return .array(array) }
             while true {
-                array.append(try parseValue())
+                array.append(try parseValue(depth: depth))
                 skipWhitespace()
                 if consumeIf(0x5D) { return .array(array) }
                 guard consumeIf(0x2C) else { throw ParseError.invalid }

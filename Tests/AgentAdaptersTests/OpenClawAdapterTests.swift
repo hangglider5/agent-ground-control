@@ -195,6 +195,57 @@ final class OpenClawAdapterTests: XCTestCase {
         }
     }
 
+    func testDeeplyNestedStatusDegradesWithoutCrashing() async throws {
+        let deep = String(repeating: "[", count: 65) + "0" + String(repeating: "]", count: 65)
+        let fixture = Self.nestedStatus.replacingOccurrences(
+            of: #""lastError":"PRIVATE_PREVIEW""#,
+            with: #""lastError":\#(deep)"#
+        )
+        let result = try await OpenClawAdapter(
+            runner: RecordingCommandRunner(stdout: fixture),
+            currentUID: 501,
+            executableTrust: AlwaysTrustedExecutable()
+        ).probe(context: .openClaw)
+
+        XCTAssertEqual(result.identities, [])
+        XCTAssertEqual(result.capability, .degraded(reason: "openclaw_status_untrusted"))
+    }
+
+    func testWholeAdapterDeadlinePreventsLateSecureStagingSpawn() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/agc-openclaw-deadline-\(UUID().uuidString)")
+        let executable = root.appendingPathComponent("openclaw")
+        let staging = URL(fileURLWithPath: "/private/tmp/agc-openclaw-stage-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: staging)
+        }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let spawns = SpawnCountRecorder()
+        let adapter = OpenClawAdapter(
+            runner: ProcessGroupCommandRunner(
+                onSpawn: { _ in spawns.record() },
+                stagingBaseURL: staging
+            ),
+            currentUID: getuid(),
+            executableTrust: POSIXDirectExecutableTrust(),
+            runtimeRevalidator: DelayedOpenClawRuntimeRevalidator(delay: .milliseconds(550))
+        )
+        let coordinator = try AdapterCoordinator(
+            validatingAdapters: [adapter],
+            deadline: .milliseconds(450)
+        )
+        let clock = ContinuousClock()
+        let started = clock.now
+
+        _ = await coordinator.probeAll(context: .openClaw(executablePath: executable.path))
+
+        XCTAssertLessThanOrEqual(started.duration(to: clock.now), .milliseconds(500))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(spawns.count, 0)
+    }
+
     private static let nestedStatus =
         #"{"cli":{"version":"2026.7.16","entrypoint":"PRIVATE_PATH"},"service":{"label":"ai.openclaw.personal","loaded":true,"loadedText":"loaded","notLoadedText":"not loaded","runtime":{"status":"running","pid":42},"command":{"programArguments":["PRIVATE_TOKEN"],"environment":{"OPENCLAW_PROFILE":"personal","SECRET":"PRIVATE_TOKEN"},"sourcePath":"PRIVATE_PATH"}},"gateway":{"bindMode":"loopback","bindHost":"127.0.0.1","port":18789,"portSource":"service args","probeUrl":"ws://127.0.0.1:18789"},"port":{"port":18789,"status":"busy","listeners":[],"hints":[]},"rpc":{"ok":true},"extraServices":[],"lastError":"PRIVATE_PREVIEW","config":{"cli":{"path":"PRIVATE_PATH","exists":true,"valid":true}},"pluginVersionDrift":{"title":"PRIVATE_TITLE","model":"PRIVATE_MODEL"}}"#
 }
@@ -205,6 +256,21 @@ private actor SequenceOpenClawRuntimeRevalidator: HermesRuntimeRevalidating {
     func validate(identity _: ProcessIdentity, port _: PortObservation) async -> Bool {
         values.isEmpty ? false : values.removeFirst()
     }
+}
+
+private struct DelayedOpenClawRuntimeRevalidator: HermesRuntimeRevalidating {
+    let delay: Duration
+    func validate(identity _: ProcessIdentity, port _: PortObservation) async -> Bool {
+        try? await Task.sleep(for: delay)
+        return true
+    }
+}
+
+private final class SpawnCountRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+    var count: Int { lock.withLock { storage } }
+    func record() { lock.withLock { storage += 1 } }
 }
 
 private actor RecordingCommandRunner: CommandRunning {

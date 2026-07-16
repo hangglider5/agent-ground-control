@@ -12,19 +12,42 @@ protocol CodexControlSocketInspecting: Sendable {
     func inspect(_ socketURL: URL, currentUID: uid_t) -> CodexControlSocketStatus
 }
 
+protocol DeadlineAwareCodexControlSocketInspecting: CodexControlSocketInspecting {
+    func inspect(
+        _ socketURL: URL,
+        currentUID: uid_t,
+        deadline: AdapterProbeDeadline
+    ) -> CodexControlSocketStatus
+}
+
 protocol CodexSocketOpening: Sendable {
     func open(_ socketURL: URL) async throws
 }
 
 struct POSIXCodexSocketInspector: CodexControlSocketInspecting {
     func inspect(_ socketURL: URL, currentUID: uid_t) -> CodexControlSocketStatus {
+        inspect(
+            socketURL,
+            currentUID: currentUID,
+            deadline: AdapterProbeDeadline(after: ProbeBudgets.adapterTotal)
+        )
+    }
+
+    func inspect(
+        _ socketURL: URL,
+        currentUID: uid_t,
+        deadline: AdapterProbeDeadline
+    ) -> CodexControlSocketStatus {
         SecurePathWalker().inspectPrivateUnixSocket(
             at: socketURL.path,
             currentUID: currentUID,
-            privateDirectoryCount: 2
+            privateDirectoryCount: 2,
+            deadline: deadline
         )
     }
 }
+
+extension POSIXCodexSocketInspector: DeadlineAwareCodexControlSocketInspecting {}
 
 private struct DisabledCodexSocketOpener: CodexSocketOpening {
     func open(_: URL) async throws {
@@ -75,12 +98,25 @@ package struct CodexAdapter: AgentAdapter {
         configuredPathIsTrusted = socketURL.path.hasPrefix("/")
     }
 
-    package func probe(context _: AdapterProbeContext) async throws -> AdapterProbeResult {
+    package func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
         _ = opener
+        let deadline = context.deadline ?? AdapterProbeDeadline(after: ProbeBudgets.adapterTotal)
+        guard !deadline.isExpired, !Task.isCancelled else {
+            return unavailable("adapter_probe_timed_out")
+        }
         guard configuredPathIsTrusted else {
             return unavailable("codex_control_socket_untrusted")
         }
-        switch inspector.inspect(socketURL, currentUID: currentUID) {
+        let status: CodexControlSocketStatus
+        if let bounded = inspector as? any DeadlineAwareCodexControlSocketInspecting {
+            status = bounded.inspect(socketURL, currentUID: currentUID, deadline: deadline)
+        } else {
+            status = inspector.inspect(socketURL, currentUID: currentUID)
+        }
+        guard !deadline.isExpired, !Task.isCancelled else {
+            return unavailable("adapter_probe_timed_out")
+        }
+        switch status {
         case .absent:
             return unavailable("codex_control_socket_not_present")
         case .untrusted:

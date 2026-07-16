@@ -33,6 +33,10 @@ public final class TestClock: Clock, @unchecked Sendable {
         lock.withLock { wallTime }
     }
 
+    var pendingSleeperCount: Int {
+        lock.withLock { sleepers.count }
+    }
+
     public func sleep(for duration: Duration) async throws {
         let interval = duration.timeInterval
         guard interval > 0 else { return }

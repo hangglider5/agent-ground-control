@@ -18,21 +18,72 @@ final class ProcessGroupCommandRunnerTests: XCTestCase {
         XCTAssertEqual(output.totalCount, 5)
     }
 
-    func testLingeringRegistryBlocksSameExecutableUntilExitCallbackReapsPID() {
+    func testLingeringRegistryRootExitOnlyReapsAndGroupExitReleasesExecutable() {
         let watcher = FakeProcessExitWatcher()
+        let groupWatcher = FakeProcessGroupExitWatcher()
         let reaped = LockedPIDs()
         let registry = LingeringProcessRegistry(
             exitWatcher: watcher,
+            groupExitWatcher: groupWatcher,
             reap: { reaped.append($0) }
         )
 
-        registry.register(executable: "/bin/tool", pid: 42)
+        registry.register(executable: "/bin/tool", rootPID: 42, processGroup: 84)
         XCTAssertFalse(registry.canSpawn(executable: "/bin/tool"))
         XCTAssertTrue(registry.canSpawn(executable: "/bin/other"))
 
         watcher.complete(pid: 42)
         XCTAssertEqual(reaped.values, [42])
+        XCTAssertFalse(registry.canSpawn(executable: "/bin/tool"))
+
+        groupWatcher.complete(processGroup: 84)
         XCTAssertTrue(registry.canSpawn(executable: "/bin/tool"))
+    }
+
+    func testRootExitWithTermIgnoringGrandchildBlocksSameExecutableUntilWholeGroupIsGone() async throws {
+        let registry = LingeringProcessRegistry()
+        let runner = ProcessGroupCommandRunner(
+            terminationGrace: .milliseconds(20),
+            lingeringRegistry: registry
+        )
+        let request = CommandRequest(
+            executable: "/bin/sh",
+            arguments: ["-c", "(trap '' TERM; sleep 0.25) & exit 0"],
+            environment: [:],
+            timeout: .milliseconds(20),
+            maximumOutputBytes: 1_024
+        )
+
+        do {
+            _ = try await runner.run(request)
+            XCTFail("Expected unconfirmed group termination")
+        } catch {
+            XCTAssertEqual(error as? AdapterProbeRunnerError, .terminationUnconfirmed)
+        }
+
+        do {
+            _ = try await runner.run(
+                CommandRequest(
+                    executable: "/bin/sh",
+                    arguments: ["-c", "exit 0"],
+                    environment: [:],
+                    timeout: .milliseconds(100),
+                    maximumOutputBytes: 1_024
+                ))
+            XCTFail("Expected lingering executable gate")
+        } catch {
+            XCTAssertEqual(error as? AdapterProbeRunnerError, .terminationUnconfirmed)
+        }
+
+        try await waitUntil(timeout: .seconds(1)) { registry.canSpawn(executable: "/bin/sh") }
+        _ = try await runner.run(
+            CommandRequest(
+                executable: "/bin/sh",
+                arguments: ["-c", "exit 0"],
+                environment: [:],
+                timeout: .milliseconds(100),
+                maximumOutputBytes: 1_024
+            ))
     }
 
     func testUnconfirmedTimeoutSignalsWholeGroupWithTermAndClosesPipes() {
@@ -174,6 +225,20 @@ private final class FakeProcessExitWatcher: ProcessExitWatching, @unchecked Send
 
     func complete(pid: pid_t) {
         let callback = lock.withLock { callbacks.removeValue(forKey: pid) }
+        callback?()
+    }
+}
+
+private final class FakeProcessGroupExitWatcher: ProcessGroupExitWatching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var callbacks: [pid_t: @Sendable () -> Void] = [:]
+
+    func watch(processGroup: pid_t, onExit: @escaping @Sendable () -> Void) {
+        lock.withLock { callbacks[processGroup] = onExit }
+    }
+
+    func complete(processGroup: pid_t) {
+        let callback = lock.withLock { callbacks.removeValue(forKey: processGroup) }
         callback?()
     }
 }

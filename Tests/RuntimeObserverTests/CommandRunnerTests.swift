@@ -153,7 +153,11 @@ final class CommandRunnerTests: XCTestCase {
             return true
         }
 
-        await Task.yield()
+        let registrationDeadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while clock.pendingSleeperCount == 0, ContinuousClock.now < registrationDeadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(clock.pendingSleeperCount, 1)
         clock.advance(by: .seconds(5))
 
         let resumed = try await sleeper.value

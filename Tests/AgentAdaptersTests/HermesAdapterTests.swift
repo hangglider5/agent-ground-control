@@ -230,6 +230,22 @@ final class HermesAdapterTests: XCTestCase {
         )
     }
 
+    func testDeeplyNestedHealthDegradesWithoutCrashing() async throws {
+        let deep = String(repeating: "[", count: 65) + "0" + String(repeating: "]", count: 65)
+        let body = Data(
+            "{\"status\":\"ok\",\"platform\":\"hermes-agent\",\"version\":\"1\",\"deep\":\(deep)}".utf8
+        )
+        let result = try await HermesAdapter(
+            http: RecordingHermesHTTP(result: .success(body)),
+            currentUID: 501,
+            executableTrust: AlwaysTrustedHermesExecutable(),
+            revalidator: SequenceHermesRevalidator([true, true])
+        ).probe(context: .hermes)
+
+        XCTAssertEqual(result.identities, [])
+        XCTAssertEqual(result.capability, .degraded(reason: "hermes_health_untrusted"))
+    }
+
     func testExecutableVnodeIsRevalidatedAfterHealthBeforeIdentityEmission() async throws {
         let trust = SequenceHermesExecutableTrust([true, true, false])
         let result = try await HermesAdapter(
@@ -267,6 +283,63 @@ final class HermesAdapterTests: XCTestCase {
             )
         )
     }
+
+    func testWholeAdapterDeadlineIncludesDelayedRevalidationAndHTTP() async throws {
+        let body = #"{"status":"ok","platform":"hermes-agent","version":"1"}"#
+        let fixture = try OneShotHTTPFixture(
+            response:
+                "HTTP/1.1 200 OK\r\nContent-Length: 55\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\(body)",
+            closeDelayMicroseconds: 650_000
+        )
+        defer { fixture.stop() }
+        let adapter = HermesAdapter(
+            http: LoopbackHTTPClient(),
+            currentUID: 501,
+            executableTrust: AlwaysTrustedHermesExecutable(),
+            revalidator: DelayedSequenceHermesRevalidator(
+                delays: [.milliseconds(100), .zero],
+                values: [true, true]
+            )
+        )
+        let clock = ContinuousClock()
+        let started = clock.now
+
+        _ = try await adapter.probe(
+            context: .hermes(port: fixture.port).withDeadline(after: .milliseconds(450))
+        )
+
+        XCTAssertLessThanOrEqual(started.duration(to: clock.now), .milliseconds(500))
+    }
+
+    func testWholeAdapterDeadlinePreventsLateHTTPConnect() async throws {
+        let http = RecordingHermesHTTP(
+            result: .success(
+                Data(#"{"status":"ok","platform":"hermes-agent","version":"1"}"#.utf8)
+            )
+        )
+        let adapter = HermesAdapter(
+            http: http,
+            currentUID: 501,
+            executableTrust: AlwaysTrustedHermesExecutable(),
+            revalidator: DelayedSequenceHermesRevalidator(
+                delays: [.milliseconds(550)],
+                values: [true]
+            )
+        )
+        let coordinator = try AdapterCoordinator(
+            validatingAdapters: [adapter],
+            deadline: .milliseconds(450)
+        )
+        let clock = ContinuousClock()
+        let started = clock.now
+
+        _ = await coordinator.probeAll(context: .hermes)
+
+        XCTAssertLessThanOrEqual(started.duration(to: clock.now), .milliseconds(500))
+        try await Task.sleep(for: .milliseconds(100))
+        let requestCount = await http.requestCount
+        XCTAssertEqual(requestCount, 0)
+    }
 }
 
 private final class SequenceHermesExecutableTrust: ExecutableTrustChecking, @unchecked Sendable {
@@ -302,6 +375,20 @@ private actor SequenceHermesRevalidator: HermesRuntimeRevalidating {
     init(_ values: [Bool]) { self.values = values }
     func validate(identity _: ProcessIdentity, port _: PortObservation) async -> Bool {
         callCount += 1
+        return values.isEmpty ? false : values.removeFirst()
+    }
+}
+
+private actor DelayedSequenceHermesRevalidator: HermesRuntimeRevalidating {
+    private var delays: [Duration]
+    private var values: [Bool]
+    init(delays: [Duration], values: [Bool]) {
+        self.delays = delays
+        self.values = values
+    }
+    func validate(identity _: ProcessIdentity, port _: PortObservation) async -> Bool {
+        let delay = delays.isEmpty ? .zero : delays.removeFirst()
+        try? await Task.sleep(for: delay)
         return values.isEmpty ? false : values.removeFirst()
     }
 }
@@ -392,7 +479,9 @@ private final class OneShotHTTPFixture: @unchecked Sendable {
 private extension AdapterProbeContext {
     static var hermes: AdapterProbeContext { hermes(executablePath: "/opt/agc/hermes") }
 
-    static func hermes(executablePath: String) -> AdapterProbeContext {
+    static func hermes(executablePath: String = "/opt/agc/hermes", port: UInt16 = 8642)
+        -> AdapterProbeContext
+    {
         let observedAt = Date(timeIntervalSince1970: 2)
         let processID = ResourceID("process:hermes")
         let identity = ProcessIdentity(
@@ -419,7 +508,7 @@ private extension AdapterProbeContext {
                     PortObservation(
                         transport: "tcp",
                         localAddress: "127.0.0.1",
-                        port: 8642,
+                        port: port,
                         ownerProcessID: processID
                     )
                 ],

@@ -43,8 +43,11 @@ final class PinnedExecutable: @unchecked Sendable {
         return Self.sameVnode(held, current)
     }
 
-    func makeExecutionLink(stagingArea: PinnedStagingArea) throws -> PinnedExecutionLink {
-        try stagingArea.createExecutionLink(for: self)
+    func makeExecutionLink(
+        stagingArea: PinnedStagingArea,
+        deadline: AdapterProbeDeadline? = nil
+    ) throws -> PinnedExecutionLink {
+        try stagingArea.createExecutionLink(for: self, deadline: deadline)
     }
 
     private static func sameVnode(_ lhs: stat, _ rhs: stat) -> Bool {
@@ -103,19 +106,22 @@ struct PinnedStagingArea: Sendable {
         self.currentUID = currentUID
     }
 
-    func prepareAndScavenge() throws {
-        let descriptor = try openPreparedBase()
+    func prepareAndScavenge(deadline: AdapterProbeDeadline? = nil) throws {
+        let descriptor = try openPreparedBase(deadline: deadline)
         defer { Darwin.close(descriptor) }
-        try scavenge(baseDescriptor: descriptor)
+        try scavenge(baseDescriptor: descriptor, deadline: deadline)
     }
 
-    fileprivate func createExecutionLink(for executable: PinnedExecutable) throws
-        -> PinnedExecutionLink
-    {
+    fileprivate func createExecutionLink(
+        for executable: PinnedExecutable,
+        deadline: AdapterProbeDeadline? = nil
+    ) throws -> PinnedExecutionLink {
+        try check(deadline)
         guard executable.stillMatchesOriginalPath() else { throw SecurePathWalkError.untrusted }
-        let baseDescriptor = try openPreparedBase()
+        let baseDescriptor = try openPreparedBase(deadline: deadline)
         do {
-            try scavenge(baseDescriptor: baseDescriptor)
+            try scavenge(baseDescriptor: baseDescriptor, deadline: deadline)
+            try check(deadline)
             let directoryName = "probe-\(UUID().uuidString.lowercased())"
             guard mkdirat(baseDescriptor, directoryName, 0o700) == 0 else {
                 throw SecurePathWalkError.untrusted
@@ -123,14 +129,16 @@ struct PinnedStagingArea: Sendable {
             let directoryDescriptor = openat(
                 baseDescriptor,
                 directoryName,
-                O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
             )
             guard directoryDescriptor >= 0 else {
                 _ = unlinkat(baseDescriptor, directoryName, AT_REMOVEDIR)
                 throw SecurePathWalkError.untrusted
             }
             do {
+                try check(deadline)
                 try createMarker(in: directoryDescriptor)
+                try check(deadline)
                 guard
                     linkat(
                         executable.parentDescriptor,
@@ -140,6 +148,7 @@ struct PinnedStagingArea: Sendable {
                         0
                     ) == 0
                 else { throw SecurePathWalkError.untrusted }
+                try check(deadline)
                 var staged = stat()
                 guard fstatat(directoryDescriptor, "probe", &staged, AT_SYMLINK_NOFOLLOW) == 0,
                     staged.st_dev == executable.device,
@@ -165,14 +174,16 @@ struct PinnedStagingArea: Sendable {
         }
     }
 
-    private func openPreparedBase() throws -> Int32 {
+    private func openPreparedBase(deadline: AdapterProbeDeadline?) throws -> Int32 {
+        try check(deadline)
         guard baseURL.path.hasPrefix("/private/tmp/"),
             baseURL.deletingLastPathComponent().path == "/private/tmp",
             !baseURL.lastPathComponent.isEmpty
         else { throw SecurePathWalkError.untrusted }
-        let temporary = open("/private/tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        let temporary = open("/private/tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard temporary >= 0 else { throw SecurePathWalkError.untrusted }
         defer { Darwin.close(temporary) }
+        try check(deadline)
         let name = baseURL.lastPathComponent
         var created = false
         if mkdirat(temporary, name, 0o700) == 0 {
@@ -180,8 +191,18 @@ struct PinnedStagingArea: Sendable {
         } else if errno != EEXIST {
             throw SecurePathWalkError.untrusted
         }
-        let descriptor = openat(temporary, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        let descriptor = openat(
+            temporary,
+            name,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        )
         guard descriptor >= 0 else { throw SecurePathWalkError.untrusted }
+        do {
+            try check(deadline)
+        } catch {
+            Darwin.close(descriptor)
+            throw error
+        }
         var metadata = stat()
         guard fstat(descriptor, &metadata) == 0,
             (metadata.st_mode & S_IFMT) == S_IFDIR,
@@ -193,6 +214,12 @@ struct PinnedStagingArea: Sendable {
         }
         do {
             if created { try createMarker(in: descriptor) }
+            if !created, try markerIsAbsent(in: descriptor) {
+                guard try directoryEntries(descriptor: descriptor, deadline: deadline).isEmpty else {
+                    throw SecurePathWalkError.untrusted
+                }
+                try createMarker(in: descriptor)
+            }
             try validateMarker(in: descriptor)
             return descriptor
         } catch {
@@ -205,7 +232,7 @@ struct PinnedStagingArea: Sendable {
         let marker = openat(
             descriptor,
             Self.markerName,
-            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
             0o600
         )
         guard marker >= 0 else { throw SecurePathWalkError.untrusted }
@@ -219,7 +246,7 @@ struct PinnedStagingArea: Sendable {
     }
 
     private func validateMarker(in descriptor: Int32) throws {
-        let marker = openat(descriptor, Self.markerName, O_RDONLY | O_NOFOLLOW)
+        let marker = openat(descriptor, Self.markerName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard marker >= 0 else { throw SecurePathWalkError.untrusted }
         defer { Darwin.close(marker) }
         var metadata = stat()
@@ -236,15 +263,34 @@ struct PinnedStagingArea: Sendable {
         else { throw SecurePathWalkError.untrusted }
     }
 
-    private func scavenge(baseDescriptor: Int32) throws {
-        let entries = try directoryEntries(descriptor: baseDescriptor)
+    private func markerIsAbsent(in descriptor: Int32) throws -> Bool {
+        var metadata = stat()
+        if fstatat(descriptor, Self.markerName, &metadata, AT_SYMLINK_NOFOLLOW) == 0 {
+            return false
+        }
+        guard errno == ENOENT else { throw SecurePathWalkError.untrusted }
+        return true
+    }
+
+    private func scavenge(
+        baseDescriptor: Int32,
+        deadline: AdapterProbeDeadline?
+    ) throws {
+        try check(deadline)
+        let entries = try directoryEntries(descriptor: baseDescriptor, deadline: deadline)
             .filter { $0 != Self.markerName }
-        var validated = [(name: String, descriptor: Int32, hasProbe: Bool)]()
+        guard entries.count <= 128 else { throw SecurePathWalkError.untrusted }
+        var validated = [(name: String, descriptor: Int32, hasMarker: Bool, hasProbe: Bool)]()
         do {
             for name in entries {
+                try check(deadline)
                 guard name.hasPrefix("probe-"), UUID(uuidString: String(name.dropFirst(6))) != nil
                 else { throw SecurePathWalkError.untrusted }
-                let directory = openat(baseDescriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                let directory = openat(
+                    baseDescriptor,
+                    name,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+                )
                 guard directory >= 0 else { throw SecurePathWalkError.untrusted }
                 do {
                     var metadata = stat()
@@ -253,9 +299,14 @@ struct PinnedStagingArea: Sendable {
                         metadata.st_uid == currentUID,
                         (metadata.st_mode & 0o777) == 0o700
                     else { throw SecurePathWalkError.untrusted }
+                    let allInner = try directoryEntries(descriptor: directory, deadline: deadline)
+                    if !allInner.contains(Self.markerName) {
+                        guard allInner.isEmpty else { throw SecurePathWalkError.untrusted }
+                        validated.append((name, directory, false, false))
+                        continue
+                    }
                     try validateMarker(in: directory)
-                    let inner = try directoryEntries(descriptor: directory)
-                        .filter { $0 != Self.markerName }
+                    let inner = allInner.filter { $0 != Self.markerName }
                     guard inner.isEmpty || inner == ["probe"] else {
                         throw SecurePathWalkError.untrusted
                     }
@@ -268,7 +319,7 @@ struct PinnedStagingArea: Sendable {
                             probe.st_nlink >= 2
                         else { throw SecurePathWalkError.untrusted }
                     }
-                    validated.append((name, directory, inner == ["probe"]))
+                    validated.append((name, directory, true, inner == ["probe"]))
                 } catch {
                     Darwin.close(directory)
                     throw error
@@ -279,8 +330,9 @@ struct PinnedStagingArea: Sendable {
             throw error
         }
         for residue in validated {
+            try check(deadline)
             if residue.hasProbe { _ = unlinkat(residue.descriptor, "probe", 0) }
-            _ = unlinkat(residue.descriptor, Self.markerName, 0)
+            if residue.hasMarker { _ = unlinkat(residue.descriptor, Self.markerName, 0) }
             Darwin.close(residue.descriptor)
             guard unlinkat(baseDescriptor, residue.name, AT_REMOVEDIR) == 0 else {
                 throw SecurePathWalkError.untrusted
@@ -288,8 +340,12 @@ struct PinnedStagingArea: Sendable {
         }
     }
 
-    private func directoryEntries(descriptor: Int32) throws -> [String] {
-        let duplicate = dup(descriptor)
+    private func directoryEntries(
+        descriptor: Int32,
+        deadline: AdapterProbeDeadline?
+    ) throws -> [String] {
+        try check(deadline)
+        let duplicate = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
         guard duplicate >= 0, let directory = fdopendir(duplicate) else {
             if duplicate >= 0 { Darwin.close(duplicate) }
             throw SecurePathWalkError.untrusted
@@ -297,23 +353,46 @@ struct PinnedStagingArea: Sendable {
         defer { closedir(directory) }
         var names = [String]()
         while let entry = readdir(directory) {
+            try check(deadline)
             let name = withUnsafePointer(to: &entry.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
                     String(cString: $0)
                 }
             }
-            if name != "." && name != ".." { names.append(name) }
+            if name != "." && name != ".." {
+                guard names.count < 256 else { throw SecurePathWalkError.untrusted }
+                names.append(name)
+            }
         }
         return names.sorted()
+    }
+
+    private func check(_ deadline: AdapterProbeDeadline?) throws {
+        guard deadline?.isExpired != true, !Task.isCancelled else {
+            throw SecurePathWalkError.untrusted
+        }
     }
 }
 
 struct SecurePathWalker: Sendable {
-    func pinExecutable(at path: String, currentUID: uid_t) -> PinnedExecutable? {
+    func pinExecutable(
+        at path: String,
+        currentUID: uid_t,
+        deadline: AdapterProbeDeadline? = nil
+    ) -> PinnedExecutable? {
         do {
-            let parent = try walkToParent(of: path)
-            let descriptor = openat(parent.descriptor, parent.finalName, O_RDONLY | O_NOFOLLOW)
+            let parent = try walkToParent(of: path, deadline: deadline)
+            let descriptor = openat(
+                parent.descriptor,
+                parent.finalName,
+                O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+            )
             guard descriptor >= 0 else {
+                Darwin.close(parent.descriptor)
+                return nil
+            }
+            guard deadline?.isExpired != true else {
+                Darwin.close(descriptor)
                 Darwin.close(parent.descriptor)
                 return nil
             }
@@ -343,10 +422,15 @@ struct SecurePathWalker: Sendable {
     func inspectPrivateUnixSocket(
         at path: String,
         currentUID: uid_t,
-        privateDirectoryCount: Int
+        privateDirectoryCount: Int,
+        deadline: AdapterProbeDeadline? = nil
     ) -> CodexControlSocketStatus {
         do {
-            let parent = try walkToParent(of: path, recordMetadata: true)
+            let parent = try walkToParent(
+                of: path,
+                recordMetadata: true,
+                deadline: deadline
+            )
             defer { Darwin.close(parent.descriptor) }
             guard
                 parent.directoryMetadata.suffix(privateDirectoryCount).allSatisfy({ metadata in
@@ -375,21 +459,34 @@ struct SecurePathWalker: Sendable {
         let directoryMetadata: [stat]
     }
 
-    private func walkToParent(of path: String, recordMetadata: Bool = false) throws -> ParentWalk {
+    private func walkToParent(
+        of path: String,
+        recordMetadata: Bool = false,
+        deadline: AdapterProbeDeadline? = nil
+    ) throws -> ParentWalk {
+        guard deadline?.isExpired != true else { throw SecurePathWalkError.untrusted }
         guard path.hasPrefix("/"), !path.contains("//") else {
             throw SecurePathWalkError.untrusted
         }
         let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        guard !components.isEmpty,
+        guard !components.isEmpty, components.count <= 128,
             components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
             path == "/" + components.joined(separator: "/")
         else { throw SecurePathWalkError.untrusted }
 
-        var current = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        var current = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard current >= 0 else { throw SecurePathWalkError.untrusted }
         var metadataHistory: [stat] = []
         for component in components.dropLast() {
-            let next = openat(current, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard deadline?.isExpired != true, !Task.isCancelled else {
+                Darwin.close(current)
+                throw SecurePathWalkError.untrusted
+            }
+            let next = openat(
+                current,
+                component,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            )
             guard next >= 0 else {
                 let saved = errno
                 Darwin.close(current)

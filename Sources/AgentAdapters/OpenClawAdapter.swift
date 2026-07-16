@@ -6,7 +6,11 @@ import SystemSupport
 
 protocol ExecutableTrustChecking: Sendable {
     func isTrustedDirectExecutable(_ path: String) -> Bool
-    func pinTrustedDirectExecutable(_ path: String, currentUID: uid_t) -> ExecutableTrustEvidence?
+    func pinTrustedDirectExecutable(
+        _ path: String,
+        currentUID: uid_t,
+        deadline: AdapterProbeDeadline
+    ) -> ExecutableTrustEvidence?
     func revalidate(_ evidence: ExecutableTrustEvidence) -> Bool
 }
 
@@ -18,8 +22,14 @@ struct ExecutableTrustEvidence: @unchecked Sendable {
 }
 
 extension ExecutableTrustChecking {
-    func pinTrustedDirectExecutable(_ path: String, currentUID _: uid_t) -> ExecutableTrustEvidence? {
-        guard isTrustedDirectExecutable(path) else { return nil }
+    func pinTrustedDirectExecutable(
+        _ path: String,
+        currentUID _: uid_t,
+        deadline: AdapterProbeDeadline
+    ) -> ExecutableTrustEvidence? {
+        guard !deadline.isExpired, isTrustedDirectExecutable(path), !deadline.isExpired else {
+            return nil
+        }
         return ExecutableTrustEvidence(path: path, device: 0, inode: 0, pinned: nil)
     }
 
@@ -40,8 +50,18 @@ struct POSIXDirectExecutableTrust: ExecutableTrustChecking {
         return true
     }
 
-    func pinTrustedDirectExecutable(_ path: String, currentUID: uid_t) -> ExecutableTrustEvidence? {
-        guard let pinned = SecurePathWalker().pinExecutable(at: path, currentUID: currentUID) else {
+    func pinTrustedDirectExecutable(
+        _ path: String,
+        currentUID: uid_t,
+        deadline: AdapterProbeDeadline
+    ) -> ExecutableTrustEvidence? {
+        guard
+            let pinned = SecurePathWalker().pinExecutable(
+                at: path,
+                currentUID: currentUID,
+                deadline: deadline
+            )
+        else {
             return nil
         }
         return ExecutableTrustEvidence(
@@ -58,8 +78,11 @@ struct POSIXDirectExecutableTrust: ExecutableTrustChecking {
 }
 
 private protocol TrustedCommandRunning: CommandRunning {
-    func runTrusted(_ request: CommandRequest, executable: PinnedExecutable) async throws
-        -> CommandResult
+    func runTrusted(
+        _ request: CommandRequest,
+        executable: PinnedExecutable,
+        deadline: AdapterProbeDeadline
+    ) async throws -> CommandResult
 }
 
 private struct ObservedRuntimeRevalidator: HermesRuntimeRevalidating {
@@ -67,9 +90,13 @@ private struct ObservedRuntimeRevalidator: HermesRuntimeRevalidating {
 }
 
 extension ProcessGroupCommandRunner: TrustedCommandRunning {
-    func runTrusted(_ request: CommandRequest, executable: PinnedExecutable) async throws
-        -> CommandResult
-    { try await runPinned(request, executable: executable) }
+    func runTrusted(
+        _ request: CommandRequest,
+        executable: PinnedExecutable,
+        deadline: AdapterProbeDeadline
+    ) async throws -> CommandResult {
+        try await runPinned(request, executable: executable, deadline: deadline)
+    }
 }
 
 package struct OpenClawAdapter: AgentAdapter {
@@ -99,19 +126,36 @@ package struct OpenClawAdapter: AgentAdapter {
     }
 
     package func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
-        guard let candidate = candidate(in: context.baseObservations) else {
+        let deadline = context.deadline ?? AdapterProbeDeadline(after: ProbeBudgets.adapterTotal)
+        guard !deadline.isExpired, !Task.isCancelled else { return timedOut() }
+        guard let candidate = candidate(in: context.baseObservations, deadline: deadline) else {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
             return result(
                 capability: .unavailable(reason: "openclaw_direct_process_not_present")
             )
         }
-        guard executableTrust.revalidate(candidate.executable),
-            await runtimeRevalidator.validate(
-                identity: candidate.process.identity,
-                port: candidate.port
-            )
+        guard !deadline.isExpired,
+            executableTrust.revalidate(candidate.executable),
+            !deadline.isExpired,
+            let runtimeValid = await awaitBeforeDeadline(
+                deadline,
+                operation: {
+                    await runtimeRevalidator.validate(
+                        identity: candidate.process.identity,
+                        port: candidate.port
+                    )
+                }),
+            runtimeValid
         else {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
             return result(capability: .degraded(reason: "openclaw_runtime_identity_changed"))
         }
+
+        guard
+            let remainingCommandBudget = deadline.remaining(
+                reserving: ProbeBudgets.terminationGrace
+            ), !Task.isCancelled
+        else { return timedOut() }
 
         let arguments =
             (candidate.profile.map { ["--profile", $0] } ?? [])
@@ -122,13 +166,17 @@ package struct OpenClawAdapter: AgentAdapter {
                 executable: candidate.process.identity.executablePath,
                 arguments: arguments,
                 environment: [:],
-                timeout: ProbeBudgets.openClawCommand,
+                timeout: min(ProbeBudgets.openClawCommand, remainingCommandBudget),
                 maximumOutputBytes: 1_048_576
             )
             if let trustedRunner = runner as? any TrustedCommandRunning,
                 let pinned = candidate.executable.pinned
             {
-                commandResult = try await trustedRunner.runTrusted(request, executable: pinned)
+                commandResult = try await trustedRunner.runTrusted(
+                    request,
+                    executable: pinned,
+                    deadline: deadline
+                )
             } else {
                 commandResult = try await runner.run(request)
             }
@@ -137,19 +185,30 @@ package struct OpenClawAdapter: AgentAdapter {
                 capability: .degraded(reason: "adapter_probe_termination_unconfirmed")
             )
         } catch {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
             return result(capability: .degraded(reason: "openclaw_status_unavailable"))
         }
-        guard executableTrust.revalidate(candidate.executable),
-            await runtimeRevalidator.validate(
-                identity: candidate.process.identity,
-                port: candidate.port
-            )
+        guard !deadline.isExpired,
+            executableTrust.revalidate(candidate.executable),
+            !deadline.isExpired,
+            let runtimeStillValid = await awaitBeforeDeadline(
+                deadline,
+                operation: {
+                    await runtimeRevalidator.validate(
+                        identity: candidate.process.identity,
+                        port: candidate.port
+                    )
+                }),
+            runtimeStillValid
         else {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
             return result(capability: .degraded(reason: "openclaw_runtime_identity_changed"))
         }
-        guard commandResult.exitCode == 0,
+        guard !deadline.isExpired,
+            commandResult.exitCode == 0,
             let status = Self.decodeStatus(commandResult.stdout, candidate: candidate)
         else {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
             return result(
                 capability: commandResult.exitCode == 0
                     ? .degraded(reason: "openclaw_status_untrusted")
@@ -157,6 +216,7 @@ package struct OpenClawAdapter: AgentAdapter {
             )
         }
 
+        guard !deadline.isExpired, !Task.isCancelled else { return timedOut() }
         let identity = AgentIdentityObservation(
             agentKind: .openClaw,
             externalID: candidate.profile ?? "default",
@@ -202,17 +262,23 @@ package struct OpenClawAdapter: AgentAdapter {
 
     private struct ReducedStatus: Sendable { let version: String? }
 
-    private func candidate(in batch: ObservationBatch) -> Candidate? {
+    private func candidate(in batch: ObservationBatch, deadline: AdapterProbeDeadline) -> Candidate? {
+        guard !deadline.isExpired, batch.processes.count <= 1_024 else { return nil }
         let authorized = batch.processes.compactMap { process -> (ProcessObservation, ExecutableTrustEvidence)? in
+            guard !deadline.isExpired else { return nil }
             guard process.identity.uid == currentUID,
                 process.identity.executablePath.hasPrefix("/"),
                 URL(fileURLWithPath: process.identity.executablePath).lastPathComponent == "openclaw",
                 let evidence = executableTrust.pinTrustedDirectExecutable(
                     process.identity.executablePath,
-                    currentUID: currentUID
+                    currentUID: currentUID,
+                    deadline: deadline
                 )
             else { return nil }
             return (process, evidence)
+        }
+        guard !deadline.isExpired, batch.services.count <= 1_024, batch.ports.count <= 4_096 else {
+            return nil
         }
         guard authorized.count == 1, let (process, executable) = authorized.first else { return nil }
         let services = batch.services.filter {
@@ -238,6 +304,10 @@ package struct OpenClawAdapter: AgentAdapter {
         case .invalid:
             return nil
         }
+    }
+
+    private func timedOut() -> AdapterProbeResult {
+        result(capability: .degraded(reason: "adapter_probe_timed_out"))
     }
 
     private enum Profile: Equatable { case defaultProfile, named(String), invalid }

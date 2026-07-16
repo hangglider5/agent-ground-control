@@ -7,6 +7,14 @@ protocol HermesRuntimeRevalidating: Sendable {
     func validate(identity: ProcessIdentity, port: PortObservation) async -> Bool
 }
 
+protocol DeadlineAwareHermesRuntimeRevalidating: HermesRuntimeRevalidating {
+    func validate(
+        identity: ProcessIdentity,
+        port: PortObservation,
+        deadline: AdapterProbeDeadline
+    ) async -> Bool
+}
+
 struct DarwinHermesRuntimeRevalidator: HermesRuntimeRevalidating {
     private let processReader: any LibProcReading
 
@@ -15,26 +23,48 @@ struct DarwinHermesRuntimeRevalidator: HermesRuntimeRevalidating {
     }
 
     func validate(identity: ProcessIdentity, port: PortObservation) async -> Bool {
+        await validate(
+            identity: identity,
+            port: port,
+            deadline: AdapterProbeDeadline(after: ProbeBudgets.adapterTotal)
+        )
+    }
+
+    func validate(
+        identity: ProcessIdentity,
+        port: PortObservation,
+        deadline: AdapterProbeDeadline
+    ) async -> Bool {
+        guard !deadline.isExpired else { return false }
         guard let record = try? processReader.readAll().first(where: { $0.identity.pid == identity.pid }),
-            record.identity == identity
+            record.identity == identity,
+            !deadline.isExpired
         else { return false }
         return port.transport == "tcp"
             && DarwinSocketOwnership.processOwnsListeningPort(
                 pid: identity.pid,
                 localAddress: port.localAddress,
-                port: port.port
+                port: port.port,
+                deadline: deadline
             )
     }
 }
+
+extension DarwinHermesRuntimeRevalidator: DeadlineAwareHermesRuntimeRevalidating {}
 
 enum DarwinSocketOwnership {
     static func processOwnsListeningPort(
         pid: pid_t,
         localAddress: String,
-        port: UInt16
+        port: UInt16,
+        deadline: AdapterProbeDeadline? = nil
     ) -> Bool {
+        guard deadline?.isExpired != true else { return false }
         let byteCount = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard byteCount > 0 else { return false }
+        let maximumDescriptorCount = 4_096
+        guard byteCount > 0,
+            Int(byteCount) <= maximumDescriptorCount * MemoryLayout<proc_fdinfo>.stride
+        else { return false }
         var descriptors = [proc_fdinfo](
             repeating: proc_fdinfo(),
             count: Int(byteCount) / MemoryLayout<proc_fdinfo>.stride
@@ -44,8 +74,9 @@ enum DarwinSocketOwnership {
         }
         guard actualBytes > 0 else { return false }
         let count = Int(actualBytes) / MemoryLayout<proc_fdinfo>.stride
-        return descriptors.prefix(count).contains { descriptor in
-            guard descriptor.proc_fdtype == PROX_FDTYPE_SOCKET else { return false }
+        for descriptor in descriptors.prefix(count) {
+            if deadline?.isExpired == true { return false }
+            guard descriptor.proc_fdtype == PROX_FDTYPE_SOCKET else { continue }
             var socket = socket_fdinfo()
             let read = proc_pidfdinfo(
                 pid,
@@ -57,24 +88,31 @@ enum DarwinSocketOwnership {
             guard read == MemoryLayout<socket_fdinfo>.size,
                 socket.psi.soi_kind == SOCKINFO_TCP,
                 socket.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN
-            else { return false }
+            else { continue }
             let internet = socket.psi.soi_proto.pri_tcp.tcpsi_ini
             let observedPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: internet.insi_lport))
-            guard observedPort == port else { return false }
+            guard observedPort == port else { continue }
             if localAddress == "127.0.0.1", socket.psi.soi_family == AF_INET {
-                return internet.insi_laddr.ina_46.i46a_addr4.s_addr == inet_addr("127.0.0.1")
+                if internet.insi_laddr.ina_46.i46a_addr4.s_addr == inet_addr("127.0.0.1") {
+                    return true
+                }
             }
             if localAddress == "::1", socket.psi.soi_family == AF_INET6 {
                 var observed = internet.insi_laddr.ina_6
                 var expected = in6addr_loopback
-                return withUnsafeBytes(of: &observed) { observedBytes in
-                    withUnsafeBytes(of: &expected) { expectedBytes in
-                        observedBytes.elementsEqual(expectedBytes)
-                    }
-                }
+                let matches = withUnsafeBytes(
+                    of: &observed,
+                    { observedBytes in
+                        withUnsafeBytes(
+                            of: &expected,
+                            { expectedBytes in
+                                observedBytes.elementsEqual(expectedBytes)
+                            })
+                    })
+                if matches { return true }
             }
-            return false
         }
+        return false
     }
 }
 
@@ -105,12 +143,21 @@ package struct HermesAdapter: AgentAdapter {
     }
 
     package func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
-        guard let candidate = candidate(in: context.baseObservations) else {
+        let deadline = context.deadline ?? AdapterProbeDeadline(after: ProbeBudgets.adapterTotal)
+        guard !deadline.isExpired, !Task.isCancelled else { return timedOut() }
+        guard let candidate = candidate(in: context.baseObservations, deadline: deadline) else {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
             return result(capability: .unavailable(reason: "hermes_direct_process_not_present"))
         }
-        guard executableTrust.revalidate(candidate.executable),
-            await revalidator.validate(identity: candidate.process.identity, port: candidate.port)
-        else { return result(capability: .degraded(reason: "hermes_runtime_identity_changed")) }
+        guard !deadline.isExpired,
+            executableTrust.revalidate(candidate.executable),
+            !deadline.isExpired,
+            let runtimeValid = await validateRuntime(candidate, deadline: deadline),
+            runtimeValid
+        else {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
+            return result(capability: .degraded(reason: "hermes_runtime_identity_changed"))
+        }
 
         let host = candidate.port.localAddress == "::1" ? "[::1]" : "127.0.0.1"
         guard let url = URL(string: "http://\(host):\(candidate.port.port)/health") else {
@@ -118,13 +165,18 @@ package struct HermesAdapter: AgentAdapter {
         }
         let body: Data
         do {
-            body = try await http.get(url)
+            guard let remaining = deadline.remaining(), !Task.isCancelled else {
+                return timedOut()
+            }
+            if let boundedHTTP = http as? any DeadlineAwareLoopbackHTTPGetting {
+                body = try await boundedHTTP.get(url, timeout: remaining)
+            } else {
+                body = try await http.get(url)
+            }
         } catch {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
             let executableStillValid = executableTrust.revalidate(candidate.executable)
-            let runtimeStillValid = await revalidator.validate(
-                identity: candidate.process.identity,
-                port: candidate.port
-            )
+            let runtimeStillValid = await validateRuntime(candidate, deadline: deadline) ?? false
             let stillValid = executableStillValid && runtimeStillValid
             return result(
                 capability: .degraded(
@@ -133,13 +185,21 @@ package struct HermesAdapter: AgentAdapter {
                 )
             )
         }
-        guard executableTrust.revalidate(candidate.executable),
-            await revalidator.validate(identity: candidate.process.identity, port: candidate.port)
-        else { return result(capability: .degraded(reason: "hermes_runtime_identity_changed")) }
-        guard let health = Self.decodeHealth(body) else {
+        guard !deadline.isExpired,
+            executableTrust.revalidate(candidate.executable),
+            !deadline.isExpired,
+            let runtimeStillValid = await validateRuntime(candidate, deadline: deadline),
+            runtimeStillValid
+        else {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
+            return result(capability: .degraded(reason: "hermes_runtime_identity_changed"))
+        }
+        guard !deadline.isExpired, let health = Self.decodeHealth(body) else {
+            if deadline.isExpired || Task.isCancelled { return timedOut() }
             return result(capability: .degraded(reason: "hermes_health_untrusted"))
         }
 
+        guard !deadline.isExpired, !Task.isCancelled else { return timedOut() }
         let identity = AgentIdentityObservation(
             agentKind: .hermes,
             externalID:
@@ -178,20 +238,24 @@ package struct HermesAdapter: AgentAdapter {
 
     private struct Health: Sendable { let version: String }
 
-    private func candidate(in batch: ObservationBatch) -> Candidate? {
+    private func candidate(in batch: ObservationBatch, deadline: AdapterProbeDeadline) -> Candidate? {
+        guard !deadline.isExpired, batch.processes.count <= 1_024 else { return nil }
         let authorized = batch.processes.compactMap {
             process -> (ProcessObservation, ExecutableTrustEvidence)? in
+            guard !deadline.isExpired else { return nil }
             let basename = URL(fileURLWithPath: process.identity.executablePath).lastPathComponent
             guard process.identity.uid == currentUID,
                 process.identity.executablePath.hasPrefix("/"),
                 basename == "hermes" || basename == "hermes-agent",
                 let evidence = executableTrust.pinTrustedDirectExecutable(
                     process.identity.executablePath,
-                    currentUID: currentUID
+                    currentUID: currentUID,
+                    deadline: deadline
                 )
             else { return nil }
             return (process, evidence)
         }
+        guard !deadline.isExpired, batch.ports.count <= 4_096 else { return nil }
         guard authorized.count == 1, let (process, executable) = authorized.first else { return nil }
         let ports = batch.ports.filter {
             $0.ownerProcessID == process.resourceID && $0.transport == "tcp"
@@ -199,6 +263,29 @@ package struct HermesAdapter: AgentAdapter {
         }
         guard ports.count == 1, let port = ports.first else { return nil }
         return Candidate(process: process, port: port, executable: executable)
+    }
+
+    private func validateRuntime(
+        _ candidate: Candidate,
+        deadline: AdapterProbeDeadline
+    ) async -> Bool? {
+        await awaitBeforeDeadline(deadline) {
+            if let bounded = revalidator as? any DeadlineAwareHermesRuntimeRevalidating {
+                return await bounded.validate(
+                    identity: candidate.process.identity,
+                    port: candidate.port,
+                    deadline: deadline
+                )
+            }
+            return await revalidator.validate(
+                identity: candidate.process.identity,
+                port: candidate.port
+            )
+        }
+    }
+
+    private func timedOut() -> AdapterProbeResult {
+        result(capability: .degraded(reason: "adapter_probe_timed_out"))
     }
 
     private static func decodeHealth(_ data: Data) -> Health? {

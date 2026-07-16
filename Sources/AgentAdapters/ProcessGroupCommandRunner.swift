@@ -40,6 +40,10 @@ protocol ProcessExitWatching: Sendable {
     func watch(pid: pid_t, onExit: @escaping @Sendable () -> Void)
 }
 
+protocol ProcessGroupExitWatching: Sendable {
+    func watch(processGroup: pid_t, onExit: @escaping @Sendable () -> Void)
+}
+
 private final class DispatchProcessExitWatcher: ProcessExitWatching, @unchecked Sendable {
     func watch(pid: pid_t, onExit: @escaping @Sendable () -> Void) {
         let source = DispatchSource.makeProcessSource(
@@ -55,19 +59,42 @@ private final class DispatchProcessExitWatcher: ProcessExitWatching, @unchecked 
     }
 }
 
+private final class DispatchProcessGroupExitWatcher: ProcessGroupExitWatching, @unchecked Sendable {
+    func watch(processGroup: pid_t, onExit: @escaping @Sendable () -> Void) {
+        let source = DispatchSource.makeTimerSource(
+            flags: .strict,
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        source.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
+        source.setEventHandler {
+            guard kill(-abs(processGroup), 0) == -1, errno == ESRCH else { return }
+            onExit()
+            source.cancel()
+        }
+        source.resume()
+    }
+}
+
 final class LingeringProcessRegistry: @unchecked Sendable {
     static let shared = LingeringProcessRegistry()
 
     private let lock = NSLock()
     private let exitWatcher: any ProcessExitWatching
+    private let groupExitWatcher: any ProcessGroupExitWatching
     private let reap: @Sendable (pid_t) -> Void
-    private var lingeringByExecutable: [String: pid_t] = [:]
+    private struct Entry: Equatable {
+        let rootPID: pid_t
+        let processGroup: pid_t
+    }
+    private var lingeringByExecutable: [String: Entry] = [:]
 
     init(
         exitWatcher: any ProcessExitWatching = DispatchProcessExitWatcher(),
+        groupExitWatcher: any ProcessGroupExitWatching = DispatchProcessGroupExitWatcher(),
         reap: @escaping @Sendable (pid_t) -> Void = LingeringProcessRegistry.reapChild
     ) {
         self.exitWatcher = exitWatcher
+        self.groupExitWatcher = groupExitWatcher
         self.reap = reap
     }
 
@@ -75,17 +102,20 @@ final class LingeringProcessRegistry: @unchecked Sendable {
         lock.withLock { lingeringByExecutable[executable] == nil }
     }
 
-    func register(executable: String, pid: pid_t) {
+    func register(executable: String, rootPID: pid_t, processGroup: pid_t) {
+        let entry = Entry(rootPID: rootPID, processGroup: processGroup)
         let inserted = lock.withLock { () -> Bool in
             guard lingeringByExecutable[executable] == nil else { return false }
-            lingeringByExecutable[executable] = pid
+            lingeringByExecutable[executable] = entry
             return true
         }
         guard inserted else { return }
-        exitWatcher.watch(pid: pid) { [self] in
-            reap(pid)
+        exitWatcher.watch(pid: rootPID) { [self] in
+            reap(rootPID)
+        }
+        groupExitWatcher.watch(processGroup: processGroup) { [self] in
             lock.withLock {
-                if lingeringByExecutable[executable] == pid {
+                if lingeringByExecutable[executable] == entry {
                     lingeringByExecutable.removeValue(forKey: executable)
                 }
             }
@@ -150,24 +180,28 @@ struct ProcessGroupCommandRunner: CommandRunning {
             request,
             spawnExecutable: request.executable,
             lingeringKey: request.executable,
-            afterSpawn: {}
+            afterSpawn: {},
+            absoluteDeadline: nil
         )
     }
 
     func runPinned(
         _ request: CommandRequest,
-        executable: PinnedExecutable
+        executable: PinnedExecutable,
+        deadline: AdapterProbeDeadline? = nil
     ) async throws -> CommandResult {
-        guard request.executable == executable.originalPath,
+        guard deadline?.isExpired != true,
+            request.executable == executable.originalPath,
             executable.stillMatchesOriginalPath()
         else { throw SecurePathWalkError.untrusted }
-        let link = try executable.makeExecutionLink(stagingArea: stagingArea)
+        let link = try executable.makeExecutionLink(stagingArea: stagingArea, deadline: deadline)
         defer { withExtendedLifetime(link) {} }
         return try await runExecution(
             request,
             spawnExecutable: link.path,
             lingeringKey: executable.originalPath,
-            afterSpawn: {}
+            afterSpawn: {},
+            absoluteDeadline: deadline
         )
     }
 
@@ -175,7 +209,8 @@ struct ProcessGroupCommandRunner: CommandRunning {
         _ request: CommandRequest,
         spawnExecutable: String,
         lingeringKey: String,
-        afterSpawn: @escaping @Sendable () -> Void
+        afterSpawn: @escaping @Sendable () -> Void,
+        absoluteDeadline: AdapterProbeDeadline?
     ) async throws -> CommandResult {
         guard lingeringRegistry.canSpawn(executable: lingeringKey) else {
             throw AdapterProbeRunnerError.terminationUnconfirmed
@@ -187,7 +222,8 @@ struct ProcessGroupCommandRunner: CommandRunning {
             afterSpawn: afterSpawn,
             terminationGrace: terminationGrace,
             onSpawn: onSpawn,
-            lingeringRegistry: lingeringRegistry
+            lingeringRegistry: lingeringRegistry,
+            absoluteDeadline: absoluteDeadline
         )
         return try await withTaskCancellationHandler {
             try await Task.detached { try execution.perform() }.value
@@ -205,6 +241,7 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
     private let terminationGrace: Duration
     private let onSpawn: @Sendable (pid_t) -> Void
     private let lingeringRegistry: LingeringProcessRegistry
+    private let absoluteDeadline: AdapterProbeDeadline?
     private let lock = NSLock()
     private var processID: pid_t = -1
     private var stdoutFD: Int32 = -1
@@ -219,7 +256,8 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
         afterSpawn: @escaping @Sendable () -> Void,
         terminationGrace: Duration,
         onSpawn: @escaping @Sendable (pid_t) -> Void,
-        lingeringRegistry: LingeringProcessRegistry
+        lingeringRegistry: LingeringProcessRegistry,
+        absoluteDeadline: AdapterProbeDeadline?
     ) {
         self.request = request
         self.spawnExecutable = spawnExecutable
@@ -228,6 +266,7 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
         self.terminationGrace = terminationGrace
         self.onSpawn = onSpawn
         self.lingeringRegistry = lingeringRegistry
+        self.absoluteDeadline = absoluteDeadline
     }
 
     func cancel() {
@@ -238,11 +277,19 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
         guard pid > 0 else { return }
         let confirmed = ProbeProcessGroupTerminator(controller: self, grace: terminationGrace)
             .terminateAndReap(processGroup: pid)
-        if !confirmed { lingeringRegistry.register(executable: lingeringKey, pid: pid) }
+        if !confirmed {
+            lingeringRegistry.register(executable: lingeringKey, rootPID: pid, processGroup: pid)
+        }
     }
 
     func perform() throws -> CommandResult {
         precondition(request.maximumOutputBytes > 0)
+        guard
+            absoluteDeadline == nil
+                || absoluteDeadline?.remaining(reserving: terminationGrace) != nil
+        else {
+            throw CommandRunnerError.timedOut
+        }
         let pid = try spawn()
         afterSpawn()
         onSpawn(pid)
@@ -252,7 +299,13 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
             throw CancellationError()
         }
 
-        let deadline = DispatchTime.now().uptimeNanoseconds + request.timeout.nanoseconds
+        let requestDeadline = DispatchTime.now().uptimeNanoseconds + request.timeout.nanoseconds
+        let absoluteRunDeadline =
+            absoluteDeadline.map {
+                $0.uptimeNanoseconds > terminationGrace.nanoseconds
+                    ? $0.uptimeNanoseconds - terminationGrace.nanoseconds : 0
+            } ?? UInt64.max
+        let deadline = min(requestDeadline, absoluteRunDeadline)
         var output = BoundedProbeOutput(limit: request.maximumOutputBytes)
         var stdoutOpen = true
         var stderrOpen = true
@@ -270,7 +323,7 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
                     grace: terminationGrace
                 ).terminateAndReap(processGroup: pid)
                 if !confirmed {
-                    lingeringRegistry.register(executable: lingeringKey, pid: pid)
+                    lingeringRegistry.register(executable: lingeringKey, rootPID: pid, processGroup: pid)
                 }
                 throw confirmed ? CommandRunnerError.timedOut : AdapterProbeRunnerError.terminationUnconfirmed
             }
@@ -289,7 +342,7 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
                     grace: terminationGrace
                 ).terminateAndReap(processGroup: pid)
                 if !confirmed {
-                    lingeringRegistry.register(executable: lingeringKey, pid: pid)
+                    lingeringRegistry.register(executable: lingeringKey, rootPID: pid, processGroup: pid)
                 }
                 throw confirmed
                     ? CommandRunnerError.outputLimitExceeded : AdapterProbeRunnerError.terminationUnconfirmed
@@ -303,7 +356,11 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
                         grace: terminationGrace
                     ).terminateAndReap(processGroup: pid)
                     guard confirmed else {
-                        lingeringRegistry.register(executable: lingeringKey, pid: pid)
+                        lingeringRegistry.register(
+                            executable: lingeringKey,
+                            rootPID: pid,
+                            processGroup: pid
+                        )
                         throw AdapterProbeRunnerError.terminationUnconfirmed
                     }
                     return try completedResult(stdout: output.stdout, stderr: output.stderr)
@@ -322,6 +379,10 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
             Darwin.close(stdoutPipe[1])
             throw CommandRunnerError.timedOut
         }
+        guard (stdoutPipe + stderrPipe).allSatisfy({ fcntl($0, F_SETFD, FD_CLOEXEC) == 0 }) else {
+            (stdoutPipe + stderrPipe).forEach { Darwin.close($0) }
+            throw CommandRunnerError.timedOut
+        }
 
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
@@ -331,6 +392,7 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
             posix_spawn_file_actions_destroy(&actions)
             posix_spawnattr_destroy(&attributes)
         }
+        posix_spawn_file_actions_addinherit_np(&actions, STDIN_FILENO)
         posix_spawn_file_actions_adddup2(&actions, stdoutPipe[1], STDOUT_FILENO)
         posix_spawn_file_actions_adddup2(&actions, stderrPipe[1], STDERR_FILENO)
         for descriptor in stdoutPipe + stderrPipe {
@@ -343,7 +405,9 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
         sigemptyset(&signalMask)
         posix_spawnattr_setsigdefault(&attributes, &defaultSignals)
         posix_spawnattr_setsigmask(&attributes, &signalMask)
-        let flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+        let flags =
+            POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+            | POSIX_SPAWN_CLOEXEC_DEFAULT
         posix_spawnattr_setflags(&attributes, Int16(flags))
         posix_spawnattr_setpgroup(&attributes, 0)
 
@@ -353,7 +417,12 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
         let result = withCStringArray(arguments) { argv in
             withCStringArray(environment.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }) {
                 environmentPointer in
-                posix_spawn(
+                guard
+                    (absoluteDeadline == nil
+                        || absoluteDeadline?.remaining(reserving: terminationGrace) != nil),
+                    !lock.withLock({ cancelled })
+                else { return ECANCELED }
+                return posix_spawn(
                     &pid,
                     spawnExecutable,
                     &actions,

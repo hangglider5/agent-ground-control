@@ -129,8 +129,15 @@ public struct RuntimeSnapshot: Codable, Equatable, Sendable {
     private static func normalizedAdapterMetadata(
         _ values: [AdapterSnapshotMetadata]
     ) -> [AdapterSnapshotMetadata] {
-        var seen = Set<AgentKind>()
-        return values.sorted(by: adapterMetadataComesBefore).filter { seen.insert($0.kind).inserted }
+        Dictionary(grouping: values, by: \.kind).map { kind, candidates in
+            guard candidates.count > 1 else { return candidates[0] }
+            let versions = Set(candidates.map(\.detectedVersion))
+            return AdapterSnapshotMetadata(
+                kind: kind,
+                capability: .degraded(reason: "adapter_metadata_conflict"),
+                detectedVersion: versions.count == 1 ? candidates[0].detectedVersion : nil
+            )
+        }.sorted(by: adapterMetadataComesBefore)
     }
 
     private static func adapterMetadataSortKey(

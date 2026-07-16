@@ -2,13 +2,92 @@ import Foundation
 import GroundControlModel
 import RuntimeObserver
 
+package struct AdapterProbeDeadline: Sendable {
+    let uptimeNanoseconds: UInt64
+
+    init(after duration: Duration) {
+        let (value, overflow) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(
+            Self.nanoseconds(duration)
+        )
+        uptimeNanoseconds = overflow ? UInt64.max : value
+    }
+
+    var isExpired: Bool { DispatchTime.now().uptimeNanoseconds >= uptimeNanoseconds }
+
+    func remaining(reserving reserve: Duration = .zero) -> Duration? {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now < uptimeNanoseconds else { return nil }
+        let available = uptimeNanoseconds - now
+        let reserved = Self.nanoseconds(reserve)
+        guard available > reserved else { return nil }
+        return .nanoseconds(Int64(min(available - reserved, UInt64(Int64.max))))
+    }
+
+    private static func nanoseconds(_ duration: Duration) -> UInt64 {
+        let components = duration.components
+        guard components.seconds >= 0, components.attoseconds >= 0 else { return 0 }
+        let seconds = UInt64(components.seconds)
+        let nanos = UInt64(components.attoseconds / 1_000_000_000)
+        let (whole, overflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
+        if overflow { return UInt64.max }
+        let (value, additionOverflow) = whole.addingReportingOverflow(nanos)
+        return additionOverflow ? UInt64.max : value
+    }
+}
+
+private enum DeadlineAwaitOutcome<Value: Sendable>: Sendable {
+    case value(Value)
+    case expired
+}
+
+func awaitBeforeDeadline<Value: Sendable>(
+    _ deadline: AdapterProbeDeadline,
+    operation: @escaping @Sendable () async -> Value
+) async -> Value? {
+    guard let remaining = deadline.remaining(), !Task.isCancelled else { return nil }
+    return await withTaskGroup(of: DeadlineAwaitOutcome<Value>.self) { group in
+        group.addTask { .value(await operation()) }
+        group.addTask {
+            do {
+                try await Task.sleep(for: remaining)
+                return .expired
+            } catch {
+                return .expired
+            }
+        }
+        let first = await group.next() ?? .expired
+        group.cancelAll()
+        guard !deadline.isExpired, !Task.isCancelled else { return nil }
+        if case .value(let value) = first { return value }
+        return nil
+    }
+}
+
 package struct AdapterProbeContext: Sendable {
     package let baseObservations: ObservationBatch
     package let observedAt: Date
+    let deadline: AdapterProbeDeadline?
 
-    package init(baseObservations: ObservationBatch, observedAt: Date) {
+    package init(
+        baseObservations: ObservationBatch,
+        observedAt: Date,
+        deadline: AdapterProbeDeadline? = nil
+    ) {
         self.baseObservations = baseObservations
         self.observedAt = observedAt
+        self.deadline = deadline
+    }
+
+    func withDeadline(after duration: Duration) -> AdapterProbeContext {
+        withDeadline(AdapterProbeDeadline(after: duration))
+    }
+
+    func withDeadline(_ deadline: AdapterProbeDeadline) -> AdapterProbeContext {
+        AdapterProbeContext(
+            baseObservations: baseObservations,
+            observedAt: observedAt,
+            deadline: deadline
+        )
     }
 }
 
@@ -103,17 +182,20 @@ package actor AdapterCoordinator {
             return Self.failure(adapter.kind, reason: "adapter_circuit_open", unavailable: true)
         }
 
+        let absoluteDeadline = AdapterProbeDeadline(after: deadline)
+        let deadlineContext = context.withDeadline(absoluteDeadline)
         let outcome = await withTaskGroup(of: ProbeOutcome.self) { group in
             group.addTask {
                 do {
-                    return .result(try await adapter.probe(context: context))
+                    return .result(try await adapter.probe(context: deadlineContext))
                 } catch {
                     return .failed
                 }
             }
-            group.addTask { [deadline] in
+            group.addTask {
                 do {
-                    try await Task.sleep(for: deadline)
+                    guard let remaining = absoluteDeadline.remaining() else { return .timedOut }
+                    try await Task.sleep(for: remaining)
                     return .timedOut
                 } catch {
                     return .failed
@@ -167,6 +249,7 @@ package actor AdapterCoordinator {
 extension AdapterCoordinator: AdapterCoordinating {}
 
 enum ProbeBudgets {
+    static let adapterTotal = Duration.milliseconds(500)
     static let openClawCommand = Duration.milliseconds(350)
     static let terminationGrace = Duration.milliseconds(100)
     static let hermesHTTP = Duration.milliseconds(450)

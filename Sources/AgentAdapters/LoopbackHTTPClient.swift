@@ -25,6 +25,10 @@ protocol LoopbackHTTPGetting: Sendable {
     func get(_ url: URL) async throws -> Data
 }
 
+protocol DeadlineAwareLoopbackHTTPGetting: LoopbackHTTPGetting {
+    func get(_ url: URL, timeout: Duration) async throws -> Data
+}
+
 public struct LoopbackHTTPClient: LoopbackHTTPGetting, Sendable {
     public struct EndpointPolicy: Sendable {
         public init() {}
@@ -64,6 +68,10 @@ public struct LoopbackHTTPClient: LoopbackHTTPGetting, Sendable {
     }
 
     public func get(_ url: URL) async throws -> Data {
+        try await get(url, timeout: ProbeBudgets.hermesHTTP)
+    }
+
+    func get(_ url: URL, timeout: Duration) async throws -> Data {
         try policy.validate(url)
         guard let host = url.host, let integerPort = url.port,
             let port = UInt16(exactly: integerPort)
@@ -72,7 +80,7 @@ public struct LoopbackHTTPClient: LoopbackHTTPGetting, Sendable {
             host: host,
             port: port,
             path: url.path,
-            timeout: ProbeBudgets.hermesHTTP
+            timeout: timeout
         )
         guard response.peerHost == host else { throw LoopbackHTTPError.peerMismatch }
         guard response.statusCode == 200 else { throw LoopbackHTTPError.invalidResponse }
@@ -80,6 +88,8 @@ public struct LoopbackHTTPClient: LoopbackHTTPGetting, Sendable {
         return response.body
     }
 }
+
+extension LoopbackHTTPClient: DeadlineAwareLoopbackHTTPGetting {}
 
 private struct POSIXLoopbackHTTPTransport: LoopbackHTTPTransporting {
     func get(host: String, port: UInt16, path: String, timeout: Duration) async throws
@@ -137,6 +147,10 @@ private final class POSIXLoopbackHTTPExecution: @unchecked Sendable {
         let family = host == "127.0.0.1" ? AF_INET : AF_INET6
         let descriptor = socket(family, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw LoopbackHTTPError.connectionFailed }
+        guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+            Darwin.close(descriptor)
+            throw LoopbackHTTPError.connectionFailed
+        }
         guard install(descriptor) else {
             Darwin.close(descriptor)
             throw CancellationError()
