@@ -110,6 +110,18 @@ enum PersistencePrivacyValidator {
             appendCanonical([error.capability, error.code], to: &candidates)
             appendFreeform(error.message, to: &candidates)
         }
+        for metadata in snapshot.adapterMetadata {
+            appendCanonical(metadata.kind.rawValue, to: &candidates)
+            if let detectedVersion = metadata.detectedVersion {
+                appendFreeform(detectedVersion, to: &candidates)
+            }
+            switch metadata.capability {
+            case .available:
+                break
+            case .degraded(let reason), .unavailable(let reason):
+                appendFreeform(reason, to: &candidates)
+            }
+        }
         try validate(candidates)
     }
 

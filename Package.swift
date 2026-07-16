@@ -15,6 +15,7 @@ let package = Package(
         .library(name: "Persistence", targets: ["Persistence"]),
         .library(name: "DemoLab", targets: ["DemoLab"]),
         .library(name: "LocalProtocol", targets: ["LocalProtocol"]),
+        .library(name: "AgentAdapters", targets: ["AgentAdapters"]),
         .library(name: "AgentDaemonCore", targets: ["AgentDaemonCore"]),
         .library(name: "AgentCtlCore", targets: ["AgentCtlCore"]),
         .executable(name: "agent-fixture", targets: ["AgentFixture"]),
@@ -44,9 +45,13 @@ let package = Package(
         .target(name: "DemoLab", dependencies: ["GroundControlModel", "SystemSupport"]),
         .target(name: "LocalProtocol", dependencies: ["GroundControlModel", "SystemSupport"]),
         .target(
+            name: "AgentAdapters",
+            dependencies: ["GroundControlModel", "RuntimeObserver", "SystemSupport", "LocalProtocol"]
+        ),
+        .target(
             name: "AgentDaemonCore",
             dependencies: [
-                "GroundControlModel", "SystemSupport", "RuntimeObserver", "DemoLab",
+                "GroundControlModel", "SystemSupport", "RuntimeObserver", "AgentAdapters", "DemoLab",
                 "OwnershipGraph", "RuleEngine", "ActionPlanner", "NativeExecutor", "Persistence",
                 "LocalProtocol",
             ]
@@ -91,13 +96,17 @@ let package = Package(
         .testTarget(
             name: "AgentDaemonTests",
             dependencies: [
-                "AgentDaemonCore", "GroundControlModel", "SystemSupport", "RuntimeObserver",
+                "AgentDaemonCore", "AgentAdapters", "GroundControlModel", "SystemSupport", "RuntimeObserver",
                 "OwnershipGraph", "RuleEngine", "Persistence", "LocalProtocol",
             ]
         ),
         .testTarget(
             name: "AgentCtlTests",
             dependencies: ["AgentCtlCore", "GroundControlModel"]
+        ),
+        .testTarget(
+            name: "AgentAdaptersTests",
+            dependencies: ["AgentAdapters", "GroundControlModel", "RuntimeObserver", "SystemSupport"]
         ),
         .testTarget(
             name: "IntegrationTests",

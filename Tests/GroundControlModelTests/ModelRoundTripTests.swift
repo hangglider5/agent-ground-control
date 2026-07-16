@@ -96,4 +96,42 @@ final class ModelRoundTripTests: XCTestCase {
         XCTAssertTrue(json.contains("/opt/homebrew/bin/openclaw"))
         XCTAssertTrue(json.contains("executableIdentity"))
     }
+
+    func testAdapterMetadataIsSortedAndOldSchemaVersionOneSnapshotsDefaultToEmpty() throws {
+        let snapshot = RuntimeSnapshot(
+            id: SnapshotID("snapshot:adapters"),
+            observedAt: Date(timeIntervalSince1970: 10),
+            runs: [],
+            resources: [],
+            edges: [],
+            findings: [],
+            capabilityErrors: [],
+            adapterMetadata: [
+                AdapterSnapshotMetadata(
+                    kind: .openClaw,
+                    capability: .available,
+                    detectedVersion: "2026.7.16"
+                ),
+                AdapterSnapshotMetadata(
+                    kind: .codex,
+                    capability: .unavailable(reason: "codex_control_socket_not_present"),
+                    detectedVersion: nil
+                ),
+            ]
+        )
+
+        XCTAssertEqual(snapshot.adapterMetadata.map(\.kind), [.codex, .openClaw])
+        let encoded = try JSONEncoder.groundControl.encode(snapshot)
+        XCTAssertEqual(
+            try JSONDecoder.groundControl.decode(RuntimeSnapshot.self, from: encoded), snapshot)
+
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        )
+        object.removeValue(forKey: "adapterMetadata")
+        let legacy = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let decodedLegacy = try JSONDecoder.groundControl.decode(RuntimeSnapshot.self, from: legacy)
+        XCTAssertEqual(decodedLegacy.adapterMetadata, [])
+        XCTAssertEqual(decodedLegacy.schemaVersion, 1)
+    }
 }

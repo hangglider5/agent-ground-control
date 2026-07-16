@@ -12,6 +12,22 @@ public struct CapabilityError: Codable, Equatable, Sendable {
     }
 }
 
+public struct AdapterSnapshotMetadata: Codable, Equatable, Sendable {
+    public let kind: AgentKind
+    public let capability: AdapterCapability
+    public let detectedVersion: String?
+
+    public init(
+        kind: AgentKind,
+        capability: AdapterCapability,
+        detectedVersion: String?
+    ) {
+        self.kind = kind
+        self.capability = capability
+        self.detectedVersion = detectedVersion
+    }
+}
+
 public struct RuntimeSnapshot: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
 
@@ -23,6 +39,7 @@ public struct RuntimeSnapshot: Codable, Equatable, Sendable {
     public let edges: [OwnershipEdge]
     public let findings: [Finding]
     public let capabilityErrors: [CapabilityError]
+    public let adapterMetadata: [AdapterSnapshotMetadata]
 
     public init(
         id: SnapshotID,
@@ -31,7 +48,8 @@ public struct RuntimeSnapshot: Codable, Equatable, Sendable {
         resources: [Resource],
         edges: [OwnershipEdge],
         findings: [Finding],
-        capabilityErrors: [CapabilityError]
+        capabilityErrors: [CapabilityError],
+        adapterMetadata: [AdapterSnapshotMetadata] = []
     ) {
         self.schemaVersion = Self.currentSchemaVersion
         self.id = id
@@ -41,6 +59,47 @@ public struct RuntimeSnapshot: Codable, Equatable, Sendable {
         self.edges = edges.sorted(by: Self.edgeComesBefore)
         self.findings = findings.sorted { $0.id.rawValue < $1.id.rawValue }
         self.capabilityErrors = capabilityErrors.sorted(by: Self.capabilityErrorComesBefore)
+        self.adapterMetadata = adapterMetadata.sorted(by: Self.adapterMetadataComesBefore)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, id, observedAt, runs, resources, edges, findings, capabilityErrors
+        case adapterMetadata
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        id = try container.decode(SnapshotID.self, forKey: .id)
+        observedAt = try container.decode(Date.self, forKey: .observedAt)
+        runs = try container.decode([AgentRun].self, forKey: .runs)
+            .sorted { $0.id.rawValue < $1.id.rawValue }
+        resources = try container.decode([Resource].self, forKey: .resources)
+            .sorted { $0.id.rawValue < $1.id.rawValue }
+        edges = try container.decode([OwnershipEdge].self, forKey: .edges)
+            .sorted(by: Self.edgeComesBefore)
+        findings = try container.decode([Finding].self, forKey: .findings)
+            .sorted { $0.id.rawValue < $1.id.rawValue }
+        capabilityErrors = try container.decode([CapabilityError].self, forKey: .capabilityErrors)
+            .sorted(by: Self.capabilityErrorComesBefore)
+        adapterMetadata =
+            try container.decodeIfPresent(
+                [AdapterSnapshotMetadata].self,
+                forKey: .adapterMetadata
+            )?.sorted(by: Self.adapterMetadataComesBefore) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(id, forKey: .id)
+        try container.encode(observedAt, forKey: .observedAt)
+        try container.encode(runs, forKey: .runs)
+        try container.encode(resources, forKey: .resources)
+        try container.encode(edges, forKey: .edges)
+        try container.encode(findings, forKey: .findings)
+        try container.encode(capabilityErrors, forKey: .capabilityErrors)
+        try container.encode(adapterMetadata, forKey: .adapterMetadata)
     }
 
     private static func edgeComesBefore(_ lhs: OwnershipEdge, _ rhs: OwnershipEdge) -> Bool {
@@ -50,6 +109,13 @@ public struct RuntimeSnapshot: Codable, Equatable, Sendable {
 
     private static func capabilityErrorComesBefore(_ lhs: CapabilityError, _ rhs: CapabilityError) -> Bool {
         (lhs.capability, lhs.code, lhs.message) < (rhs.capability, rhs.code, rhs.message)
+    }
+
+    private static func adapterMetadataComesBefore(
+        _ lhs: AdapterSnapshotMetadata,
+        _ rhs: AdapterSnapshotMetadata
+    ) -> Bool {
+        lhs.kind.rawValue < rhs.kind.rawValue
     }
 }
 

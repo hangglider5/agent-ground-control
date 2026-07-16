@@ -9,9 +9,95 @@ import RuntimeObserver
 import SystemSupport
 import XCTest
 
+@testable import AgentAdapters
 @testable import AgentDaemonCore
 
 final class ScanServiceTests: XCTestCase {
+    func testAdaptersMergeReducedIdentitiesAndMetadataWithoutPromotingGenericLifecycle() async throws {
+        let observedAt = Date(timeIntervalSince1970: 1_000)
+        let genericIdentity = ProcessIdentity(
+            uid: 501,
+            pid: 41,
+            startedAt: Date(timeIntervalSince1970: 900),
+            executablePath: "/opt/agc/codex"
+        )
+        let openClawIdentity = ProcessIdentity(
+            uid: 501,
+            pid: 42,
+            startedAt: Date(timeIntervalSince1970: 901),
+            executablePath: "/opt/agc/openclaw"
+        )
+        let batch = ObservationBatch(
+            observedAt: observedAt,
+            processes: [
+                processObservation(genericIdentity, resourceID: "observed:codex", name: "codex"),
+                processObservation(openClawIdentity, resourceID: "observed:openclaw", name: "openclaw"),
+            ],
+            ports: [],
+            services: [],
+            worktrees: [],
+            identities: [],
+            capabilityErrors: []
+        )
+        let openClawObservation = AgentIdentityObservation(
+            agentKind: .openClaw,
+            externalID: "personal",
+            displayName: "OpenClaw · personal",
+            lifecycle: .live,
+            rootProcessIdentity: openClawIdentity,
+            workingDirectory: nil,
+            evidence: [
+                EvidenceReference(
+                    source: "openclaw_status",
+                    key: "pid:42",
+                    confidence: .verified,
+                    observedAt: observedAt
+                )
+            ]
+        )
+        let adapters = FixedAdapterCoordinator([
+            AdapterProbeResult(
+                adapter: .codex,
+                capability: .unavailable(reason: "codex_observer_protocol_unsupported"),
+                identities: [],
+                detectedVersion: nil
+            ),
+            AdapterProbeResult(
+                adapter: .openClaw,
+                capability: .available,
+                identities: [openClawObservation],
+                detectedVersion: "2026.7.16"
+            ),
+            AdapterProbeResult(
+                adapter: .hermes,
+                capability: .degraded(reason: "adapter_probe_timed_out"),
+                identities: [],
+                detectedVersion: nil
+            ),
+        ])
+        let store = FakeStore(failure: nil, order: OrderRecorder())
+        let coordinator = ScanCoordinator(
+            scanner: FixedBatchScanner(batch),
+            adapterCoordinator: adapters,
+            graphBuilder: GraphBuilder(),
+            ruleEvaluator: RuleEngine.default,
+            store: store,
+            clock: TestClock(now: observedAt),
+            eventPublisher: { _ in }
+        )
+
+        let snapshot = try await coordinator.scanNow(reason: .manual)
+        XCTAssertEqual(snapshot.adapterMetadata.map(\.kind), [.codex, .hermes, .openClaw])
+        XCTAssertEqual(
+            snapshot.capabilityErrors.map(\.capability),
+            ["adapter.codex", "adapter.hermes"]
+        )
+        XCTAssertEqual(snapshot.runs.first(where: { $0.agentKind == .openClaw })?.externalID, "personal")
+        let generic = try XCTUnwrap(snapshot.runs.first(where: { $0.agentKind == .generic }))
+        XCTAssertEqual(generic.lifecycle, .live)
+        XCTAssertNotEqual(generic.state, .orphaned)
+    }
+
     func testDaemonDataDirectoryCanonicalizesThePrivateTmpAlias() throws {
         let requested = URL(
             fileURLWithPath: "/tmp/agc-daemon-path-\(UUID().uuidString)",
@@ -360,6 +446,18 @@ private protocol CountingScanner: RuntimeScanning {
     var callCount: Int { get async }
 }
 
+private actor FixedBatchScanner: RuntimeScanning {
+    let batch: ObservationBatch
+    init(_ batch: ObservationBatch) { self.batch = batch }
+    func scan() async -> ObservationBatch { batch }
+}
+
+private struct FixedAdapterCoordinator: AdapterCoordinating {
+    let results: [AdapterProbeResult]
+    init(_ results: [AdapterProbeResult]) { self.results = results }
+    func probeAll(context _: AdapterProbeContext) async -> [AdapterProbeResult] { results }
+}
+
 private actor ImmediateScanner: CountingScanner {
     private var calls = 0
     var callCount: Int { calls }
@@ -505,6 +603,22 @@ private func makeRun(id: String) -> AgentRun {
         resourceIDs: [],
         findingIDs: [],
         capability: .available
+    )
+}
+
+private func processObservation(
+    _ identity: ProcessIdentity,
+    resourceID: String,
+    name: String
+) -> ProcessObservation {
+    ProcessObservation(
+        identity: identity,
+        resourceID: ResourceID(resourceID),
+        parentPID: 1,
+        commandName: name,
+        cpuPercent: 0,
+        residentBytes: 1,
+        workingDirectory: nil
     )
 }
 

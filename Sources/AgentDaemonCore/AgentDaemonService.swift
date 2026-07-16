@@ -1,4 +1,5 @@
 import ActionPlanner
+import AgentAdapters
 import DemoLab
 import Foundation
 import GroundControlModel
@@ -39,6 +40,9 @@ public final class AgentDaemonService: @unchecked Sendable {
                     registryURL: paths.demoRegistryURL,
                     fixtureExecutableURL: fixtureURL
                 ),
+                adapterCoordinator: AdapterCoordinator(adapters: [
+                    CodexAdapter(), OpenClawAdapter(), HermesAdapter(),
+                ]),
                 graphBuilder: GraphBuilder(),
                 ruleEvaluator: RuleEngine.default,
                 store: store,

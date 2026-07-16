@@ -107,6 +107,59 @@ final class PrivacyAuditTests: PersistenceTestCase {
         XCTAssertNotNil(latest)
     }
 
+    func testAdapterMetadataIsPrivacyValidatedBeforePersistence() async throws {
+        let paths = try makePaths()
+        let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))
+        let base = PersistenceFixtures.snapshot()
+
+        for metadata in [
+            AdapterSnapshotMetadata(
+                kind: .codex,
+                capability: .unavailable(reason: "rawAdapterPayload=AGC_ADAPTER_POISON"),
+                detectedVersion: nil
+            ),
+            AdapterSnapshotMetadata(
+                kind: .hermes,
+                capability: .available,
+                detectedVersion: "transcript=AGC_ADAPTER_POISON"
+            ),
+        ] {
+            let poisoned = RuntimeSnapshot(
+                id: base.id,
+                observedAt: base.observedAt,
+                runs: base.runs,
+                resources: base.resources,
+                edges: base.edges,
+                findings: base.findings,
+                capabilityErrors: base.capabilityErrors,
+                adapterMetadata: [metadata]
+            )
+            await XCTAssertPersistenceErrorAsync(
+                try await store.saveSnapshot(poisoned),
+                .privacyViolation
+            )
+        }
+
+        try await store.saveSnapshot(
+            RuntimeSnapshot(
+                id: base.id,
+                observedAt: base.observedAt,
+                runs: base.runs,
+                resources: base.resources,
+                edges: base.edges,
+                findings: base.findings,
+                capabilityErrors: base.capabilityErrors,
+                adapterMetadata: [
+                    AdapterSnapshotMetadata(
+                        kind: .openClaw,
+                        capability: .degraded(reason: "openclaw_status_unknown_schema"),
+                        detectedVersion: "2026.7.16"
+                    )
+                ]
+            )
+        )
+    }
+
     func testConfirmationTokenIsExcludedAndAllLiveSQLiteMembersAreAudited() async throws {
         let paths = try makePaths()
         let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))

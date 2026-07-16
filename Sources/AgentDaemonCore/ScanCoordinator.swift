@@ -1,3 +1,4 @@
+import AgentAdapters
 import CryptoKit
 import Foundation
 import GroundControlModel
@@ -96,6 +97,7 @@ public actor ScanCoordinator {
     }
 
     private let scanner: any RuntimeScanning
+    private let adapterCoordinator: (any AdapterCoordinating)?
     private let graphBuilder: any GraphBuilding
     private let ruleEvaluator: any RuleEvaluating
     private let store: any GroundControlStoring
@@ -116,6 +118,7 @@ public actor ScanCoordinator {
 
     init(
         scanner: any RuntimeScanning,
+        adapterCoordinator: (any AdapterCoordinating)? = nil,
         graphBuilder: any GraphBuilding,
         ruleEvaluator: any RuleEvaluating,
         store: any GroundControlStoring,
@@ -124,6 +127,7 @@ public actor ScanCoordinator {
         leaseTestHooks: ScanLeaseTestHooks = ScanLeaseTestHooks()
     ) {
         self.scanner = scanner
+        self.adapterCoordinator = adapterCoordinator
         self.graphBuilder = graphBuilder
         self.ruleEvaluator = ruleEvaluator
         self.store = store
@@ -327,12 +331,39 @@ public actor ScanCoordinator {
 
         let id = UUID()
         let scanner = self.scanner
+        let adapterCoordinator = self.adapterCoordinator
         let graphBuilder = self.graphBuilder
         let ruleEvaluator = self.ruleEvaluator
         let store = self.store
         let task = Task<RuntimeSnapshot, Error> {
             let previous = try await store.latestSnapshot()
-            let batch = await scanner.scan()
+            let baseBatch = await scanner.scan()
+            let adapterResults =
+                await adapterCoordinator?.probeAll(
+                    context: AdapterProbeContext(
+                        baseObservations: baseBatch,
+                        observedAt: baseBatch.observedAt
+                    )) ?? []
+            let adapterIdentities = adapterResults.flatMap { result in
+                result.identities.filter { $0.agentKind == result.adapter }
+            }
+            let adapterErrors = adapterResults.compactMap(Self.capabilityError)
+            let adapterMetadata = adapterResults.map {
+                AdapterSnapshotMetadata(
+                    kind: $0.adapter,
+                    capability: $0.capability,
+                    detectedVersion: $0.detectedVersion
+                )
+            }
+            let batch = ObservationBatch(
+                observedAt: baseBatch.observedAt,
+                processes: baseBatch.processes,
+                ports: baseBatch.ports,
+                services: baseBatch.services,
+                worktrees: baseBatch.worktrees,
+                identities: baseBatch.identities + adapterIdentities,
+                capabilityErrors: baseBatch.capabilityErrors + adapterErrors
+            )
             let previousGraph = previous.map {
                 ResourceOwnershipGraph(runs: $0.runs, resources: $0.resources, edges: $0.edges)
             }
@@ -369,7 +400,8 @@ public actor ScanCoordinator {
                 resources: graph.resources,
                 edges: graph.edges,
                 findings: evaluation.findings,
-                capabilityErrors: batch.capabilityErrors
+                capabilityErrors: batch.capabilityErrors,
+                adapterMetadata: adapterMetadata
             )
             try await store.saveSnapshot(snapshot)
             return snapshot
@@ -408,7 +440,8 @@ public actor ScanCoordinator {
             resources: previous.resources,
             edges: previous.edges,
             findings: findings,
-            capabilityErrors: previous.capabilityErrors
+            capabilityErrors: previous.capabilityErrors,
+            adapterMetadata: previous.adapterMetadata
         )
         try await store.saveSnapshot(snapshot)
         currentSnapshot = snapshot
@@ -474,7 +507,8 @@ public actor ScanCoordinator {
         resources: [Resource],
         edges: [OwnershipEdge],
         findings: [Finding],
-        capabilityErrors: [CapabilityError]
+        capabilityErrors: [CapabilityError],
+        adapterMetadata: [AdapterSnapshotMetadata] = []
     ) throws -> RuntimeSnapshot {
         let provisional = RuntimeSnapshot(
             id: SnapshotID("snapshot:pending"),
@@ -483,7 +517,8 @@ public actor ScanCoordinator {
             resources: resources,
             edges: edges,
             findings: findings,
-            capabilityErrors: capabilityErrors
+            capabilityErrors: capabilityErrors,
+            adapterMetadata: adapterMetadata
         )
         let data = try JSONEncoder.groundControl.encode(provisional)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -494,7 +529,23 @@ public actor ScanCoordinator {
             resources: resources,
             edges: edges,
             findings: findings,
-            capabilityErrors: capabilityErrors
+            capabilityErrors: capabilityErrors,
+            adapterMetadata: adapterMetadata
+        )
+    }
+
+    private static func capabilityError(_ result: AdapterProbeResult) -> CapabilityError? {
+        let reason: String
+        switch result.capability {
+        case .available:
+            return nil
+        case .degraded(let value), .unavailable(let value):
+            reason = value
+        }
+        return CapabilityError(
+            capability: "adapter.\(result.adapter.rawValue)",
+            code: reason,
+            message: "\(result.adapter.rawValue) adapter unavailable"
         )
     }
 }
