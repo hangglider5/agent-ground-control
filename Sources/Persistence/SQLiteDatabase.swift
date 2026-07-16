@@ -34,7 +34,7 @@ final class SQLiteDatabase {
         runQuickCheck: Bool = true
     ) throws {
         var opened: OpaquePointer?
-        var flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        var flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW
         if createIfMissing { flags |= SQLITE_OPEN_CREATE }
         let result = sqlite3_open_v2(url.path, &opened, flags, nil)
         guard result == SQLITE_OK, let opened else {
@@ -263,10 +263,13 @@ final class SQLiteDatabase {
             guard finalizeResult == SQLITE_OK else { throw failure(code: finalizeResult) }
             return value
         case .failure(let error):
-            guard finalizeResult == SQLITE_OK else {
-                throw PersistenceError.recoveryRequired
+            if finalizeResult == SQLITE_OK { throw error }
+            if case .sqliteFailure(let code, _) = error as? PersistenceError,
+                code == finalizeResult
+            {
+                throw error
             }
-            throw error
+            throw PersistenceError.recoveryRequired
         }
     }
 

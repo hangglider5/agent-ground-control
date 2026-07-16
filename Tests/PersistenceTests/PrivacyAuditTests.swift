@@ -13,25 +13,41 @@ final class PrivacyAuditTests: PersistenceTestCase {
         try await store.savePlanMetadata(PersistenceFixtures.envelope(confirmationToken: "safe-token"))
         try await store.saveReceipt(PersistenceFixtures.receipt())
 
+        let confirmationToken = String(repeating: "T", count: 42) + "0"
+        XCTAssertEqual(confirmationToken.count, 43)
         let modeledPoison = [
             "prompt=AGC_PRIVATE_MARKER",
             "reasoning: AGC_PRIVATE_MARKER",
             "transcript: AGC_PRIVATE_MARKER",
-            "message history: AGC_PRIVATE_MARKER",
-            "assistant reply: AGC_PRIVATE_MARKER",
-            "raw response: AGC_PRIVATE_MARKER",
+            "message_history: AGC_PRIVATE_MARKER",
+            "message-history: AGC_PRIVATE_MARKER",
+            "messageHistory=AGC_PRIVATE_MARKER",
+            "assistantReply: AGC_PRIVATE_MARKER",
+            "model-reply: AGC_PRIVATE_MARKER",
+            "raw_response: AGC_PRIVATE_MARKER",
             "stdout: AGC_PRIVATE_MARKER",
             "stderr: AGC_PRIVATE_MARKER",
-            "tool output: AGC_PRIVATE_MARKER",
-            "file contents: AGC_PRIVATE_MARKER",
-            "token usage: AGC_PRIVATE_MARKER",
+            "tool_output: AGC_PRIVATE_MARKER",
+            "fileContents: AGC_PRIVATE_MARKER",
+            "token-usage: AGC_PRIVATE_MARKER",
             "api_key=AGC_PRIVATE_MARKER",
+            "apiToken=AGC_PRIVATE_MARKER",
             "Authorization: Bearer AGC_PRIVATE_MARKER",
             "credential=AGC_PRIVATE_MARKER",
             "password=AGC_PRIVATE_MARKER",
             "secret=AGC_PRIVATE_MARKER",
             "environment=AGC_PRIVATE_MARKER",
-            "raw adapter payload: {\"content\":\"AGC_PRIVATE_MARKER\"}",
+            "rawAdapterPayload: AGC_PRIVATE_MARKER",
+            "confirmation_token=AGC_PRIVATE_MARKER",
+            "confirmationToken: AGC_PRIVATE_MARKER",
+            confirmationToken,
+            "user asked to refactor the private implementation",
+            "assistant replied that the hidden tests pass",
+            "{\"role\":\"user\",\"content\":\"private request\"}",
+            "{\"messageHistory\":[{\"role\":\"user\"}]}",
+            "{\"tool_output\":\"private output\"}",
+            "{\"raw-response\":\"private response\"}",
+            "{\"apiToken\":\"private-token\"}",
         ]
 
         for value in modeledPoison {
@@ -41,22 +57,54 @@ final class PrivacyAuditTests: PersistenceTestCase {
             } catch {
                 XCTAssertEqual(error as? PersistenceError, .privacyViolation)
                 XCTAssertFalse(String(describing: error).lowercased().contains("agc_private_marker"))
+                XCTAssertFalse(String(describing: error).contains(confirmationToken))
             }
+            try assertEveryPersistedArtifactUnder(paths: paths, excludes: [value])
         }
         await XCTAssertPersistenceErrorAsync(
             try await store.savePlanMetadata(
-                PersistenceFixtures.envelopeWithBlocker("tool output: AGC_PRIVATE_MARKER")
+                PersistenceFixtures.envelopeWithBlocker(
+                    "capability unavailable",
+                    evidenceKey: confirmationToken
+                )
             ),
             .privacyViolation
         )
         await XCTAssertPersistenceErrorAsync(
-            try await store.saveReceipt(
-                PersistenceFixtures.receipt(errorCode: "stderr: AGC_PRIVATE_MARKER")
+            try await store.saveSnapshot(
+                PersistenceFixtures.snapshotWithCapabilityReason(confirmationToken)
             ),
             .privacyViolation
         )
+        await XCTAssertPersistenceErrorAsync(
+            try await store.saveReceipt(PersistenceFixtures.receipt(errorCode: confirmationToken)),
+            .privacyViolation
+        )
 
-        try assertEveryPersistedArtifactUnder(paths: paths, excludes: ["agc_private_marker"])
+        try assertEveryPersistedArtifactUnder(
+            paths: paths,
+            excludes: ["agc_private_marker", confirmationToken]
+        )
+    }
+
+    func testLegitimateMetadataAndTokenShapedCanonicalValuesAreAccepted() async throws {
+        let paths = try makePaths()
+        let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))
+        let tokenShapedID = String(repeating: "I", count: 42) + "0"
+        let legitimate = PersistenceFixtures.snapshot(
+            id: tokenShapedID,
+            rootPath: "/repo/\(tokenShapedID)"
+        )
+
+        try await store.saveSnapshot(legitimate)
+        try await store.saveSnapshot(
+            PersistenceFixtures.snapshotWithCapabilityMessage(
+                "environment observer unavailable; retryable"
+            )
+        )
+
+        let latest = try await store.latestSnapshot()
+        XCTAssertNotNil(latest)
     }
 
     func testConfirmationTokenIsExcludedAndAllLiveSQLiteMembersAreAudited() async throws {

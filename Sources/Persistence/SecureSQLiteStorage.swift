@@ -25,13 +25,16 @@ enum ResetPhase: Equatable, Sendable, CustomStringConvertible {
 
 struct PersistenceHooks: Sendable {
     let beforePreflightCopy: @Sendable (URL) throws -> Void
+    let beforeOpeningOriginal: @Sendable (SQLiteFileSet) throws -> Void
     let reset: @Sendable (ResetPhase) throws -> Void
 
     init(
         beforePreflightCopy: @escaping @Sendable (URL) throws -> Void = { _ in },
+        beforeOpeningOriginal: @escaping @Sendable (SQLiteFileSet) throws -> Void = { _ in },
         reset: @escaping @Sendable (ResetPhase) throws -> Void = { _ in }
     ) {
         self.beforePreflightCopy = beforePreflightCopy
+        self.beforeOpeningOriginal = beforeOpeningOriginal
         self.reset = reset
     }
 }
@@ -56,9 +59,19 @@ struct SQLiteFileSet: Sendable {
 }
 
 struct SecureSQLiteStorage {
-    enum StartupDisposition: Equatable {
+    enum StartupDisposition: Equatable, Sendable {
         case created
         case existing
+    }
+
+    struct StartupPreparation: Sendable {
+        let disposition: StartupDisposition
+        let identities: [FileNodeIdentity?]
+    }
+
+    struct FileNodeIdentity: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
     }
 
     private struct FileIdentity: Equatable {
@@ -86,25 +99,22 @@ struct SecureSQLiteStorage {
         let requestedDatabase = URL(fileURLWithPath: databaseURL.path)
         let requestedParent = requestedDatabase.deletingLastPathComponent()
         try Self.preparePrivateParent(requestedParent)
-        let canonicalParent = try Self.canonicalPath(requestedParent)
-        guard canonicalParent == requestedParent.path else {
-            throw PersistenceError.untrustedStorage
-        }
-        let trustedParent = URL(fileURLWithPath: canonicalParent, isDirectory: true)
         files = SQLiteFileSet(
-            databaseURL: trustedParent.appendingPathComponent(requestedDatabase.lastPathComponent)
+            databaseURL: requestedParent.appendingPathComponent(requestedDatabase.lastPathComponent)
         )
         self.hooks = hooks
     }
 
-    func prepareForStartup() throws -> StartupDisposition {
-        let states = try files.urls.map(Self.regularFileState)
+    func prepareForStartup() throws -> StartupPreparation {
+        var identities = try Self.captureFileIdentities(files)
+        let states = identities.map { $0 != nil }
         guard states[0] || (!states[1] && !states[2]) else {
             throw PersistenceError.integrityFailed
         }
         guard states[0] else {
             try Self.createExclusiveRegularFile(files.databaseURL)
-            return .created
+            identities = try Self.captureFileIdentities(files)
+            return StartupPreparation(disposition: .created, identities: identities)
         }
 
         let preflightDirectory = try Self.createPrivateDirectory(
@@ -143,7 +153,10 @@ struct SecureSQLiteStorage {
                 throw PersistenceError.recoveryRequired
             }
             let version = try versionResult.get()
-            try Self.removePrivateDirectory(preflightDirectory)
+            try Self.removePrivateDirectory(
+                preflightDirectory,
+                databaseName: files.databaseURL.lastPathComponent
+            )
 
             guard version <= Migrations.currentVersion else {
                 throw PersistenceError.unsupportedSchema(
@@ -151,11 +164,14 @@ struct SecureSQLiteStorage {
                     supported: Migrations.currentVersion
                 )
             }
-            return .existing
+            return StartupPreparation(disposition: .existing, identities: identities)
         } catch {
             do {
                 if try Self.pathExists(preflightDirectory) {
-                    try Self.removePrivateDirectory(preflightDirectory)
+                    try Self.removePrivateDirectory(
+                        preflightDirectory,
+                        databaseName: files.databaseURL.lastPathComponent
+                    )
                 }
             } catch {
                 throw PersistenceError.cleanupFailed
@@ -166,17 +182,65 @@ struct SecureSQLiteStorage {
     }
 
     static func preparePrivateParent(_ url: URL) throws {
-        var info = stat()
-        if lstat(url.path, &info) != 0 {
-            guard errno == ENOENT, mkdir(url.path, 0o700) == 0 else {
-                throw PersistenceError.untrustedStorage
-            }
-            guard lstat(url.path, &info) == 0 else { throw PersistenceError.untrustedStorage }
-        }
-        guard info.st_mode & S_IFMT == S_IFDIR, info.st_mode & S_IFMT != S_IFLNK else {
+        let path = url.path
+        let components = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard path.hasPrefix("/"), !components.contains("."), !components.contains("..") else {
             throw PersistenceError.untrustedStorage
         }
-        guard chmod(url.path, 0o700) == 0 else { throw PersistenceError.untrustedStorage }
+
+        switch try openDirectoryChain(path) {
+        case .existing(let descriptor):
+            guard try canonicalPath(url) == path else {
+                _ = close(descriptor)
+                throw PersistenceError.untrustedStorage
+            }
+            let modeSet = fchmod(descriptor, 0o700) == 0
+            let closed = close(descriptor) == 0
+            guard modeSet, closed else { throw PersistenceError.untrustedStorage }
+
+        case .missingFinal(let parentDescriptor, let name):
+            let existingParent = url.deletingLastPathComponent()
+            guard try canonicalPath(existingParent) == existingParent.path else {
+                _ = close(parentDescriptor)
+                throw PersistenceError.untrustedStorage
+            }
+            guard mkdirat(parentDescriptor, name, 0o700) == 0 else {
+                _ = close(parentDescriptor)
+                throw PersistenceError.untrustedStorage
+            }
+            let descriptor = openat(
+                parentDescriptor,
+                name,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            )
+            let parentClosed = close(parentDescriptor) == 0
+            guard descriptor >= 0, parentClosed else {
+                if descriptor >= 0 { _ = close(descriptor) }
+                throw PersistenceError.untrustedStorage
+            }
+            let modeSet = fchmod(descriptor, 0o700) == 0
+            let closed = close(descriptor) == 0
+            guard modeSet, closed else { throw PersistenceError.untrustedStorage }
+        }
+    }
+
+    static func captureFileIdentities(_ files: SQLiteFileSet) throws -> [FileNodeIdentity?] {
+        try files.urls.map(fileNodeIdentity)
+    }
+
+    static func validateExpectedIdentities(
+        _ expected: [FileNodeIdentity?],
+        files: SQLiteFileSet
+    ) throws {
+        guard expected.count == files.urls.count else {
+            throw PersistenceError.untrustedStorage
+        }
+        for (url, expectedIdentity) in zip(files.urls, expected) {
+            guard let expectedIdentity else { continue }
+            guard try fileNodeIdentity(url) == expectedIdentity else {
+                throw PersistenceError.untrustedStorage
+            }
+        }
     }
 
     static func createPrivateDirectory(parent: URL, prefix: String) throws -> URL {
@@ -232,15 +296,7 @@ struct SecureSQLiteStorage {
     }
 
     static func regularFileState(_ url: URL) throws -> Bool {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else {
-            if errno == ENOENT { return false }
-            throw PersistenceError.integrityFailed
-        }
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o777 == 0o600 else {
-            throw PersistenceError.untrustedStorage
-        }
-        return true
+        try fileNodeIdentity(url) != nil
     }
 
     static func validateRegularFile(_ url: URL) throws {
@@ -277,7 +333,30 @@ struct SecureSQLiteStorage {
         guard unlink(url.path) == 0 else { throw PersistenceError.cleanupFailed }
     }
 
-    static func removePrivateDirectory(_ url: URL) throws {
+    func scavengePrivateCopies() throws {
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: files.parentURL.path)
+        } catch {
+            throw PersistenceError.cleanupFailed
+        }
+        let prefixes = [".reset-quarantine-", ".sqlite-preflight-"]
+        for name in names.sorted() where prefixes.contains(where: name.hasPrefix) {
+            guard
+                let prefix = prefixes.first(where: name.hasPrefix),
+                UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
+            else {
+                throw PersistenceError.untrustedStorage
+            }
+            let directory = files.parentURL.appendingPathComponent(name, isDirectory: true)
+            try Self.removePrivateDirectory(
+                directory,
+                databaseName: files.databaseURL.lastPathComponent
+            )
+        }
+    }
+
+    static func removePrivateDirectory(_ url: URL, databaseName: String) throws {
         var info = stat()
         guard lstat(url.path, &info) == 0,
             info.st_mode & S_IFMT == S_IFDIR,
@@ -285,11 +364,22 @@ struct SecureSQLiteStorage {
         else {
             throw PersistenceError.untrustedStorage
         }
+        let names: [String]
         do {
-            try FileManager.default.removeItem(at: url)
+            names = try FileManager.default.contentsOfDirectory(atPath: url.path)
         } catch {
             throw PersistenceError.cleanupFailed
         }
+        let allowed = Set([databaseName, databaseName + "-wal", databaseName + "-shm"])
+        guard names.allSatisfy(allowed.contains) else {
+            throw PersistenceError.untrustedStorage
+        }
+        for name in names.sorted() {
+            let member = url.appendingPathComponent(name)
+            try validateRegularFile(member)
+            guard unlink(member.path) == 0 else { throw PersistenceError.cleanupFailed }
+        }
+        guard rmdir(url.path) == 0 else { throw PersistenceError.cleanupFailed }
     }
 
     private static func copyExactRegularFile(from source: URL, to destination: URL) throws {
@@ -364,5 +454,55 @@ struct SecureSQLiteStorage {
         }
         defer { free(resolved) }
         return String(cString: resolved)
+    }
+
+    private enum DirectoryChain {
+        case existing(Int32)
+        case missingFinal(parentDescriptor: Int32, name: String)
+    }
+
+    private static func openDirectoryChain(_ path: String) throws -> DirectoryChain {
+        let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !components.isEmpty else {
+            let descriptor = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard descriptor >= 0 else { throw PersistenceError.untrustedStorage }
+            return .existing(descriptor)
+        }
+
+        var descriptor = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw PersistenceError.untrustedStorage }
+        for (index, component) in components.enumerated() {
+            let next = openat(
+                descriptor,
+                component,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            )
+            if next < 0 {
+                let failure = errno
+                if failure == ENOENT, index == components.indices.last {
+                    return .missingFinal(parentDescriptor: descriptor, name: component)
+                }
+                _ = close(descriptor)
+                throw PersistenceError.untrustedStorage
+            }
+            guard close(descriptor) == 0 else {
+                _ = close(next)
+                throw PersistenceError.recoveryRequired
+            }
+            descriptor = next
+        }
+        return .existing(descriptor)
+    }
+
+    private static func fileNodeIdentity(_ url: URL) throws -> FileNodeIdentity? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw PersistenceError.integrityFailed
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o777 == 0o600 else {
+            throw PersistenceError.untrustedStorage
+        }
+        return FileNodeIdentity(device: info.st_dev, inode: info.st_ino)
     }
 }

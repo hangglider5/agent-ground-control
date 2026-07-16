@@ -135,6 +135,106 @@ final class MigrationTests: PersistenceTestCase {
         withExtendedLifetime(first) {}
     }
 
+    func testSymlinkedAncestorIsRejectedBeforeOutsideParentMetadataChanges() throws {
+        let base = try makePaths()
+        let root = base.databaseURL.deletingLastPathComponent()
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        let outsideParent = outside.appendingPathComponent("database-parent", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideParent, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(outside.path, 0o755), 0)
+        XCTAssertEqual(chmod(outsideParent.path, 0o755), 0)
+        let sentinel = outsideParent.appendingPathComponent("sentinel")
+        try Data("outside-sentinel".utf8).write(to: sentinel)
+        let link = root.appendingPathComponent("linked-ancestor")
+        XCTAssertEqual(symlink(outside.path, link.path), 0)
+        let outsideBefore = try DirectoryArtifactSnapshot(url: outside)
+        let parentBefore = try DirectoryArtifactSnapshot(url: outsideParent)
+        let sentinelBefore = try FileArtifactSnapshot(url: sentinel)
+        let requestedParent = link.appendingPathComponent("database-parent", isDirectory: true)
+        let paths = try GroundControlPaths(
+            databaseURL: requestedParent.appendingPathComponent("ground-control.sqlite3"),
+            runtimeDirectoryURL: base.runtimeDirectoryURL,
+            socketURL: base.socketURL,
+            demoRegistryURL: base.demoRegistryURL
+        )
+
+        XCTAssertPersistenceError(
+            try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now)),
+            .untrustedStorage
+        )
+
+        XCTAssertEqual(try DirectoryArtifactSnapshot(url: outside), outsideBefore)
+        XCTAssertEqual(try DirectoryArtifactSnapshot(url: outsideParent), parentBefore)
+        XCTAssertEqual(try FileArtifactSnapshot(url: sentinel), sentinelBefore)
+    }
+
+    func testMissingParentThroughSymlinkedAncestorIsRejectedWithoutOutsideCreation() throws {
+        let base = try makePaths()
+        let root = base.databaseURL.deletingLastPathComponent()
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(outside.path, 0o755), 0)
+        let sentinel = outside.appendingPathComponent("sentinel")
+        try Data("outside-sentinel".utf8).write(to: sentinel)
+        let link = root.appendingPathComponent("linked-ancestor")
+        XCTAssertEqual(symlink(outside.path, link.path), 0)
+        let outsideBefore = try DirectoryArtifactSnapshot(url: outside)
+        let sentinelBefore = try FileArtifactSnapshot(url: sentinel)
+        let missingOutside = outside.appendingPathComponent("missing-parent", isDirectory: true)
+        let requestedParent = link.appendingPathComponent("missing-parent", isDirectory: true)
+        let paths = try GroundControlPaths(
+            databaseURL: requestedParent.appendingPathComponent("ground-control.sqlite3"),
+            runtimeDirectoryURL: base.runtimeDirectoryURL,
+            socketURL: base.socketURL,
+            demoRegistryURL: base.demoRegistryURL
+        )
+
+        XCTAssertPersistenceError(
+            try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now)),
+            .untrustedStorage
+        )
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingOutside.path))
+        XCTAssertEqual(try DirectoryArtifactSnapshot(url: outside), outsideBefore)
+        XCTAssertEqual(try FileArtifactSnapshot(url: sentinel), sentinelBefore)
+    }
+
+    func testSymlinkSwapAfterPreflightCannotTouchOutsideTarget() throws {
+        for targetIndex in 0..<3 {
+            let paths = try makePaths("swap-\(targetIndex)")
+            let first = try GroundControlStore(
+                paths: paths,
+                clock: TestClock(now: PersistenceFixtures.now)
+            )
+            let outside = paths.databaseURL.deletingLastPathComponent()
+                .appendingPathComponent("outside-\(targetIndex)")
+            try Data("outside-target-\(targetIndex)".utf8).write(to: outside)
+            XCTAssertEqual(chmod(outside.path, 0o600), 0)
+            let outsideBefore = try FileArtifactSnapshot(url: outside)
+
+            XCTAssertPersistenceError(
+                try GroundControlStore(
+                    paths: paths,
+                    clock: TestClock(now: PersistenceFixtures.now),
+                    hooks: PersistenceHooks(
+                        beforeOpeningOriginal: { files in
+                            let target = files.urls[targetIndex]
+                            guard unlink(target.path) == 0,
+                                symlink(outside.path, target.path) == 0
+                            else {
+                                throw SwapFailure.expected
+                            }
+                        }
+                    )
+                ),
+                .untrustedStorage
+            )
+
+            XCTAssertEqual(try FileArtifactSnapshot(url: outside), outsideBefore)
+            withExtendedLifetime(first) {}
+        }
+    }
+
     func testFutureSchemaInLiveWalTripleIsRejectedWithoutAnyOriginalMutation() throws {
         let paths = try makePaths()
         let first = try GroundControlStore(
@@ -243,7 +343,43 @@ final class MigrationTests: PersistenceTestCase {
         )
     }
 
+    func testConstraintFailureRemainsSQLiteErrorAndConnectionStaysUsable() throws {
+        let paths = try makePaths()
+        let database = try SQLiteDatabase(url: paths.databaseURL)
+        try Migrations.apply(to: database)
+        let insert = "INSERT INTO snapshots(id, observed_at, payload) VALUES(?, ?, ?)"
+        try database.execute(
+            insert,
+            bindings: [.text("duplicate"), .double(1), .blob(Data("first".utf8))]
+        )
+
+        XCTAssertThrowsError(
+            try database.execute(
+                insert,
+                bindings: [.text("duplicate"), .double(2), .blob(Data("second".utf8))]
+            )
+        ) { error in
+            guard case .sqliteFailure(let code, _) = error as? PersistenceError else {
+                return XCTFail("Expected sqliteFailure, got \(error)")
+            }
+            XCTAssertEqual(code & 0xFF, SQLITE_CONSTRAINT)
+        }
+
+        try database.execute(
+            insert,
+            bindings: [.text("after-constraint"), .double(3), .blob(Data("third".utf8))]
+        )
+        XCTAssertEqual(
+            try database.query("SELECT COUNT(*) FROM snapshots") { sqlite3_column_int($0, 0) },
+            [2]
+        )
+    }
+
     private enum TransactionFailure: Error {
+        case expected
+    }
+
+    private enum SwapFailure: Error {
         case expected
     }
 }

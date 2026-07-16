@@ -245,16 +245,18 @@ final class StoreTests: PersistenceTestCase {
 
     func testResetCleanupFailureKeepsExactOldSetQuarantinedAndNewStoreUsable() async throws {
         let paths = try makePaths()
+        let cleanupFailure = OneShotResetCleanupFailure()
         let store = try GroundControlStore(
             paths: paths,
             clock: TestClock(now: PersistenceFixtures.now),
             hooks: PersistenceHooks(
-                reset: { phase in
-                    if phase == .beforeQuarantineCleanup { throw ResetFailure.expected }
-                }
+                reset: cleanupFailure.handle
             )
         )
-        try await store.saveSnapshot(PersistenceFixtures.snapshot())
+        let historicalSnapshotID = "snapshot:HISTORICAL_PRIVATE_MARKER"
+        let historicalReceiptID = "receipt:HISTORICAL_PRIVATE_MARKER"
+        try await store.saveSnapshot(PersistenceFixtures.snapshot(id: historicalSnapshotID))
+        try await store.saveReceipt(PersistenceFixtures.receipt(id: historicalReceiptID))
         try await store.checkpointForTesting()
         let before = try artifactSnapshots(store.persistedSQLiteURLs())
 
@@ -281,6 +283,65 @@ final class StoreTests: PersistenceTestCase {
         try await store.saveSnapshot(replacement)
         let latest = try await store.latestSnapshot()
         XCTAssertEqual(latest, replacement)
+
+        let stalePreflight = paths.databaseURL.deletingLastPathComponent()
+            .appendingPathComponent(".sqlite-preflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stalePreflight, withIntermediateDirectories: false)
+        XCTAssertEqual(chmod(stalePreflight.path, 0o700), 0)
+        for url in quarantinedURLs {
+            try FileManager.default.copyItem(
+                at: url,
+                to: stalePreflight.appendingPathComponent(url.lastPathComponent)
+            )
+        }
+
+        try await store.resetLocalData()
+
+        let latestAfterScavenge = try await store.latestSnapshot()
+        let receiptsAfterScavenge = try await store.listReceipts(limit: 100)
+        XCTAssertNil(latestAfterScavenge)
+        XCTAssertEqual(receiptsAfterScavenge, [ActionReceipt]())
+        let remainingNames = try FileManager.default.contentsOfDirectory(
+            atPath: paths.databaseURL.deletingLastPathComponent().path
+        )
+        XCTAssertFalse(remainingNames.contains { $0.hasPrefix(".reset-quarantine-") })
+        XCTAssertFalse(remainingNames.contains { $0.hasPrefix(".sqlite-preflight-") })
+        try assertRegularArtifacts(
+            under: paths.databaseURL.deletingLastPathComponent(),
+            exclude: [historicalSnapshotID, historicalReceiptID]
+        )
+    }
+
+    func testResetFailsClosedOnSymlinkedStalePrivateDirectoryWithoutTouchingOutside() async throws {
+        for prefix in [".reset-quarantine-", ".sqlite-preflight-"] {
+            let paths = try makePaths(prefix)
+            let store = try GroundControlStore(
+                paths: paths,
+                clock: TestClock(now: PersistenceFixtures.now)
+            )
+            try await store.saveSnapshot(PersistenceFixtures.snapshot())
+            let root = paths.databaseURL.deletingLastPathComponent()
+            let outside = root.appendingPathComponent("outside", isDirectory: true)
+            try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+            XCTAssertEqual(chmod(outside.path, 0o755), 0)
+            let sentinel = outside.appendingPathComponent("sentinel")
+            try Data("outside-stale-target".utf8).write(to: sentinel)
+            let outsideBefore = try DirectoryArtifactSnapshot(url: outside)
+            let sentinelBefore = try FileArtifactSnapshot(url: sentinel)
+            let staleLink = root.appendingPathComponent("\(prefix)\(UUID().uuidString)")
+            XCTAssertEqual(symlink(outside.path, staleLink.path), 0)
+
+            await XCTAssertPersistenceErrorAsync(
+                try await store.resetLocalData(),
+                .cleanupFailed
+            )
+
+            XCTAssertEqual(try DirectoryArtifactSnapshot(url: outside), outsideBefore)
+            XCTAssertEqual(try FileArtifactSnapshot(url: sentinel), sentinelBefore)
+            var info = stat()
+            XCTAssertEqual(lstat(staleLink.path, &info), 0)
+            XCTAssertEqual(info.st_mode & S_IFMT, S_IFLNK)
+        }
     }
 
     func testResetRestoreFailureContinuesRollbackAndLeavesTypedRecoveryState() async throws {
@@ -326,6 +387,26 @@ final class StoreTests: PersistenceTestCase {
 
     private enum ResetFailure: Error {
         case expected
+    }
+
+    private func assertRegularArtifacts(under root: URL, exclude values: [String]) throws {
+        guard
+            let enumerator = FileManager.default.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey]
+            )
+        else {
+            return XCTFail("Unable to enumerate persistence root")
+        }
+        for case let url as URL in enumerator {
+            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                continue
+            }
+            let bytes = try Data(contentsOf: url)
+            for value in values {
+                XCTAssertFalse(bytes.range(of: Data(value.utf8)) != nil, url.lastPathComponent)
+            }
+        }
     }
 }
 

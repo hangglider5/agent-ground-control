@@ -46,11 +46,26 @@ public actor GroundControlStore: GroundControlStoring {
         hooks: PersistenceHooks = PersistenceHooks()
     ) throws {
         let storage = try SecureSQLiteStorage(databaseURL: paths.databaseURL, hooks: hooks)
-        let disposition = try storage.prepareForStartup()
-        let database = try Self.openMigratedDatabase(
-            at: storage.files.databaseURL,
-            runQuickCheck: disposition == .created
-        )
+        let preparation = try storage.prepareForStartup()
+        try hooks.beforeOpeningOriginal(storage.files)
+        let database: SQLiteDatabase
+        do {
+            database = try Self.openMigratedDatabase(
+                at: storage.files.databaseURL,
+                runQuickCheck: preparation.disposition == .created,
+                expectedIdentities: preparation.identities
+            )
+        } catch {
+            do {
+                try SecureSQLiteStorage.validateExpectedIdentities(
+                    preparation.identities,
+                    files: storage.files
+                )
+            } catch {
+                throw PersistenceError.untrustedStorage
+            }
+            throw error
+        }
         try Self.validateFileSet(storage.files)
 
         self.clock = clock
@@ -200,9 +215,13 @@ public actor GroundControlStore: GroundControlStoring {
 
         do {
             try SecureSQLiteStorage.createExclusiveRegularFile(replacementFiles.databaseURL)
+            let replacementIdentities = try SecureSQLiteStorage.captureFileIdentities(
+                replacementFiles
+            )
             let replacement = try Self.openMigratedDatabase(
                 at: replacementFiles.databaseURL,
-                runQuickCheck: true
+                runQuickCheck: true,
+                expectedIdentities: replacementIdentities
             )
             try hooks.reset(.beforeReplacementIntegrityCheck)
             try replacement.integrityCheck()
@@ -240,7 +259,10 @@ public actor GroundControlStore: GroundControlStoring {
         } catch {
             do {
                 try Self.removeFileSet(replacementFiles)
-                try SecureSQLiteStorage.removePrivateDirectory(quarantine)
+                try SecureSQLiteStorage.removePrivateDirectory(
+                    quarantine,
+                    databaseName: storage.files.databaseURL.lastPathComponent
+                )
             } catch {
                 throw PersistenceError.cleanupFailed
             }
@@ -268,9 +290,13 @@ public actor GroundControlStore: GroundControlStoring {
             }
 
             try hooks.reset(.beforeOpeningInstalled)
+            let installedIdentities = try SecureSQLiteStorage.captureFileIdentities(
+                storage.files
+            )
             let installedDatabase = try Self.openMigratedDatabase(
                 at: storage.files.databaseURL,
-                runQuickCheck: true
+                runQuickCheck: true,
+                expectedIdentities: installedIdentities
             )
             try Self.validateFileSet(storage.files)
             database = installedDatabase
@@ -287,7 +313,7 @@ public actor GroundControlStore: GroundControlStoring {
 
         do {
             try hooks.reset(.beforeQuarantineCleanup)
-            try SecureSQLiteStorage.removePrivateDirectory(quarantine)
+            try storage.scavengePrivateCopies()
         } catch {
             throw PersistenceError.cleanupFailed
         }
@@ -305,9 +331,11 @@ public actor GroundControlStore: GroundControlStoring {
         if let database { return database }
         guard !recoveryRequired else { throw PersistenceError.recoveryRequired }
         do {
+            let identities = try SecureSQLiteStorage.captureFileIdentities(storage.files)
             let reopened = try Self.openMigratedDatabase(
                 at: storage.files.databaseURL,
-                runQuickCheck: true
+                runQuickCheck: true,
+                expectedIdentities: identities
             )
             try Self.validateFileSet(storage.files)
             database = reopened
@@ -368,7 +396,10 @@ public actor GroundControlStore: GroundControlStoring {
 
         do {
             try Self.removeFileSet(replacementFiles)
-            try SecureSQLiteStorage.removePrivateDirectory(quarantine)
+            try SecureSQLiteStorage.removePrivateDirectory(
+                quarantine,
+                databaseName: storage.files.databaseURL.lastPathComponent
+            )
             database = nil
             recoveryRequired = false
         } catch {
@@ -380,7 +411,8 @@ public actor GroundControlStore: GroundControlStoring {
 
     private static func openMigratedDatabase(
         at url: URL,
-        runQuickCheck: Bool
+        runQuickCheck: Bool,
+        expectedIdentities: [SecureSQLiteStorage.FileNodeIdentity?]
     ) throws -> SQLiteDatabase {
         let database = try SQLiteDatabase(
             url: url,
@@ -389,6 +421,10 @@ public actor GroundControlStore: GroundControlStoring {
             runQuickCheck: runQuickCheck
         )
         do {
+            try SecureSQLiteStorage.validateExpectedIdentities(
+                expectedIdentities,
+                files: SQLiteFileSet(databaseURL: url)
+            )
             try Migrations.apply(to: database)
             try database.configureConnection()
             for fileURL in SQLiteFileSet(databaseURL: url).urls {

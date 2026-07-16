@@ -2,9 +2,10 @@ import CSQLite
 import Darwin
 import Foundation
 import GroundControlModel
-import Persistence
 import SystemSupport
 import XCTest
+
+@testable import Persistence
 
 enum PersistenceFixtures {
     static let now = Date(timeIntervalSince1970: 4_000_000)
@@ -181,7 +182,10 @@ enum PersistenceFixtures {
         )
     }
 
-    static func envelopeWithBlocker(_ message: String) -> PlanEnvelope {
+    static func envelopeWithBlocker(
+        _ message: String,
+        evidenceKey: String = "safe"
+    ) -> PlanEnvelope {
         let value = envelope(confirmationToken: "safe-token")
         return PlanEnvelope(
             plan: ActionPlan(
@@ -198,7 +202,7 @@ enum PersistenceFixtures {
                         evidence: [
                             EvidenceReference(
                                 source: "fixture",
-                                key: "safe",
+                                key: evidenceKey,
                                 confidence: .verified,
                                 observedAt: now
                             )
@@ -209,6 +213,34 @@ enum PersistenceFixtures {
                 affectedResourceIDs: value.plan.affectedResourceIDs
             ),
             confirmationToken: value.confirmationToken
+        )
+    }
+
+    static func snapshotWithCapabilityReason(_ reason: String) -> RuntimeSnapshot {
+        let value = snapshot()
+        let run = value.runs[0]
+        let replaced = AgentRun(
+            id: run.id,
+            agentKind: run.agentKind,
+            externalID: run.externalID,
+            displayName: run.displayName,
+            lifecycle: run.lifecycle,
+            state: run.state,
+            startedAt: run.startedAt,
+            lastObservedAt: run.lastObservedAt,
+            workingDirectory: run.workingDirectory,
+            resourceIDs: run.resourceIDs,
+            findingIDs: run.findingIDs,
+            capability: .degraded(reason: reason)
+        )
+        return RuntimeSnapshot(
+            id: value.id,
+            observedAt: value.observedAt,
+            runs: [replaced],
+            resources: value.resources,
+            edges: value.edges,
+            findings: value.findings,
+            capabilityErrors: value.capabilityErrors
         )
     }
 }
@@ -256,6 +288,48 @@ struct FileArtifactSnapshot: Equatable {
 
     enum ArtifactError: Error {
         case stat
+    }
+}
+
+struct DirectoryArtifactSnapshot: Equatable {
+    let mode: mode_t
+    let uid: uid_t
+    let gid: gid_t
+    let size: off_t
+    let inode: ino_t
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+
+    init(url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+            throw FileArtifactSnapshot.ArtifactError.stat
+        }
+        mode = info.st_mode & 0o777
+        uid = info.st_uid
+        gid = info.st_gid
+        size = info.st_size
+        inode = info.st_ino
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanoseconds = info.st_mtimespec.tv_nsec
+    }
+}
+
+final class OneShotResetCleanupFailure: @unchecked Sendable {
+    private let lock = NSLock()
+    private var shouldFail = true
+
+    func handle(_ phase: ResetPhase) throws {
+        guard phase == .beforeQuarantineCleanup else { return }
+        let fail = lock.withLock {
+            defer { shouldFail = false }
+            return shouldFail
+        }
+        if fail { throw Failure.expected }
+    }
+
+    private enum Failure: Error {
+        case expected
     }
 }
 
