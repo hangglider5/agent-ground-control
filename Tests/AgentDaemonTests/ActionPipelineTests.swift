@@ -1112,7 +1112,7 @@ private actor ServiceScanner: DaemonScanning {
     func startPeriodicScan(interval _: Duration) { periodicStartCount += 1 }
     func stopPeriodicScan() { periodicStopCount += 1 }
 
-    func beginExclusiveScanPause() async -> ScanPauseLease {
+    func beginExclusiveScanPause() async throws -> ScanPauseLease {
         let lease = ScanPauseLease(
             resumesPeriodicScanning: periodicStartCount > periodicStopCount
         )
@@ -1129,7 +1129,7 @@ private actor ServiceScanner: DaemonScanning {
         return try await scanNow(reason: reason)
     }
 
-    func endExclusiveScanPause(_ lease: ScanPauseLease) {
+    func endExclusiveScanPause(_ lease: ScanPauseLease) async {
         guard pauseLease == lease else { return }
         pauseLease = nil
         if periodicStartCount > 0 { startPeriodicScan(interval: .seconds(2)) }

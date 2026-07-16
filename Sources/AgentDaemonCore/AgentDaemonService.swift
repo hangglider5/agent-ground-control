@@ -253,7 +253,7 @@ public final class AgentDaemonService: @unchecked Sendable {
         }
         switch command {
         case .start:
-            let lease = await scanCoordinator.beginExclusiveScanPause()
+            let lease = try await scanCoordinator.beginExclusiveScanPause()
             do {
                 let registry = try await demoController.startAll()
                 _ = try await scanCoordinator.scanWhilePaused(
@@ -267,7 +267,7 @@ public final class AgentDaemonService: @unchecked Sendable {
                 throw error
             }
         case .stop:
-            let lease = await scanCoordinator.beginExclusiveScanPause()
+            let lease = try await scanCoordinator.beginExclusiveScanPause()
             do {
                 try await demoController.stop()
                 _ = try await scanCoordinator.scanWhilePaused(
@@ -299,7 +299,7 @@ public final class AgentDaemonService: @unchecked Sendable {
         let actionLease = try await actionCoordinator.beginDataReset()
         var scanLease: ScanPauseLease?
         do {
-            let acquiredScanLease = await scanCoordinator.beginExclusiveScanPause()
+            let acquiredScanLease = try await scanCoordinator.beginExclusiveScanPause()
             scanLease = acquiredScanLease
             try await scanCoordinator.prepareForDataReset()
             try await store.resetLocalData()

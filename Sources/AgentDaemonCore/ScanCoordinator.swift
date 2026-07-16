@@ -13,9 +13,9 @@ public enum ScanReason: String, Codable, Sendable {
 
 protocol DaemonScanning: Actor {
     func scanNow(reason: ScanReason) async throws -> RuntimeSnapshot
-    func beginExclusiveScanPause() async -> ScanPauseLease
+    func beginExclusiveScanPause() async throws -> ScanPauseLease
     func scanWhilePaused(lease: ScanPauseLease, reason: ScanReason) async throws -> RuntimeSnapshot
-    func endExclusiveScanPause(_ lease: ScanPauseLease)
+    func endExclusiveScanPause(_ lease: ScanPauseLease) async
     func latestSnapshot() async throws -> RuntimeSnapshot?
     func startPeriodicScan(interval: Duration)
     func stopPeriodicScan()
@@ -38,6 +38,44 @@ struct ScanPauseLease: Equatable, Sendable {
     }
 }
 
+struct ScanLeaseTestHooks: Sendable {
+    var beforeEnqueue: @Sendable (UUID) async -> Void = { _ in }
+    var beforeGrantResume: @Sendable (UUID) async -> Void = { _ in }
+    var afterGrantResume: @Sendable (UUID) async -> Void = { _ in }
+    var onCancel: @Sendable (UUID) async -> Void = { _ in }
+}
+
+struct ScanLeaseDebugState: Equatable, Sendable {
+    let pendingCount: Int
+    let queuedCount: Int
+    let activeUndeliveredCount: Int
+    let cancelledBeforeEnqueueCount: Int
+}
+
+private final class LeaseCancellationFlag: @unchecked Sendable {
+    private enum State { case pending, cancelled, delivered }
+    private let lock = NSLock()
+    private var state = State.pending
+
+    func cancel() -> Bool {
+        lock.withLock {
+            guard state == .pending else { return false }
+            state = .cancelled
+            return true
+        }
+    }
+
+    func markDelivered() -> Bool {
+        lock.withLock {
+            guard state == .pending else { return false }
+            state = .delivered
+            return true
+        }
+    }
+
+    var isCancelled: Bool { lock.withLock { state == .cancelled } }
+}
+
 public actor ScanCoordinator {
     private struct InFlight {
         let id: UUID
@@ -46,7 +84,15 @@ public actor ScanCoordinator {
 
     private struct LeaseWaiter {
         let id: UUID
-        let continuation: CheckedContinuation<ScanPauseLease, Never>
+        let cancellation: LeaseCancellationFlag
+        let continuation: CheckedContinuation<ScanPauseLease, Error>
+    }
+
+    private struct ActiveLeaseAcquisition {
+        enum Phase { case granting, resumed }
+        let request: LeaseWaiter
+        let lease: ScanPauseLease
+        var phase: Phase
     }
 
     private let scanner: any RuntimeScanning
@@ -55,6 +101,7 @@ public actor ScanCoordinator {
     private let store: any GroundControlStoring
     private let clock: any Clock
     private let eventPublisher: @Sendable (WireEvent) async -> Void
+    private let leaseTestHooks: ScanLeaseTestHooks
     private var inFlight: InFlight?
     private var currentSnapshot: RuntimeSnapshot?
     private var periodicTask: Task<Void, Never>?
@@ -62,6 +109,9 @@ public actor ScanCoordinator {
     private var periodicInterval: Duration?
     private var scanPauseLease: ScanPauseLease?
     private var leaseWaiters: [LeaseWaiter] = []
+    private var activeLeaseAcquisition: ActiveLeaseAcquisition?
+    private var pendingLeaseRequestIDs: Set<UUID> = []
+    private var cancelledBeforeLeaseEnqueue: Set<UUID> = []
     private var scanPauseWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(
@@ -70,7 +120,8 @@ public actor ScanCoordinator {
         ruleEvaluator: any RuleEvaluating,
         store: any GroundControlStoring,
         clock: any Clock,
-        eventPublisher: @escaping @Sendable (WireEvent) async -> Void
+        eventPublisher: @escaping @Sendable (WireEvent) async -> Void,
+        leaseTestHooks: ScanLeaseTestHooks = ScanLeaseTestHooks()
     ) {
         self.scanner = scanner
         self.graphBuilder = graphBuilder
@@ -78,6 +129,7 @@ public actor ScanCoordinator {
         self.store = store
         self.clock = clock
         self.eventPublisher = eventPublisher
+        self.leaseTestHooks = leaseTestHooks
     }
 
     public func scanNow(reason: ScanReason) async throws -> RuntimeSnapshot {
@@ -89,21 +141,35 @@ public actor ScanCoordinator {
         return try await scanWithoutPauseCheck(reason: reason)
     }
 
-    func beginExclusiveScanPause() async -> ScanPauseLease {
-        if scanPauseLease != nil {
-            return await withCheckedContinuation { continuation in
-                leaseWaiters.append(LeaseWaiter(id: UUID(), continuation: continuation))
+    func beginExclusiveScanPause() async throws -> ScanPauseLease {
+        let id = UUID()
+        let cancellation = LeaseCancellationFlag()
+        pendingLeaseRequestIDs.insert(id)
+        return try await withTaskCancellationHandler {
+            let lease = try await withCheckedThrowingContinuation { continuation in
+                let request = LeaseWaiter(
+                    id: id,
+                    cancellation: cancellation,
+                    continuation: continuation
+                )
+                Task { await self.enqueueLeaseRequestAfterHook(request) }
             }
+            await leaseTestHooks.afterGrantResume(id)
+            guard cancellation.markDelivered() else {
+                await cancelLeaseRequest(id: id)
+                throw CancellationError()
+            }
+            guard activeLeaseAcquisition?.request.id == id,
+                activeLeaseAcquisition?.lease == lease
+            else {
+                throw CancellationError()
+            }
+            activeLeaseAcquisition = nil
+            return lease
+        } onCancel: {
+            guard cancellation.cancel() else { return }
+            Task { await self.cancelLeaseRequestAfterHook(id: id) }
         }
-        let lease = ScanPauseLease(
-            periodicInterval: periodicTask == nil ? nil : periodicInterval
-        )
-        scanPauseLease = lease
-        stopPeriodicScan()
-        while let running = inFlight {
-            _ = try? await awaitAndFinish(running)
-        }
-        return lease
     }
 
     func scanWhilePaused(
@@ -115,20 +181,9 @@ public actor ScanCoordinator {
         return try await scanWithoutPauseCheck(reason: reason)
     }
 
-    func endExclusiveScanPause(_ lease: ScanPauseLease) {
+    func endExclusiveScanPause(_ lease: ScanPauseLease) async {
         guard scanPauseLease == lease else { return }
-        if !leaseWaiters.isEmpty {
-            let waiter = leaseWaiters.removeFirst()
-            let nextLease = ScanPauseLease(periodicInterval: lease.periodicInterval)
-            scanPauseLease = nextLease
-            waiter.continuation.resume(returning: nextLease)
-            return
-        }
-        scanPauseLease = nil
-        if let interval = lease.periodicInterval { startPeriodicScan(interval: interval) }
-        let waiters = Array(scanPauseWaiters.values)
-        scanPauseWaiters.removeAll()
-        waiters.forEach { $0.resume() }
+        await handoffOrReleaseScanPause(periodicInterval: lease.periodicInterval)
     }
 
     func exclusiveScanPauseWaiterCount() -> Int {
@@ -136,6 +191,15 @@ public actor ScanCoordinator {
     }
 
     func exclusiveLeaseWaiterCount() -> Int { leaseWaiters.count }
+
+    func exclusiveScanLeaseDebugState() -> ScanLeaseDebugState {
+        ScanLeaseDebugState(
+            pendingCount: pendingLeaseRequestIDs.count,
+            queuedCount: leaseWaiters.count,
+            activeUndeliveredCount: activeLeaseAcquisition == nil ? 0 : 1,
+            cancelledBeforeEnqueueCount: cancelledBeforeLeaseEnqueue.count
+        )
+    }
 
     func hasExclusiveScanPause() -> Bool { scanPauseLease != nil }
 
@@ -159,6 +223,93 @@ public actor ScanCoordinator {
 
     private func cancelScanPauseWaiter(_ id: UUID) {
         scanPauseWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    private func enqueueLeaseRequestAfterHook(_ request: LeaseWaiter) async {
+        await leaseTestHooks.beforeEnqueue(request.id)
+        await enqueueLeaseRequest(request)
+    }
+
+    private func enqueueLeaseRequest(_ request: LeaseWaiter) async {
+        pendingLeaseRequestIDs.remove(request.id)
+        let cancelledBeforeEnqueue = cancelledBeforeLeaseEnqueue.remove(request.id) != nil
+        if request.cancellation.isCancelled || cancelledBeforeEnqueue {
+            request.continuation.resume(throwing: CancellationError())
+            return
+        }
+        guard scanPauseLease == nil else {
+            leaseWaiters.append(request)
+            return
+        }
+        let lease = ScanPauseLease(
+            periodicInterval: periodicTask == nil ? nil : periodicInterval
+        )
+        scanPauseLease = lease
+        activeLeaseAcquisition = ActiveLeaseAcquisition(
+            request: request,
+            lease: lease,
+            phase: .granting
+        )
+        stopPeriodicScan()
+        while let running = inFlight {
+            _ = try? await awaitAndFinish(running)
+        }
+        await resumeGrantedLeaseIfCurrent(requestID: request.id)
+    }
+
+    private func resumeGrantedLeaseIfCurrent(requestID: UUID) async {
+        await leaseTestHooks.beforeGrantResume(requestID)
+        guard var active = activeLeaseAcquisition,
+            active.request.id == requestID,
+            active.phase == .granting
+        else { return }
+        active.phase = .resumed
+        activeLeaseAcquisition = active
+        active.request.continuation.resume(returning: active.lease)
+    }
+
+    private func cancelLeaseRequestAfterHook(id: UUID) async {
+        await leaseTestHooks.onCancel(id)
+        await cancelLeaseRequest(id: id)
+    }
+
+    private func cancelLeaseRequest(id: UUID) async {
+        if pendingLeaseRequestIDs.contains(id) {
+            cancelledBeforeLeaseEnqueue.insert(id)
+            return
+        }
+        if let index = leaseWaiters.firstIndex(where: { $0.id == id }) {
+            let waiter = leaseWaiters.remove(at: index)
+            waiter.continuation.resume(throwing: CancellationError())
+            return
+        }
+        guard let active = activeLeaseAcquisition, active.request.id == id else { return }
+        activeLeaseAcquisition = nil
+        if active.phase == .granting {
+            active.request.continuation.resume(throwing: CancellationError())
+        }
+        await handoffOrReleaseScanPause(periodicInterval: active.lease.periodicInterval)
+    }
+
+    private func handoffOrReleaseScanPause(periodicInterval: Duration?) async {
+        if !leaseWaiters.isEmpty {
+            let request = leaseWaiters.removeFirst()
+            let nextLease = ScanPauseLease(periodicInterval: periodicInterval)
+            scanPauseLease = nextLease
+            activeLeaseAcquisition = ActiveLeaseAcquisition(
+                request: request,
+                lease: nextLease,
+                phase: .granting
+            )
+            await resumeGrantedLeaseIfCurrent(requestID: request.id)
+            return
+        }
+        scanPauseLease = nil
+        activeLeaseAcquisition = nil
+        if let periodicInterval { startPeriodicScan(interval: periodicInterval) }
+        let waiters = Array(scanPauseWaiters.values)
+        scanPauseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 
     private func scanWithoutPauseCheck(reason: ScanReason) async throws -> RuntimeSnapshot {
