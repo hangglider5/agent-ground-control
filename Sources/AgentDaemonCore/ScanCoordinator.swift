@@ -44,6 +44,11 @@ public actor ScanCoordinator {
         let task: Task<RuntimeSnapshot, Error>
     }
 
+    private struct LeaseWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<ScanPauseLease, Never>
+    }
+
     private let scanner: any RuntimeScanning
     private let graphBuilder: any GraphBuilding
     private let ruleEvaluator: any RuleEvaluating
@@ -56,6 +61,7 @@ public actor ScanCoordinator {
     private var periodicGeneration: UUID?
     private var periodicInterval: Duration?
     private var scanPauseLease: ScanPauseLease?
+    private var leaseWaiters: [LeaseWaiter] = []
     private var scanPauseWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(
@@ -75,13 +81,20 @@ public actor ScanCoordinator {
     }
 
     public func scanNow(reason: ScanReason) async throws -> RuntimeSnapshot {
-        await waitForExclusiveScanPause()
+        while scanPauseLease != nil {
+            await waitForExclusiveScanPause()
+            try Task.checkCancellation()
+        }
         try Task.checkCancellation()
         return try await scanWithoutPauseCheck(reason: reason)
     }
 
     func beginExclusiveScanPause() async -> ScanPauseLease {
-        while scanPauseLease != nil { await waitForExclusiveScanPause() }
+        if scanPauseLease != nil {
+            return await withCheckedContinuation { continuation in
+                leaseWaiters.append(LeaseWaiter(id: UUID(), continuation: continuation))
+            }
+        }
         let lease = ScanPauseLease(
             periodicInterval: periodicTask == nil ? nil : periodicInterval
         )
@@ -104,6 +117,13 @@ public actor ScanCoordinator {
 
     func endExclusiveScanPause(_ lease: ScanPauseLease) {
         guard scanPauseLease == lease else { return }
+        if !leaseWaiters.isEmpty {
+            let waiter = leaseWaiters.removeFirst()
+            let nextLease = ScanPauseLease(periodicInterval: lease.periodicInterval)
+            scanPauseLease = nextLease
+            waiter.continuation.resume(returning: nextLease)
+            return
+        }
         scanPauseLease = nil
         if let interval = lease.periodicInterval { startPeriodicScan(interval: interval) }
         let waiters = Array(scanPauseWaiters.values)
@@ -111,7 +131,11 @@ public actor ScanCoordinator {
         waiters.forEach { $0.resume() }
     }
 
-    func exclusiveScanPauseWaiterCount() -> Int { scanPauseWaiters.count }
+    func exclusiveScanPauseWaiterCount() -> Int {
+        leaseWaiters.count + scanPauseWaiters.count
+    }
+
+    func exclusiveLeaseWaiterCount() -> Int { leaseWaiters.count }
 
     func hasExclusiveScanPause() -> Bool { scanPauseLease != nil }
 

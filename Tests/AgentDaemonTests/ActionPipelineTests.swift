@@ -337,10 +337,102 @@ final class ActionPipelineTests: XCTestCase {
         XCTAssertEqual(unknown.operationResults.first?.errorCode, "postcondition_failed")
     }
 
+    func testTerminatePostconditionFailsClosedWhenProcessObservationIsUnavailable()
+        async throws
+    {
+        let now = Date()
+        let operation = PlannedOperation.terminate(
+            identity: ProcessIdentity(
+                uid: UInt32(getuid()),
+                pid: 81,
+                startedAt: now.addingTimeInterval(-10),
+                executablePath: "/usr/local/bin/agent-fixture"
+            )
+        )
+
+        for errorCode in ["unavailable", "future_unknown_code"] {
+            let receipt = try await confirmedReceipt(
+                operation: operation,
+                findingID: FindingID("finding:process-observation-\(errorCode)"),
+                postResources: [],
+                postCapabilityErrors: [
+                    CapabilityError(
+                        capability: "processes",
+                        code: errorCode,
+                        message: "observation unavailable"
+                    )
+                ],
+                now: now
+            )
+
+            XCTAssertEqual(receipt.outcome, .failed, "error code: \(errorCode)")
+            XCTAssertEqual(
+                receipt.operationResults.first?.errorCode,
+                "post_action_observation_failed",
+                "error code: \(errorCode)"
+            )
+        }
+    }
+
+    func testTerminatePostconditionIgnoresUnrelatedCapabilityFailures() async throws {
+        let now = Date()
+        let receipt = try await confirmedReceipt(
+            operation: .terminate(
+                identity: ProcessIdentity(
+                    uid: UInt32(getuid()),
+                    pid: 82,
+                    startedAt: now.addingTimeInterval(-10),
+                    executablePath: "/usr/local/bin/agent-fixture"
+                )
+            ),
+            findingID: FindingID("finding:unrelated-observation"),
+            postResources: [],
+            postCapabilityErrors: [
+                CapabilityError(
+                    capability: "ports",
+                    code: "unavailable",
+                    message: "port observation unavailable"
+                )
+            ],
+            now: now
+        )
+
+        XCTAssertEqual(receipt.outcome, .succeeded)
+        XCTAssertNil(receipt.operationResults.first?.errorCode)
+    }
+
+    func testLaunchctlPostconditionFailsClosedWhenLaunchdObservationIsUnavailable()
+        async throws
+    {
+        let receipt = try await confirmedReceipt(
+            operation: .launchctl(
+                label: "com.example.agent",
+                action: LaunchctlAction.bootout.rawValue
+            ),
+            findingID: FindingID("finding:launchd-observation"),
+            postResources: [],
+            postCapabilityErrors: [
+                CapabilityError(
+                    capability: "launchd",
+                    code: "unavailable",
+                    message: "launchd observation unavailable"
+                )
+            ],
+            now: Date()
+        )
+
+        XCTAssertEqual(receipt.outcome, .failed)
+        XCTAssertEqual(
+            receipt.operationResults.first?.errorCode,
+            "post_action_observation_failed"
+        )
+    }
+
     private func confirmedReceipt(
         operation: PlannedOperation,
         findingID: FindingID,
         postResources: [Resource],
+        postCapabilityErrors: [CapabilityError] = [],
         now: Date
     ) async throws -> ActionReceipt {
         let plan = ActionPlan(
@@ -361,7 +453,8 @@ final class ActionPipelineTests: XCTestCase {
                 id: "snapshot:post",
                 findingID: findingID,
                 at: now,
-                resources: postResources
+                resources: postResources,
+                capabilityErrors: postCapabilityErrors
             ),
         ])
         let coordinator = ActionCoordinator(
@@ -451,6 +544,8 @@ final class ActionPipelineTests: XCTestCase {
 
     func testResetFailureRestartsPeriodicScanningAndLeavesCacheEmpty() async throws {
         let fixture = PipelineFixture(blockers: [], resetFailure: TestPipelineError.resetFailed)
+        let stalePreview = try await fixture.coordinator.preview(findingID: fixture.findingID)
+        let staleToken = try XCTUnwrap(stalePreview.confirmationToken)
         let daemonScanner = ServiceScanner(
             snapshot: snapshot(
                 id: "snapshot:before-reset-failure",
@@ -465,6 +560,7 @@ final class ActionPipelineTests: XCTestCase {
             actionCoordinator: fixture.coordinator,
             demoController: nil
         )
+        await daemonScanner.startPeriodicScan(interval: .seconds(60))
 
         let response = await service.handle(
             WireRequest(requestID: "reset-failure", body: .resetLocalData)
@@ -475,8 +571,210 @@ final class ActionPipelineTests: XCTestCase {
 
         XCTAssertEqual(response.failure?.code, .internalError)
         XCTAssertNil(latest)
-        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(starts, 2)
         XCTAssertEqual(stops, 1)
+        do {
+            _ = try await fixture.coordinator.confirm(
+                findingID: fixture.findingID,
+                token: staleToken
+            )
+            XCTFail("Reset failure must still invalidate pre-reset action state")
+        } catch let failure as WireFailure {
+            XCTAssertEqual(failure.code, .staleConfirmation)
+        }
+        let retryPreview = try await fixture.coordinator.preview(findingID: fixture.findingID)
+        XCTAssertNotNil(retryPreview.confirmationToken)
+        let gateState = await fixture.coordinator.transactionGateDebugState()
+        XCTAssertEqual(gateState.activeHolderCount, 0)
+        XCTAssertEqual(gateState.waiterCount, 0)
+        XCTAssertEqual(gateState.pendingAcquireCount, 0)
+        XCTAssertEqual(gateState.cancelledBeforeEnqueueCount, 0)
+    }
+
+    func testRepeatedAcquireCancellationLeavesNoGateBookkeepingOrDeadlock() async throws {
+        let gate = ConfirmationGate()
+
+        for _ in 0..<500 {
+            let holder = try await gate.acquire()
+            let queuedAcquire = Task { try await gate.acquire() }
+            for _ in 0..<10_000 {
+                if await gate.debugState().waiterCount == 1 { break }
+                await Task.yield()
+            }
+            queuedAcquire.cancel()
+            await gate.release(holder)
+            switch await queuedAcquire.result {
+            case .success(let lease):
+                await gate.release(lease)
+            case .failure(let error):
+                XCTAssertTrue(error is CancellationError)
+            }
+        }
+
+        let state = await gate.debugState()
+        XCTAssertEqual(state.activeHolderCount, 0)
+        XCTAssertEqual(state.waiterCount, 0)
+        XCTAssertEqual(state.pendingAcquireCount, 0)
+        XCTAssertEqual(state.cancelledBeforeEnqueueCount, 0)
+
+        let finalLease = try await gate.acquire()
+        await gate.release(finalLease)
+        let finalState = await gate.debugState()
+        XCTAssertEqual(finalState, state)
+    }
+
+    func testCancellationAfterActiveGrantDoesNotLeakPreEnqueueBookkeeping() async throws {
+        let barrier = GateGrantBarrier()
+        let gate = ConfirmationGate(
+            onGrant: { _ in await barrier.pauseFirstGrant() },
+            onCancel: { _ in await barrier.observeCancellation() }
+        )
+        let acquire = Task { try await gate.acquire() }
+        await barrier.waitUntilFirstGrantPauses()
+
+        acquire.cancel()
+        await barrier.waitUntilCancellationIsObserved()
+        await barrier.releaseFirstGrant()
+        let lease = try await acquire.value
+        await gate.release(lease)
+
+        let state = await gate.debugState()
+        XCTAssertEqual(state.activeHolderCount, 0)
+        XCTAssertEqual(state.waiterCount, 0)
+        XCTAssertEqual(state.pendingAcquireCount, 0)
+        XCTAssertEqual(state.cancelledBeforeEnqueueCount, 0)
+    }
+
+    func testResetWaitsForReceiptCommitThenClearsAllActionAndSnapshotState() async throws {
+        let now = Date()
+        let firstFinding = FindingID("finding:reset-active")
+        let secondFinding = FindingID("finding:reset-pending")
+        let firstPlan = actionPlan(
+            id: "plan:reset-active",
+            findingID: firstFinding,
+            pid: 91,
+            now: now
+        )
+        let secondPlan = actionPlan(
+            id: "plan:reset-pending",
+            findingID: secondFinding,
+            pid: 92,
+            now: now
+        )
+        let actionScanner = RepeatingSnapshotScanner(
+            snapshot: snapshot(id: "snapshot:action-reset", findingID: firstFinding, at: now)
+        )
+        let executor = GatedConcurrencyExecutor()
+        let store = PipelineStore(
+            snapshot: snapshot(id: "snapshot:stored-reset", findingID: firstFinding, at: now)
+        )
+        let coordinator = ActionCoordinator(
+            scanner: actionScanner,
+            planner: PlanByFindingPlanner(plans: [
+                firstFinding: firstPlan,
+                secondFinding: secondPlan,
+            ]),
+            validator: FixedValidator(blockers: []),
+            tokenVault: InMemoryTokenVault(),
+            executor: executor,
+            store: store,
+            clock: SystemClock(),
+            eventPublisher: { _ in }
+        )
+        let firstPreview = try await coordinator.preview(findingID: firstFinding)
+        let secondPreview = try await coordinator.preview(findingID: secondFinding)
+        let firstToken = try XCTUnwrap(firstPreview.confirmationToken)
+        let secondToken = try XCTUnwrap(secondPreview.confirmationToken)
+        let daemonScanner = ServiceScanner(
+            snapshot: snapshot(id: "snapshot:daemon-reset", findingID: firstFinding, at: now)
+        )
+        await daemonScanner.startPeriodicScan(interval: .seconds(60))
+        let service = AgentDaemonService(
+            scanCoordinator: daemonScanner,
+            store: store,
+            startupFailure: nil,
+            actionCoordinator: coordinator
+        )
+
+        let confirmation = Task {
+            try await coordinator.confirm(findingID: firstFinding, token: firstToken)
+        }
+        await executor.waitUntilFirstInvocationStarts()
+        let reset = Task {
+            await service.handle(WireRequest(requestID: "reset-racing-confirm", body: .resetLocalData))
+        }
+        for _ in 0..<1_000 { await Task.yield() }
+        let resetCountWhileConfirmationRuns = await store.resetCount
+        XCTAssertEqual(
+            resetCountWhileConfirmationRuns,
+            0,
+            "Reset must wait through receipt persistence"
+        )
+
+        await executor.releaseFirstInvocation()
+        _ = try await confirmation.value
+        let resetResponse = await reset.value
+        XCTAssertEqual(resetResponse.body, .resetAcknowledged)
+
+        let receipts = try await store.listReceipts(limit: 10)
+        let savedPlan = await store.savedPlan
+        let storedSnapshot = try await store.latestSnapshot()
+        let daemonSnapshot = try await daemonScanner.latestSnapshot()
+        XCTAssertTrue(receipts.isEmpty)
+        XCTAssertNil(savedPlan)
+        XCTAssertNil(storedSnapshot)
+        XCTAssertNil(daemonSnapshot)
+        do {
+            _ = try await coordinator.confirm(findingID: secondFinding, token: secondToken)
+            XCTFail("A token issued before reset must be stale")
+        } catch let failure as WireFailure {
+            XCTAssertEqual(failure.code, .staleConfirmation)
+        }
+    }
+
+    func testResetBlocksNewPreviewUntilStoreResetFinishes() async throws {
+        let now = Date()
+        let findingID = FindingID("finding:preview-during-reset")
+        let plan = actionPlan(id: "plan:preview-during-reset", findingID: findingID, pid: 93, now: now)
+        let actionScanner = RepeatingSnapshotScanner(
+            snapshot: snapshot(id: "snapshot:preview-during-reset", findingID: findingID, at: now)
+        )
+        let store = PipelineStore(gateReset: true)
+        let coordinator = ActionCoordinator(
+            scanner: actionScanner,
+            planner: FixedPlanner(plan: plan),
+            validator: FixedValidator(blockers: []),
+            tokenVault: InMemoryTokenVault(),
+            executor: RecordingExecutor(),
+            store: store,
+            clock: SystemClock(),
+            eventPublisher: { _ in }
+        )
+        let service = AgentDaemonService(
+            scanCoordinator: ServiceScanner(
+                snapshot: snapshot(id: "snapshot:daemon-preview-reset", findingID: findingID, at: now)
+            ),
+            store: store,
+            startupFailure: nil,
+            actionCoordinator: coordinator
+        )
+
+        let reset = Task {
+            await service.handle(WireRequest(requestID: "reset-block-preview", body: .resetLocalData))
+        }
+        await store.waitUntilResetStarts()
+        let preview = Task { try await coordinator.preview(findingID: findingID) }
+        for _ in 0..<1_000 { await Task.yield() }
+        let countDuringReset = await actionScanner.scanCount
+        XCTAssertEqual(countDuringReset, 0)
+
+        await store.releaseReset()
+        let resetResponse = await reset.value
+        let previewResponse = try await preview.value
+        let finalScanCount = await actionScanner.scanCount
+        XCTAssertEqual(resetResponse.body, .resetAcknowledged)
+        XCTAssertNotNil(previewResponse.confirmationToken)
+        XCTAssertEqual(finalScanCount, 1)
     }
 }
 
@@ -555,10 +853,14 @@ private actor ScriptedSnapshotScanner: ActionSnapshotScanning {
 
 private actor RepeatingSnapshotScanner: ActionSnapshotScanning {
     let snapshot: RuntimeSnapshot
+    private(set) var scanCount = 0
 
     init(snapshot: RuntimeSnapshot) { self.snapshot = snapshot }
 
-    func scanNow(reason _: ScanReason) async throws -> RuntimeSnapshot { snapshot }
+    func scanNow(reason _: ScanReason) async throws -> RuntimeSnapshot {
+        scanCount += 1
+        return snapshot
+    }
 }
 
 private actor ThrowingPostActionScanner: ActionSnapshotScanning {
@@ -619,6 +921,8 @@ private actor InMemoryTokenVault: ActionTokenVaulting {
     func consume(token: String, planID: ActionPlanID, now _: Date) -> Bool {
         records.removeValue(forKey: token) == planID
     }
+
+    func invalidateAll() { records.removeAll() }
 }
 
 private actor RecordingExecutor: OperationExecuting {
@@ -696,14 +1000,63 @@ private actor CancellationAwareExecutor: OperationExecuting {
     }
 }
 
+private actor GateGrantBarrier {
+    private var didPause = false
+    private var pauseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var release: CheckedContinuation<Void, Never>?
+    private var didObserveCancellation = false
+    private var cancellationWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func pauseFirstGrant() async {
+        guard !didPause else { return }
+        didPause = true
+        pauseWaiters.forEach { $0.resume() }
+        pauseWaiters.removeAll()
+        await withCheckedContinuation { release = $0 }
+    }
+
+    func waitUntilFirstGrantPauses() async {
+        if didPause { return }
+        await withCheckedContinuation { pauseWaiters.append($0) }
+    }
+
+    func releaseFirstGrant() {
+        release?.resume()
+        release = nil
+    }
+
+    func observeCancellation() {
+        didObserveCancellation = true
+        cancellationWaiters.forEach { $0.resume() }
+        cancellationWaiters.removeAll()
+    }
+
+    func waitUntilCancellationIsObserved() async {
+        if didObserveCancellation { return }
+        await withCheckedContinuation { cancellationWaiters.append($0) }
+    }
+}
+
 private actor PipelineStore: GroundControlStoring {
     private var snapshotValue: RuntimeSnapshot?
     private(set) var savedPlan: PlanEnvelope?
     private var receipts: [ActionReceipt] = []
     private(set) var resetCount = 0
     private let resetFailure: Error?
+    private let gateReset: Bool
+    private var resetStarted = false
+    private var resetStartWaiters: [CheckedContinuation<Void, Never>] = []
+    private var resetRelease: CheckedContinuation<Void, Never>?
 
-    init(resetFailure: Error? = nil) { self.resetFailure = resetFailure }
+    init(
+        resetFailure: Error? = nil,
+        snapshot: RuntimeSnapshot? = nil,
+        gateReset: Bool = false
+    ) {
+        self.resetFailure = resetFailure
+        snapshotValue = snapshot
+        self.gateReset = gateReset
+    }
 
     func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws { snapshotValue = snapshot }
     func latestSnapshot() async throws -> RuntimeSnapshot? { snapshotValue }
@@ -713,7 +1066,26 @@ private actor PipelineStore: GroundControlStoring {
     func applyRetention() async throws {}
     func resetLocalData() async throws {
         resetCount += 1
+        resetStarted = true
+        resetStartWaiters.forEach { $0.resume() }
+        resetStartWaiters.removeAll()
+        if gateReset {
+            await withCheckedContinuation { resetRelease = $0 }
+        }
         if let resetFailure { throw resetFailure }
+        snapshotValue = nil
+        savedPlan = nil
+        receipts.removeAll()
+    }
+
+    func waitUntilResetStarts() async {
+        if resetStarted { return }
+        await withCheckedContinuation { resetStartWaiters.append($0) }
+    }
+
+    func releaseReset() {
+        resetRelease?.resume()
+        resetRelease = nil
     }
 }
 
@@ -796,7 +1168,8 @@ private func snapshot(
     id: String,
     findingID: FindingID,
     at now: Date,
-    resources: [Resource] = []
+    resources: [Resource] = [],
+    capabilityErrors: [CapabilityError] = []
 ) -> RuntimeSnapshot {
     let finding = Finding(
         id: findingID,
@@ -820,7 +1193,7 @@ private func snapshot(
         resources: resources,
         edges: [],
         findings: [finding],
-        capabilityErrors: []
+        capabilityErrors: capabilityErrors
     )
 }
 

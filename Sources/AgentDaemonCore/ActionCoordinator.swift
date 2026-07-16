@@ -16,6 +16,7 @@ extension ScanCoordinator: ActionSnapshotScanning {}
 protocol ActionTokenVaulting: Actor {
     func issue(planID: ActionPlanID, expiresAt: Date) -> String
     func consume(token: String, planID: ActionPlanID, now: Date) -> Bool
+    func invalidateAll()
 }
 
 extension ConfirmationVault: ActionTokenVaulting {}
@@ -29,7 +30,7 @@ actor ActionCoordinator {
     private let store: any GroundControlStoring
     private let clock: any Clock
     private let eventPublisher: @Sendable (WireEvent) async -> Void
-    private let confirmationGate = ConfirmationGate()
+    private let transactionGate = ConfirmationGate()
     private var pendingPlans: [FindingID: ActionPlan] = [:]
 
     init(
@@ -53,6 +54,19 @@ actor ActionCoordinator {
     }
 
     func preview(findingID: FindingID) async throws -> PlanEnvelope {
+        let lease = try await transactionGate.acquire()
+        do {
+            try Task.checkCancellation()
+            let preview = try await performPreview(findingID: findingID)
+            await transactionGate.release(lease)
+            return preview
+        } catch {
+            await transactionGate.release(lease)
+            throw error
+        }
+    }
+
+    private func performPreview(findingID: FindingID) async throws -> PlanEnvelope {
         let snapshot = try await scanner.scanNow(reason: .preview)
         let planned = await planner.plan(findingID: findingID, snapshot: snapshot)
         let reduced = PlanEnvelope(plan: planned.plan, confirmationToken: nil)
@@ -71,16 +85,31 @@ actor ActionCoordinator {
     }
 
     func confirm(findingID: FindingID, token: String) async throws -> ActionReceipt {
-        try await confirmationGate.acquire()
+        let lease = try await transactionGate.acquire()
         do {
             try Task.checkCancellation()
             let receipt = try await performConfirmation(findingID: findingID, token: token)
-            await confirmationGate.release()
+            await transactionGate.release(lease)
             return receipt
         } catch {
-            await confirmationGate.release()
+            await transactionGate.release(lease)
             throw error
         }
+    }
+
+    func beginDataReset() async throws -> ActionTransactionLease {
+        let lease = try await transactionGate.acquire()
+        pendingPlans.removeAll()
+        await tokenVault.invalidateAll()
+        return lease
+    }
+
+    func endDataReset(_ lease: ActionTransactionLease) async {
+        await transactionGate.release(lease)
+    }
+
+    func transactionGateDebugState() async -> ConfirmationGateDebugState {
+        await transactionGate.debugState()
     }
 
     private func performConfirmation(findingID: FindingID, token: String) async throws
@@ -221,6 +250,16 @@ actor ActionCoordinator {
         snapshot: RuntimeSnapshot
     ) -> [OperationResult] {
         results.map { result in
+            if result.succeeded,
+                let capability = requiredObservationCapability(for: result.operation),
+                snapshot.capabilityErrors.contains(where: { $0.capability == capability })
+            {
+                return OperationResult(
+                    operation: result.operation,
+                    succeeded: false,
+                    errorCode: "post_action_observation_failed"
+                )
+            }
             guard result.succeeded, postconditionSatisfied(result.operation, snapshot: snapshot)
             else {
                 guard result.succeeded else { return result }
@@ -231,6 +270,17 @@ actor ActionCoordinator {
                 )
             }
             return result
+        }
+    }
+
+    private static func requiredObservationCapability(
+        for operation: PlannedOperation
+    ) -> String? {
+        switch operation {
+        case .terminate, .agentControl:
+            return "processes"
+        case .launchctl:
+            return "launchd"
         }
     }
 
@@ -299,58 +349,96 @@ actor ActionCoordinator {
     }
 }
 
-private actor ConfirmationGate {
+struct ActionTransactionLease: Equatable, Sendable {
+    fileprivate let id: UUID
+}
+
+struct ConfirmationGateDebugState: Equatable, Sendable {
+    let activeHolderCount: Int
+    let waiterCount: Int
+    let pendingAcquireCount: Int
+    let cancelledBeforeEnqueueCount: Int
+}
+
+actor ConfirmationGate {
     private struct Waiter {
         let id: UUID
-        let continuation: CheckedContinuation<Void, Error>
+        let continuation: CheckedContinuation<ActionTransactionLease, Error>
     }
 
-    private var isLocked = false
+    private var activeHolderID: UUID?
     private var waiters: [Waiter] = []
+    private var pendingAcquireIDs: Set<UUID> = []
     private var cancelledBeforeEnqueue: Set<UUID> = []
+    private let onGrant: (@Sendable (UUID) async -> Void)?
+    private let onCancel: (@Sendable (UUID) async -> Void)?
 
-    func acquire() async throws {
+    init(
+        onGrant: (@Sendable (UUID) async -> Void)? = nil,
+        onCancel: (@Sendable (UUID) async -> Void)? = nil
+    ) {
+        self.onGrant = onGrant
+        self.onCancel = onCancel
+    }
+
+    func acquire() async throws -> ActionTransactionLease {
         let id = UUID()
         try Task.checkCancellation()
-        try await withTaskCancellationHandler {
+        pendingAcquireIDs.insert(id)
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                enqueue(id: id, continuation: continuation)
+                Task { await self.enqueue(id: id, continuation: continuation) }
             }
         } onCancel: {
             Task { await self.cancel(id: id) }
         }
     }
 
-    func release() {
+    func release(_ lease: ActionTransactionLease) {
+        guard activeHolderID == lease.id else { return }
         guard !waiters.isEmpty else {
-            isLocked = false
+            activeHolderID = nil
             return
         }
         let next = waiters.removeFirst()
-        next.continuation.resume()
+        activeHolderID = next.id
+        next.continuation.resume(returning: ActionTransactionLease(id: next.id))
+    }
+
+    func debugState() -> ConfirmationGateDebugState {
+        ConfirmationGateDebugState(
+            activeHolderCount: activeHolderID == nil ? 0 : 1,
+            waiterCount: waiters.count,
+            pendingAcquireCount: pendingAcquireIDs.count,
+            cancelledBeforeEnqueueCount: cancelledBeforeEnqueue.count
+        )
     }
 
     private func enqueue(
         id: UUID,
-        continuation: CheckedContinuation<Void, Error>
-    ) {
-        if cancelledBeforeEnqueue.remove(id) != nil || Task.isCancelled {
+        continuation: CheckedContinuation<ActionTransactionLease, Error>
+    ) async {
+        pendingAcquireIDs.remove(id)
+        if cancelledBeforeEnqueue.remove(id) != nil {
             continuation.resume(throwing: CancellationError())
-        } else if !isLocked {
-            isLocked = true
-            continuation.resume()
+        } else if activeHolderID == nil {
+            activeHolderID = id
+            if let onGrant { await onGrant(id) }
+            continuation.resume(returning: ActionTransactionLease(id: id))
         } else {
             waiters.append(Waiter(id: id, continuation: continuation))
         }
     }
 
-    private func cancel(id: UUID) {
-        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+    private func cancel(id: UUID) async {
+        if let onCancel { await onCancel(id) }
+        if activeHolderID == id { return }
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(throwing: CancellationError())
+        } else if pendingAcquireIDs.contains(id) {
             cancelledBeforeEnqueue.insert(id)
-            return
         }
-        let waiter = waiters.remove(at: index)
-        waiter.continuation.resume(throwing: CancellationError())
     }
 }
 

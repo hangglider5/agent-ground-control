@@ -99,6 +99,30 @@ final class ConfirmationVaultTests: XCTestCase {
         XCTAssertEqual(outcomes.filter { $0 }.count, 1)
     }
 
+    func testInvalidateAllMakesEveryOutstandingTokenStale() async {
+        let vault = makeVault(byte: 17)
+        let firstPlan = ActionPlanID("plan:first")
+        let secondPlan = ActionPlanID("plan:second")
+        let expiry = PlannerFixtures.now.addingTimeInterval(30)
+        let first = await vault.issue(planID: firstPlan, expiresAt: expiry)
+        let second = await vault.issue(planID: secondPlan, expiresAt: expiry)
+
+        await vault.invalidateAll()
+
+        let firstValid = await vault.consume(
+            token: first,
+            planID: firstPlan,
+            now: PlannerFixtures.now
+        )
+        let secondValid = await vault.consume(
+            token: second,
+            planID: secondPlan,
+            now: PlannerFixtures.now
+        )
+        XCTAssertFalse(firstValid)
+        XCTAssertFalse(secondValid)
+    }
+
     private func makeVault(byte: UInt8) -> ConfirmationVault {
         ConfirmationVault(
             clock: TestClock(now: PlannerFixtures.now),

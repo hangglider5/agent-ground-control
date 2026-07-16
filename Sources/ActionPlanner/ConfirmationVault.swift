@@ -63,6 +63,8 @@ public actor ConfirmationVault {
         return true
     }
 
+    public func invalidateAll() { records.removeAll() }
+
     private func purgeExpired(now: Date) {
         records.removeAll { $0.expiresAt <= now }
     }

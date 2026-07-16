@@ -293,13 +293,23 @@ public final class AgentDaemonService: @unchecked Sendable {
             try recoveryReset()
             return
         }
-        await scanCoordinator.stopPeriodicScan()
+        guard let actionCoordinator else {
+            throw Self.wireFailure(.planBlocked, "Data reset is unavailable")
+        }
+        let actionLease = try await actionCoordinator.beginDataReset()
+        var scanLease: ScanPauseLease?
         do {
+            let acquiredScanLease = await scanCoordinator.beginExclusiveScanPause()
+            scanLease = acquiredScanLease
             try await scanCoordinator.prepareForDataReset()
             try await store.resetLocalData()
-            await scanCoordinator.startPeriodicScan(interval: .seconds(2))
+            await scanCoordinator.endExclusiveScanPause(acquiredScanLease)
+            await actionCoordinator.endDataReset(actionLease)
         } catch {
-            await scanCoordinator.startPeriodicScan(interval: .seconds(2))
+            if let scanLease {
+                await scanCoordinator.endExclusiveScanPause(scanLease)
+            }
+            await actionCoordinator.endDataReset(actionLease)
             throw error
         }
     }

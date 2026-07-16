@@ -107,12 +107,56 @@ final class DemoScanBarrierTests: XCTestCase {
         await coordinator.endExclusiveScanPause(lease)
     }
 
+    func testQueuedExplicitScanWaitsAcrossConsecutiveExclusiveLeases() async throws {
+        let fixture = try BarrierFixture()
+        defer { fixture.remove() }
+        let controller = BarrierDemoController()
+        let scanner = StageAwareScanner(controller: controller)
+        let coordinator = fixture.coordinator(scanner: scanner)
+        let firstLease = await coordinator.beginExclusiveScanPause()
+
+        let queuedLease = Task { await coordinator.beginExclusiveScanPause() }
+        try await waitForPauseWaiterCount(1, coordinator: coordinator)
+        let explicitScan = Task { try await coordinator.scanNow(reason: .manual) }
+        try await waitForPauseWaiterCount(2, coordinator: coordinator)
+
+        await coordinator.endExclusiveScanPause(firstLease)
+        let secondLease = await queuedLease.value
+        for _ in 0..<10_000 {
+            if await scanner.scanCount > 0 { break }
+            await Task.yield()
+        }
+
+        let countDuringSecondLease = await scanner.scanCount
+        XCTAssertEqual(
+            countDuringSecondLease,
+            0,
+            "Explicit scan must recheck the barrier after the queued lease acquires it"
+        )
+        await coordinator.endExclusiveScanPause(secondLease)
+        _ = try await explicitScan.value
+        let finalCount = await scanner.scanCount
+        XCTAssertEqual(finalCount, 1)
+    }
+
     private func waitForPausedScanWaiter(_ coordinator: ScanCoordinator) async throws {
         for _ in 0..<10_000 {
             if await coordinator.exclusiveScanPauseWaiterCount() == 1 { return }
             await Task.yield()
         }
         XCTFail("Concurrent explicit scan never reached the exclusive barrier")
+        throw BarrierTestError.waiterMissing
+    }
+
+    private func waitForPauseWaiterCount(
+        _ count: Int,
+        coordinator: ScanCoordinator
+    ) async throws {
+        for _ in 0..<10_000 {
+            if await coordinator.exclusiveScanPauseWaiterCount() == count { return }
+            await Task.yield()
+        }
+        XCTFail("Exclusive barrier never reached waiter count \(count)")
         throw BarrierTestError.waiterMissing
     }
 }
