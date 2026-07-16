@@ -1,0 +1,140 @@
+import Foundation
+import GroundControlModel
+import SystemSupport
+import XCTest
+
+@testable import Persistence
+
+final class StoreTests: XCTestCase {
+    func testLatestSnapshotRoundTripsCanonicalJSON() async throws {
+        let paths = try PersistenceFixtures.paths()
+        let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))
+        let snapshot = PersistenceFixtures.snapshot()
+
+        try await store.saveSnapshot(snapshot)
+
+        let latest = try await store.latestSnapshot()
+        XCTAssertEqual(latest, snapshot)
+        XCTAssertEqual(
+            try SQLiteProbe.blob(paths.databaseURL, "SELECT payload FROM snapshots LIMIT 1"),
+            try JSONEncoder.groundControl.encode(snapshot)
+        )
+    }
+
+    func testLatestSnapshotUsesIDAsDeterministicTieBreaker() async throws {
+        let paths = try PersistenceFixtures.paths()
+        let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))
+        let first = PersistenceFixtures.snapshot(id: "snapshot:a")
+        let second = PersistenceFixtures.snapshot(id: "snapshot:b")
+
+        try await store.saveSnapshot(first)
+        try await store.saveSnapshot(second)
+
+        let latest = try await store.latestSnapshot()
+        XCTAssertEqual(latest?.id, second.id)
+    }
+
+    func testReceiptsRoundTripInDeterministicNewestFirstOrder() async throws {
+        let paths = try PersistenceFixtures.paths()
+        let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))
+        let first = PersistenceFixtures.receipt(id: "receipt:a")
+        let second = PersistenceFixtures.receipt(id: "receipt:b")
+
+        try await store.saveReceipt(first)
+        try await store.saveReceipt(second)
+
+        let allReceipts = try await store.listReceipts(limit: 100)
+        let firstReceipt = try await store.listReceipts(limit: 1)
+        XCTAssertEqual(allReceipts, [second, first])
+        XCTAssertEqual(firstReceipt, [second])
+    }
+
+    func testResetRecreatesEmptyDatabaseWithoutTouchingDemoOrPayloadPaths() async throws {
+        let paths = try PersistenceFixtures.paths()
+        let demoBytes = Data("demo-registry".utf8)
+        try FileManager.default.createDirectory(
+            at: paths.demoDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        try demoBytes.write(to: paths.demoRegistryURL)
+        let payloadTarget = paths.databaseURL.deletingLastPathComponent()
+            .appendingPathComponent("payload-target")
+        try FileManager.default.createDirectory(at: payloadTarget, withIntermediateDirectories: true)
+        let payloadSentinel = payloadTarget.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: payloadSentinel)
+        let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))
+        try await store.saveSnapshot(
+            PersistenceFixtures.snapshot(rootPath: payloadTarget.path)
+        )
+        try await store.savePlanMetadata(PersistenceFixtures.envelope())
+        try await store.saveReceipt(PersistenceFixtures.receipt())
+
+        try await store.resetLocalData()
+
+        let latest = try await store.latestSnapshot()
+        let receipts = try await store.listReceipts(limit: 100)
+        XCTAssertNil(latest)
+        XCTAssertEqual(receipts, [])
+        XCTAssertEqual(try Data(contentsOf: paths.demoRegistryURL), demoBytes)
+        XCTAssertEqual(try Data(contentsOf: payloadSentinel), Data("keep".utf8))
+        XCTAssertFalse(
+            try FileManager.default.contentsOfDirectory(
+                atPath: paths.databaseURL.deletingLastPathComponent().path
+            ).contains { $0.contains("reset-quarantine") }
+        )
+    }
+
+    func testResetFailureRestoresOriginalDatabaseAndRemainsUsable() async throws {
+        let paths = try PersistenceFixtures.paths()
+        let original = PersistenceFixtures.snapshot()
+        let store = try GroundControlStore(
+            paths: paths,
+            clock: TestClock(now: PersistenceFixtures.now),
+            resetValidationHook: { throw ResetFailure.expected }
+        )
+        try await store.saveSnapshot(original)
+        try await store.checkpointForTesting()
+
+        await XCTAssertThrowsErrorAsync(try await store.resetLocalData())
+
+        let restored = try await store.latestSnapshot()
+        XCTAssertEqual(restored, original)
+        let replacement = PersistenceFixtures.snapshot(id: "snapshot:z-after-restore")
+        try await store.saveSnapshot(replacement)
+        let latest = try await store.latestSnapshot()
+        XCTAssertEqual(latest, replacement)
+    }
+
+    func testResetPartialQuarantineFailureRestoresAlreadyMovedFiles() async throws {
+        let paths = try PersistenceFixtures.paths()
+        let original = PersistenceFixtures.snapshot()
+        let store = try GroundControlStore(
+            paths: paths,
+            clock: TestClock(now: PersistenceFixtures.now),
+            resetMoveHook: { index, _ in
+                if index == 1 { throw ResetFailure.expected }
+            }
+        )
+        try await store.saveSnapshot(original)
+
+        await XCTAssertThrowsErrorAsync(try await store.resetLocalData())
+
+        let restored = try await store.latestSnapshot()
+        XCTAssertEqual(restored, original)
+    }
+
+    private enum ResetFailure: Error {
+        case expected
+    }
+}
+
+private func XCTAssertThrowsErrorAsync<T>(
+    _ expression: @autoclosure () async throws -> T,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async {
+    do {
+        _ = try await expression()
+        XCTFail("Expected error", file: file, line: line)
+    } catch {}
+}

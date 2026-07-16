@@ -12,10 +12,12 @@ let package = Package(
         .library(name: "RuleEngine", targets: ["RuleEngine"]),
         .library(name: "ActionPlanner", targets: ["ActionPlanner"]),
         .library(name: "NativeExecutor", targets: ["NativeExecutor"]),
+        .library(name: "Persistence", targets: ["Persistence"]),
         .library(name: "DemoLab", targets: ["DemoLab"]),
         .executable(name: "agent-fixture", targets: ["AgentFixture"]),
     ],
     targets: [
+        .systemLibrary(name: "CSQLite"),
         .target(name: "GroundControlModel"),
         .target(name: "SystemSupport", dependencies: ["GroundControlModel"]),
         .target(name: "RuntimeObserver", dependencies: ["GroundControlModel", "SystemSupport"]),
@@ -28,6 +30,10 @@ let package = Package(
         .target(
             name: "NativeExecutor",
             dependencies: ["GroundControlModel", "ActionPlanner", "SystemSupport"]
+        ),
+        .target(
+            name: "Persistence",
+            dependencies: ["GroundControlModel", "SystemSupport", "CSQLite"]
         ),
         .target(name: "DemoLab", dependencies: ["GroundControlModel", "SystemSupport"]),
         .executableTarget(name: "AgentFixture", dependencies: ["DemoLab", "SystemSupport"]),
@@ -51,6 +57,10 @@ let package = Package(
         .testTarget(
             name: "NativeExecutorTests",
             dependencies: ["NativeExecutor", "ActionPlanner", "GroundControlModel", "SystemSupport"]
+        ),
+        .testTarget(
+            name: "PersistenceTests",
+            dependencies: ["Persistence", "GroundControlModel", "SystemSupport", "CSQLite"]
         ),
     ],
     swiftLanguageModes: [.v6]
