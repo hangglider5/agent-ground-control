@@ -23,7 +23,8 @@ final class UnixSocketTests: XCTestCase {
 
         await server.stop()
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.socketURL.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: lockURL.path))
+        XCTAssertEqual(try mode(lockURL), 0o600)
+        XCTAssertEqual(try fileType(lockURL), S_IFREG)
     }
 
     func testServerReplacesOnlyOwnedStaleSocketAndRejectsRegularFileAndSymlink() async throws {
@@ -36,7 +37,8 @@ final class UnixSocketTests: XCTestCase {
             .success(requestID: request.requestID, body: .subscribed)
         }
         await server.stop()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: staleLockURL.path))
+        XCTAssertEqual(try mode(staleLockURL), 0o600)
+        XCTAssertEqual(try fileType(staleLockURL), S_IFREG)
 
         let filePaths = try makePaths()
         FileManager.default.createFile(atPath: filePaths.socketURL.path, contents: Data("keep".utf8))
@@ -104,6 +106,68 @@ final class UnixSocketTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.socketURL.path))
     }
 
+    func testSecondServerCannotReplaceActiveListenerAfterLockPathReplacement() async throws {
+        let paths = try makePaths()
+        let firstStatus = DaemonStatus(
+            connected: true,
+            snapshotID: nil,
+            observedAt: nil,
+            readOnlyReason: "first-after-lock-replacement"
+        )
+        let first = try DaemonServer(socketURL: paths.socketURL)
+        try await first.start { request in
+            .success(requestID: request.requestID, body: .status(firstStatus))
+        }
+        let lockURL = paths.runtimeDirectoryURL.appendingPathComponent(".agentd.lock")
+        let displaced = paths.runtimeDirectoryURL.appendingPathComponent("displaced-active.lock")
+        try FileManager.default.moveItem(at: lockURL, to: displaced)
+        FileManager.default.createFile(
+            atPath: lockURL.path,
+            contents: Data("replacement".utf8)
+        )
+
+        let second = try DaemonServer(socketURL: paths.socketURL)
+        var secondStartError: Error?
+        do {
+            try await second.start { request in
+                .success(requestID: request.requestID, body: .status(.empty))
+            }
+        } catch {
+            secondStartError = error
+        }
+        let response = try await rawRequest(
+            WireRequest(requestID: "owner-after-replacement", body: .status),
+            socketURL: paths.socketURL
+        )
+
+        await second.stop()
+        await first.stop()
+
+        XCTAssertNotNil(secondStartError)
+        XCTAssertEqual(response.body, .status(firstStatus))
+        XCTAssertEqual(try Data(contentsOf: lockURL), Data("replacement".utf8))
+        XCTAssertEqual(try fileType(displaced), S_IFREG)
+    }
+
+    func testActiveNonProtocolListenerIsNeverClassifiedAsStale() async throws {
+        let paths = try makePaths()
+        let descriptor = try createListeningSocket(at: paths.socketURL)
+        defer {
+            _ = close(descriptor)
+            _ = unlink(paths.socketURL.path)
+        }
+        let originalInode = try inode(paths.socketURL)
+        let server = try DaemonServer(socketURL: paths.socketURL)
+
+        await XCTAssertThrowsErrorAsync(
+            try await server.start { request in
+                .success(requestID: request.requestID, body: .subscribed)
+            })
+
+        XCTAssertEqual(try inode(paths.socketURL), originalInode)
+        XCTAssertEqual(try fileType(paths.socketURL), S_IFSOCK)
+    }
+
     func testStalePathSwapIsRejectedWithoutUnlinkingReplacement() async throws {
         let paths = try makePaths()
         try createStaleSocket(at: paths.socketURL)
@@ -140,6 +204,32 @@ final class UnixSocketTests: XCTestCase {
         )
         await server.stop()
         XCTAssertEqual(try Data(contentsOf: paths.socketURL), Data("replacement".utf8))
+        XCTAssertEqual(try fileType(displaced), S_IFSOCK)
+    }
+
+    func testCleanupPathSwapPreservesReplacementAndDisplacedOwnedSocket() async throws {
+        let paths = try makePaths()
+        let displaced = paths.runtimeDirectoryURL.appendingPathComponent("cleanup-displaced.sock")
+        let server = try DaemonServer(
+            socketURL: paths.socketURL,
+            hooks: UnixSocketHooks(beforeOwnedSocketCleanup: { socketURL in
+                try FileManager.default.moveItem(at: socketURL, to: displaced)
+                FileManager.default.createFile(
+                    atPath: socketURL.path,
+                    contents: Data("cleanup-replacement".utf8)
+                )
+            })
+        )
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .subscribed)
+        }
+
+        await server.stop()
+
+        XCTAssertEqual(
+            try Data(contentsOf: paths.socketURL),
+            Data("cleanup-replacement".utf8)
+        )
         XCTAssertEqual(try fileType(displaced), S_IFSOCK)
     }
 
@@ -335,6 +425,12 @@ private func fileType(_ url: URL) throws -> mode_t {
     return info.st_mode & S_IFMT
 }
 
+private func inode(_ url: URL) throws -> ino_t {
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else { throw POSIXError(.ENOENT) }
+    return info.st_ino
+}
+
 private func createStaleSocket(at url: URL) throws {
     let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
     guard descriptor >= 0 else { throw POSIXError(.EIO) }
@@ -353,6 +449,33 @@ private func createStaleSocket(at url: URL) throws {
         }
     }
     guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+}
+
+private func createListeningSocket(at url: URL) throws -> Int32 {
+    let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard descriptor >= 0 else { throw POSIXError(.EIO) }
+    do {
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(url.path.utf8CString)
+        bytes.withUnsafeBufferPointer { source in
+            withUnsafeMutablePointer(to: &address.sun_path.0) { destination in
+                destination.update(from: source.baseAddress!, count: bytes.count)
+            }
+        }
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard result == 0, listen(descriptor, 1) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return descriptor
+    } catch {
+        _ = close(descriptor)
+        throw error
+    }
 }
 
 private func rawRequest(_ request: WireRequest, socketURL: URL) async throws -> WireResponse {

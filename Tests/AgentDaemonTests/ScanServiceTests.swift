@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GroundControlModel
 import LocalProtocol
@@ -201,7 +202,7 @@ final class ScanServiceTests: XCTestCase {
         }
 
         try await waitUntil { await scanner.callCount == 1 }
-        try await Task.sleep(for: .milliseconds(20))
+        try await waitUntil { startCompleted.value }
         let completedWhileScanWasGated = startCompleted.value
 
         await runtime.stop()
@@ -218,6 +219,21 @@ final class ScanServiceTests: XCTestCase {
         XCTAssertTrue(completedWhileScanWasGated)
         XCTAssertFalse(socketExistsAfterStop)
         XCTAssertEqual(scanCountAfterStoppedStartupCompleted, 1)
+    }
+
+    func testSignalWaiterLatchesSignalBeforeWaitBegins() async throws {
+        let waiter = SignalWaiter(signalNumber: SIGUSR2)
+
+        XCTAssertEqual(raise(SIGUSR2), 0)
+        try await waitUntil { waiter.hasReceivedSignal }
+
+        let waitCompleted = LockedFlag()
+        let waitTask = Task {
+            await waiter.waitForInterrupt()
+            waitCompleted.set()
+        }
+        try await waitUntil { waitCompleted.value }
+        await waitTask.value
     }
 
     func testPersistenceIntegrityAndFutureSchemaReasonsAreStableAndReadOnly() async throws {

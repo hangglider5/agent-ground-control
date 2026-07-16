@@ -1,6 +1,5 @@
 import AgentDaemonCore
 import Darwin
-import Dispatch
 import Foundation
 import SystemSupport
 
@@ -55,50 +54,3 @@ private struct Options {
 }
 
 private enum OptionsError: Error { case invalidInput }
-
-private final class SignalWaiter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var source: DispatchSourceSignal?
-    private var continuation: CheckedContinuation<Void, Never>?
-    private var receivedInterrupt = false
-
-    init() {
-        signal(SIGINT, SIG_IGN)
-        let source = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-        self.source = source
-        source.setEventHandler { [weak self] in self?.receiveInterrupt() }
-        source.resume()
-    }
-
-    func waitForInterrupt() async {
-        await withCheckedContinuation { continuation in
-            let shouldResume = lock.withLock { () -> Bool in
-                guard !receivedInterrupt else { return true }
-                self.continuation = continuation
-                return false
-            }
-            if shouldResume { continuation.resume() }
-        }
-    }
-
-    private func receiveInterrupt() {
-        let state = lock.withLock {
-            () -> (
-                DispatchSourceSignal?, CheckedContinuation<Void, Never>?
-            ) in
-            guard !receivedInterrupt else { return (nil, nil) }
-            receivedInterrupt = true
-            let state = (source, continuation)
-            source = nil
-            continuation = nil
-            return state
-        }
-        state.0?.cancel()
-        state.1?.resume()
-    }
-
-    deinit {
-        let source = lock.withLock { self.source }
-        source?.cancel()
-    }
-}

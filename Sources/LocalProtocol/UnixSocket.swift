@@ -15,9 +15,14 @@ private let socketCreationLock = NSLock()
 
 struct UnixSocketHooks: Sendable {
     let beforeStaleQuarantine: @Sendable (URL) throws -> Void
+    let beforeOwnedSocketCleanup: @Sendable (URL) throws -> Void
 
-    init(beforeStaleQuarantine: @escaping @Sendable (URL) throws -> Void = { _ in }) {
+    init(
+        beforeStaleQuarantine: @escaping @Sendable (URL) throws -> Void = { _ in },
+        beforeOwnedSocketCleanup: @escaping @Sendable (URL) throws -> Void = { _ in }
+    ) {
         self.beforeStaleQuarantine = beforeStaleQuarantine
+        self.beforeOwnedSocketCleanup = beforeOwnedSocketCleanup
     }
 }
 
@@ -146,11 +151,13 @@ final class UnixSocketListener: @unchecked Sendable {
     private let socketURL: URL
     private let identity: SocketIdentity
     private let instanceLock: UnixSocketInstanceLock
+    private let hooks: UnixSocketHooks
     private let closeLock = NSLock()
     private var isClosed = false
 
     init(socketURL: URL, hooks: UnixSocketHooks) throws {
         self.socketURL = socketURL
+        self.hooks = hooks
         try prepareRuntimeDirectory(socketURL.deletingLastPathComponent())
         let instanceLock = try UnixSocketInstanceLock.acquire(for: socketURL)
 
@@ -191,12 +198,10 @@ final class UnixSocketListener: @unchecked Sendable {
             self.instanceLock = instanceLock
         } catch {
             if descriptor >= 0 { _ = Darwin.close(descriptor) }
-            if let boundIdentity,
-                let current = try? trustedSocketIdentity(socketURL), current == boundIdentity
-            {
-                _ = unlink(socketURL.path)
+            if let boundIdentity {
+                removeOwnedSocket(socketURL, identity: boundIdentity, hooks: hooks)
             }
-            instanceLock.closeAndRemove()
+            instanceLock.close()
             throw error
         }
     }
@@ -219,10 +224,8 @@ final class UnixSocketListener: @unchecked Sendable {
         guard shouldClose else { return }
         _ = shutdown(descriptor, SHUT_RDWR)
         _ = Darwin.close(descriptor)
-        if let current = try? trustedSocketIdentity(socketURL), current == identity {
-            _ = unlink(socketURL.path)
-        }
-        instanceLock.closeAndRemove()
+        removeOwnedSocket(socketURL, identity: identity, hooks: hooks)
+        instanceLock.close()
     }
 
     deinit { closeAndRemove() }
@@ -235,15 +238,11 @@ private struct SocketIdentity: Equatable {
 
 private final class UnixSocketInstanceLock: @unchecked Sendable {
     private let descriptor: Int32
-    private let lockURL: URL
-    private let identity: SocketIdentity
     private let closeLock = NSLock()
     private var isClosed = false
 
-    private init(descriptor: Int32, lockURL: URL, identity: SocketIdentity) {
+    private init(descriptor: Int32) {
         self.descriptor = descriptor
-        self.lockURL = lockURL
-        self.identity = identity
     }
 
     static func acquire(for socketURL: URL) throws -> UnixSocketInstanceLock {
@@ -260,6 +259,7 @@ private final class UnixSocketInstanceLock: @unchecked Sendable {
             guard fstat(descriptor, &descriptorInfo) == 0,
                 descriptorInfo.st_mode & S_IFMT == S_IFREG,
                 descriptorInfo.st_uid == getuid(),
+                descriptorInfo.st_nlink == 1,
                 fchmod(descriptor, 0o600) == 0
             else {
                 throw UnixSocketError.untrustedExistingPath
@@ -281,32 +281,25 @@ private final class UnixSocketInstanceLock: @unchecked Sendable {
                 _ = flock(descriptor, LOCK_UN)
                 throw UnixSocketError.pathChanged
             }
-            return UnixSocketInstanceLock(
-                descriptor: descriptor,
-                lockURL: lockURL,
-                identity: identity
-            )
+            return UnixSocketInstanceLock(descriptor: descriptor)
         } catch {
             _ = Darwin.close(descriptor)
             throw error
         }
     }
 
-    func closeAndRemove() {
+    func close() {
         let shouldClose = closeLock.withLock { () -> Bool in
             guard !isClosed else { return false }
             isClosed = true
             return true
         }
         guard shouldClose else { return }
-        if trustedLockIdentity(lockURL) == identity {
-            _ = unlink(lockURL.path)
-        }
         _ = flock(descriptor, LOCK_UN)
         _ = Darwin.close(descriptor)
     }
 
-    deinit { closeAndRemove() }
+    deinit { close() }
 }
 
 private func socketAddress(_ path: String) throws -> sockaddr_un {
@@ -374,11 +367,97 @@ private func trustedLockIdentity(_ url: URL) -> SocketIdentity? {
     var info = stat()
     guard lstat(url.path, &info) == 0,
         info.st_mode & S_IFMT == S_IFREG,
-        info.st_uid == getuid()
+        info.st_uid == getuid(),
+        info.st_nlink == 1
     else {
         return nil
     }
     return SocketIdentity(device: info.st_dev, inode: info.st_ino)
+}
+
+private func activeSocketIsReachable(_ url: URL) throws -> Bool {
+    let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard descriptor >= 0 else { throw UnixSocketError.systemCallFailed }
+    defer { _ = Darwin.close(descriptor) }
+    try UnixSocketConnection.configure(descriptor)
+    let flags = fcntl(descriptor, F_GETFL)
+    guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else {
+        throw UnixSocketError.systemCallFailed
+    }
+    var address = try socketAddress(url.path)
+    let result = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    if result == 0 { return true }
+    if errno == ECONNREFUSED || errno == ENOENT { return false }
+    guard errno == EINPROGRESS || errno == EAGAIN || errno == EWOULDBLOCK else {
+        throw UnixSocketError.systemCallFailed
+    }
+
+    var descriptorPoll = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+    var pollResult: Int32
+    repeat {
+        pollResult = Darwin.poll(&descriptorPoll, 1, 100)
+    } while pollResult < 0 && errno == EINTR
+    if pollResult == 0 { return true }
+    guard pollResult > 0 else { throw UnixSocketError.systemCallFailed }
+
+    var socketError: Int32 = 0
+    var socketErrorSize = socklen_t(MemoryLayout<Int32>.size)
+    guard
+        getsockopt(
+            descriptor,
+            SOL_SOCKET,
+            SO_ERROR,
+            &socketError,
+            &socketErrorSize
+        ) == 0
+    else {
+        throw UnixSocketError.systemCallFailed
+    }
+    if socketError == 0 { return true }
+    if socketError == ECONNREFUSED || socketError == ENOENT { return false }
+    throw UnixSocketError.systemCallFailed
+}
+
+private func removeOwnedSocket(
+    _ url: URL,
+    identity: SocketIdentity,
+    hooks: UnixSocketHooks
+) {
+    guard let current = try? trustedSocketIdentity(url), current == identity else { return }
+    do {
+        try hooks.beforeOwnedSocketCleanup(url)
+    } catch {
+        return
+    }
+    let quarantine = url.deletingLastPathComponent().appendingPathComponent(
+        ".closed-socket-\(UUID().uuidString)"
+    )
+    guard
+        renameatx_np(
+            AT_FDCWD,
+            url.path,
+            AT_FDCWD,
+            quarantine.path,
+            UInt32(RENAME_EXCL)
+        ) == 0
+    else {
+        return
+    }
+    if let quarantined = try? trustedSocketIdentity(quarantine), quarantined == identity {
+        _ = unlink(quarantine.path)
+        return
+    }
+    _ = renameatx_np(
+        AT_FDCWD,
+        quarantine.path,
+        AT_FDCWD,
+        url.path,
+        UInt32(RENAME_EXCL)
+    )
 }
 
 private func removeTrustedStaleSocket(_ url: URL, hooks: UnixSocketHooks) throws {
@@ -390,6 +469,7 @@ private func removeTrustedStaleSocket(_ url: URL, hooks: UnixSocketHooks) throws
     guard first.st_mode & S_IFMT == S_IFSOCK, first.st_uid == getuid() else {
         throw UnixSocketError.untrustedExistingPath
     }
+    if try activeSocketIsReachable(url) { throw UnixSocketError.alreadyRunning }
     try hooks.beforeStaleQuarantine(url)
 
     let quarantine = url.deletingLastPathComponent().appendingPathComponent(
