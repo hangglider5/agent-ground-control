@@ -6,6 +6,98 @@ enum AdapterProbeRunnerError: Error, Equatable {
     case terminationUnconfirmed
 }
 
+enum ProbeOutputStream: Sendable {
+    case stdout
+    case stderr
+}
+
+struct BoundedProbeOutput: Sendable {
+    let limit: Int
+    private(set) var stdout = Data()
+    private(set) var stderr = Data()
+
+    init(limit: Int) {
+        precondition(limit > 0)
+        self.limit = limit
+    }
+
+    var totalCount: Int { stdout.count + stderr.count }
+
+    func nextReadCount(maximumChunk: Int) -> Int {
+        min(maximumChunk, max(1, limit - totalCount + 1))
+    }
+
+    mutating func append(_ data: Data, stream: ProbeOutputStream) throws {
+        switch stream {
+        case .stdout: stdout.append(data)
+        case .stderr: stderr.append(data)
+        }
+        if totalCount > limit { throw CommandRunnerError.outputLimitExceeded }
+    }
+}
+
+protocol ProcessExitWatching: Sendable {
+    func watch(pid: pid_t, onExit: @escaping @Sendable () -> Void)
+}
+
+private final class DispatchProcessExitWatcher: ProcessExitWatching, @unchecked Sendable {
+    func watch(pid: pid_t, onExit: @escaping @Sendable () -> Void) {
+        let source = DispatchSource.makeProcessSource(
+            identifier: pid,
+            eventMask: .exit,
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        source.setEventHandler {
+            onExit()
+            source.cancel()
+        }
+        source.resume()
+    }
+}
+
+final class LingeringProcessRegistry: @unchecked Sendable {
+    static let shared = LingeringProcessRegistry()
+
+    private let lock = NSLock()
+    private let exitWatcher: any ProcessExitWatching
+    private let reap: @Sendable (pid_t) -> Void
+    private var lingeringByExecutable: [String: pid_t] = [:]
+
+    init(
+        exitWatcher: any ProcessExitWatching = DispatchProcessExitWatcher(),
+        reap: @escaping @Sendable (pid_t) -> Void = LingeringProcessRegistry.reapChild
+    ) {
+        self.exitWatcher = exitWatcher
+        self.reap = reap
+    }
+
+    func canSpawn(executable: String) -> Bool {
+        lock.withLock { lingeringByExecutable[executable] == nil }
+    }
+
+    func register(executable: String, pid: pid_t) {
+        let inserted = lock.withLock { () -> Bool in
+            guard lingeringByExecutable[executable] == nil else { return false }
+            lingeringByExecutable[executable] = pid
+            return true
+        }
+        guard inserted else { return }
+        exitWatcher.watch(pid: pid) { [self] in
+            reap(pid)
+            lock.withLock {
+                if lingeringByExecutable[executable] == pid {
+                    lingeringByExecutable.removeValue(forKey: executable)
+                }
+            }
+        }
+    }
+
+    private static func reapChild(_ pid: pid_t) {
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) == -1, errno == EINTR {}
+    }
+}
+
 protocol ProbeProcessGroupTerminating: Sendable {
     func signal(processGroup: pid_t, signal: Int32)
     func closePipes()
@@ -36,20 +128,66 @@ struct ProbeProcessGroupTerminator: Sendable {
 struct ProcessGroupCommandRunner: CommandRunning {
     private let terminationGrace: Duration
     private let onSpawn: @Sendable (pid_t) -> Void
+    private let lingeringRegistry: LingeringProcessRegistry
+    private let stagingArea: PinnedStagingArea
 
     init(
         terminationGrace: Duration = .milliseconds(100),
-        onSpawn: @escaping @Sendable (pid_t) -> Void = { _ in }
+        onSpawn: @escaping @Sendable (pid_t) -> Void = { _ in },
+        lingeringRegistry: LingeringProcessRegistry = .shared,
+        stagingBaseURL: URL = URL(
+            fileURLWithPath: "/private/tmp/agent-ground-control-exec-\(getuid())"
+        )
     ) {
         self.terminationGrace = terminationGrace
         self.onSpawn = onSpawn
+        self.lingeringRegistry = lingeringRegistry
+        stagingArea = PinnedStagingArea(baseURL: stagingBaseURL)
     }
 
     func run(_ request: CommandRequest) async throws -> CommandResult {
+        try await runExecution(
+            request,
+            spawnExecutable: request.executable,
+            lingeringKey: request.executable,
+            afterSpawn: {}
+        )
+    }
+
+    func runPinned(
+        _ request: CommandRequest,
+        executable: PinnedExecutable
+    ) async throws -> CommandResult {
+        guard request.executable == executable.originalPath,
+            executable.stillMatchesOriginalPath()
+        else { throw SecurePathWalkError.untrusted }
+        let link = try executable.makeExecutionLink(stagingArea: stagingArea)
+        defer { withExtendedLifetime(link) {} }
+        return try await runExecution(
+            request,
+            spawnExecutable: link.path,
+            lingeringKey: executable.originalPath,
+            afterSpawn: {}
+        )
+    }
+
+    private func runExecution(
+        _ request: CommandRequest,
+        spawnExecutable: String,
+        lingeringKey: String,
+        afterSpawn: @escaping @Sendable () -> Void
+    ) async throws -> CommandResult {
+        guard lingeringRegistry.canSpawn(executable: lingeringKey) else {
+            throw AdapterProbeRunnerError.terminationUnconfirmed
+        }
         let execution = ProbeProcessExecution(
             request: request,
+            spawnExecutable: spawnExecutable,
+            lingeringKey: lingeringKey,
+            afterSpawn: afterSpawn,
             terminationGrace: terminationGrace,
-            onSpawn: onSpawn
+            onSpawn: onSpawn,
+            lingeringRegistry: lingeringRegistry
         )
         return try await withTaskCancellationHandler {
             try await Task.detached { try execution.perform() }.value
@@ -61,8 +199,12 @@ struct ProcessGroupCommandRunner: CommandRunning {
 
 private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchecked Sendable {
     private let request: CommandRequest
+    private let spawnExecutable: String
+    private let lingeringKey: String
+    private let afterSpawn: @Sendable () -> Void
     private let terminationGrace: Duration
     private let onSpawn: @Sendable (pid_t) -> Void
+    private let lingeringRegistry: LingeringProcessRegistry
     private let lock = NSLock()
     private var processID: pid_t = -1
     private var stdoutFD: Int32 = -1
@@ -72,12 +214,20 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
 
     init(
         request: CommandRequest,
+        spawnExecutable: String,
+        lingeringKey: String,
+        afterSpawn: @escaping @Sendable () -> Void,
         terminationGrace: Duration,
-        onSpawn: @escaping @Sendable (pid_t) -> Void
+        onSpawn: @escaping @Sendable (pid_t) -> Void,
+        lingeringRegistry: LingeringProcessRegistry
     ) {
         self.request = request
+        self.spawnExecutable = spawnExecutable
+        self.lingeringKey = lingeringKey
+        self.afterSpawn = afterSpawn
         self.terminationGrace = terminationGrace
         self.onSpawn = onSpawn
+        self.lingeringRegistry = lingeringRegistry
     }
 
     func cancel() {
@@ -86,13 +236,15 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
             return processID
         }
         guard pid > 0 else { return }
-        _ = ProbeProcessGroupTerminator(controller: self, grace: terminationGrace)
+        let confirmed = ProbeProcessGroupTerminator(controller: self, grace: terminationGrace)
             .terminateAndReap(processGroup: pid)
+        if !confirmed { lingeringRegistry.register(executable: lingeringKey, pid: pid) }
     }
 
     func perform() throws -> CommandResult {
         precondition(request.maximumOutputBytes > 0)
         let pid = try spawn()
+        afterSpawn()
         onSpawn(pid)
         if lock.withLock({ cancelled }) {
             _ = ProbeProcessGroupTerminator(controller: self, grace: terminationGrace)
@@ -101,10 +253,10 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
         }
 
         let deadline = DispatchTime.now().uptimeNanoseconds + request.timeout.nanoseconds
-        var stdout = Data()
-        var stderr = Data()
+        var output = BoundedProbeOutput(limit: request.maximumOutputBytes)
         var stdoutOpen = true
         var stderrOpen = true
+        var preferStdout = true
 
         while true {
             if lock.withLock({ cancelled }) {
@@ -117,19 +269,30 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
                     controller: self,
                     grace: terminationGrace
                 ).terminateAndReap(processGroup: pid)
+                if !confirmed {
+                    lingeringRegistry.register(executable: lingeringKey, pid: pid)
+                }
                 throw confirmed ? CommandRunnerError.timedOut : AdapterProbeRunnerError.terminationUnconfirmed
             }
 
-            drain(fd: currentStdoutFD(), into: &stdout, isOpen: &stdoutOpen)
-            drain(fd: currentStderrFD(), into: &stderr, isOpen: &stderrOpen)
-            if stdout.count + stderr.count > request.maximumOutputBytes {
+            do {
+                try drainReadyFairly(
+                    output: &output,
+                    stdoutOpen: &stdoutOpen,
+                    stderrOpen: &stderrOpen,
+                    preferStdout: &preferStdout,
+                    deadline: deadline
+                )
+            } catch CommandRunnerError.outputLimitExceeded {
                 let confirmed = ProbeProcessGroupTerminator(
                     controller: self,
                     grace: terminationGrace
                 ).terminateAndReap(processGroup: pid)
+                if !confirmed {
+                    lingeringRegistry.register(executable: lingeringKey, pid: pid)
+                }
                 throw confirmed
-                    ? CommandRunnerError.outputLimitExceeded
-                    : AdapterProbeRunnerError.terminationUnconfirmed
+                    ? CommandRunnerError.outputLimitExceeded : AdapterProbeRunnerError.terminationUnconfirmed
             }
 
             let exited = reapRootIfNeeded(pid)
@@ -139,12 +302,14 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
                         controller: self,
                         grace: terminationGrace
                     ).terminateAndReap(processGroup: pid)
-                    guard confirmed else { throw AdapterProbeRunnerError.terminationUnconfirmed }
-                    return try completedResult(stdout: stdout, stderr: stderr)
+                    guard confirmed else {
+                        lingeringRegistry.register(executable: lingeringKey, pid: pid)
+                        throw AdapterProbeRunnerError.terminationUnconfirmed
+                    }
+                    return try completedResult(stdout: output.stdout, stderr: output.stderr)
                 }
-                return try completedResult(stdout: stdout, stderr: stderr)
+                return try completedResult(stdout: output.stdout, stderr: output.stderr)
             }
-            usleep(1_000)
         }
     }
 
@@ -190,7 +355,7 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
                 environmentPointer in
                 posix_spawn(
                     &pid,
-                    request.executable,
+                    spawnExecutable,
                     &actions,
                     &attributes,
                     argv,
@@ -242,29 +407,65 @@ private final class ProbeProcessExecution: ProbeProcessGroupTerminating, @unchec
     private func currentStdoutFD() -> Int32 { lock.withLock { stdoutFD } }
     private func currentStderrFD() -> Int32 { lock.withLock { stderrFD } }
 
-    private func drain(fd: Int32, into data: inout Data, isOpen: inout Bool) {
-        guard fd >= 0, isOpen else {
-            isOpen = false
-            return
-        }
-        var buffer = [UInt8](repeating: 0, count: 16_384)
-        while true {
-            let count = Darwin.read(fd, &buffer, buffer.count)
-            if count > 0 {
-                data.append(contentsOf: buffer.prefix(count))
-            } else if count == 0 {
-                closeDescriptor(fd)
-                isOpen = false
-                return
-            } else if errno == EINTR {
-                continue
-            } else if errno == EAGAIN {
-                return
+    private func drainReadyFairly(
+        output: inout BoundedProbeOutput,
+        stdoutOpen: inout Bool,
+        stderrOpen: inout Bool,
+        preferStdout: inout Bool,
+        deadline: UInt64
+    ) throws {
+        if lock.withLock({ cancelled }) { throw CancellationError() }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now < deadline else { return }
+        var descriptors = [
+            pollfd(fd: stdoutOpen ? currentStdoutFD() : -1, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: stderrOpen ? currentStderrFD() : -1, events: Int16(POLLIN), revents: 0),
+        ]
+        let remainingMilliseconds = max(1, Int32(min((deadline - now) / 1_000_000, 5)))
+        let ready = poll(&descriptors, nfds_t(descriptors.count), remainingMilliseconds)
+        if ready < 0, errno != EINTR { throw CommandRunnerError.nonZeroExit(-1) }
+        let order = preferStdout ? [0, 1] : [1, 0]
+        preferStdout.toggle()
+        for index in order {
+            if lock.withLock({ cancelled }) { throw CancellationError() }
+            guard DispatchTime.now().uptimeNanoseconds < deadline else { return }
+            let events = descriptors[index].revents
+            guard events & (Int16(POLLIN) | Int16(POLLHUP)) != 0 else { continue }
+            if index == 0 {
+                try readOne(
+                    fd: descriptors[index].fd,
+                    stream: .stdout,
+                    output: &output,
+                    isOpen: &stdoutOpen
+                )
             } else {
-                closeDescriptor(fd)
-                isOpen = false
-                return
+                try readOne(
+                    fd: descriptors[index].fd,
+                    stream: .stderr,
+                    output: &output,
+                    isOpen: &stderrOpen
+                )
             }
+        }
+    }
+
+    private func readOne(
+        fd: Int32,
+        stream: ProbeOutputStream,
+        output: inout BoundedProbeOutput,
+        isOpen: inout Bool
+    ) throws {
+        guard fd >= 0, isOpen else { isOpen = false; return }
+        var buffer = [UInt8](repeating: 0, count: output.nextReadCount(maximumChunk: 16_384))
+        let count = Darwin.read(fd, &buffer, buffer.count)
+        if count > 0 {
+            try output.append(Data(buffer.prefix(count)), stream: stream)
+        } else if count == 0 {
+            closeDescriptor(fd)
+            isOpen = false
+        } else if errno != EAGAIN && errno != EINTR {
+            closeDescriptor(fd)
+            isOpen = false
         }
     }
 

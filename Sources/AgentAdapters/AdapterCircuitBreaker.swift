@@ -1,7 +1,7 @@
 import Foundation
 import SystemSupport
 
-public actor AdapterCircuitBreaker {
+actor AdapterCircuitBreaker {
     private let failureThreshold: Int
     private let failureWindow: TimeInterval
     private let openDuration: TimeInterval
@@ -9,7 +9,7 @@ public actor AdapterCircuitBreaker {
     private var failures: [Date] = []
     private var openUntil: Date?
 
-    public init(
+    init(
         failureThreshold: Int = 3,
         failureWindow: Duration = .seconds(60),
         openDuration: Duration = .seconds(60),
@@ -22,7 +22,7 @@ public actor AdapterCircuitBreaker {
         self.clock = clock
     }
 
-    public func shouldProbe() -> Bool {
+    func shouldProbe() -> Bool {
         guard let openUntil else { return true }
         if clock.now >= openUntil {
             self.openUntil = nil
@@ -32,7 +32,7 @@ public actor AdapterCircuitBreaker {
         return false
     }
 
-    public func recordFailure() {
+    func recordFailure() {
         let now = clock.now
         failures.removeAll { now.timeIntervalSince($0) >= failureWindow }
         failures.append(now)
@@ -41,7 +41,7 @@ public actor AdapterCircuitBreaker {
         }
     }
 
-    public func recordSuccess() {
+    func recordSuccess() {
         failures.removeAll()
         openUntil = nil
     }

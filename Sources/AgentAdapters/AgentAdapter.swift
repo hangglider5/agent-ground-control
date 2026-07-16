@@ -2,21 +2,21 @@ import Foundation
 import GroundControlModel
 import RuntimeObserver
 
-public struct AdapterProbeContext: Sendable {
-    public let baseObservations: ObservationBatch
-    public let observedAt: Date
+package struct AdapterProbeContext: Sendable {
+    package let baseObservations: ObservationBatch
+    package let observedAt: Date
 
-    public init(baseObservations: ObservationBatch, observedAt: Date) {
+    package init(baseObservations: ObservationBatch, observedAt: Date) {
         self.baseObservations = baseObservations
         self.observedAt = observedAt
     }
 }
 
-public struct AdapterProbeResult: Codable, Equatable, Sendable {
-    public let adapter: AgentKind
-    public let capability: AdapterCapability
-    public let identities: [AgentIdentityObservation]
-    public let detectedVersion: String?
+package struct AdapterProbeResult: Codable, Equatable, Sendable {
+    package let adapter: AgentKind
+    package let capability: AdapterCapability
+    package let identities: [AgentIdentityObservation]
+    package let detectedVersion: String?
 
     init(
         adapter: AgentKind,
@@ -31,16 +31,17 @@ public struct AdapterProbeResult: Codable, Equatable, Sendable {
     }
 }
 
-public protocol AgentAdapter: Sendable {
+package protocol AgentAdapter: Sendable {
     var kind: AgentKind { get }
     func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult
 }
 
-public protocol AdapterCoordinating: Sendable {
+package protocol AdapterCoordinating: Sendable {
     func probeAll(context: AdapterProbeContext) async -> [AdapterProbeResult]
 }
 
-public actor AdapterCoordinator {
+package actor AdapterCoordinator {
+    enum ConfigurationError: Error, Equatable { case duplicateAdapterKind }
     private enum ProbeOutcome: Sendable {
         case result(AdapterProbeResult)
         case failed
@@ -51,8 +52,8 @@ public actor AdapterCoordinator {
     private let deadline: Duration
     private var breakers: [AgentKind: AdapterCircuitBreaker]
 
-    public init(
-        adapters: [any AgentAdapter],
+    private init(
+        uniqueAdapters adapters: [any AgentAdapter],
         deadline: Duration = .milliseconds(500)
     ) {
         self.adapters = adapters.sorted { $0.kind.rawValue < $1.kind.rawValue }
@@ -64,7 +65,23 @@ public actor AdapterCoordinator {
         )
     }
 
-    public func probeAll(context: AdapterProbeContext) async -> [AdapterProbeResult] {
+    package init() {
+        self.init(uniqueAdapters: [CodexAdapter(), HermesAdapter(), OpenClawAdapter()])
+    }
+
+    init(
+        validatingAdapters adapters: [any AgentAdapter],
+        deadline: Duration = .milliseconds(500)
+    ) throws {
+        guard Set(adapters.map(\.kind)).count == adapters.count else {
+            throw ConfigurationError.duplicateAdapterKind
+        }
+        self.init(uniqueAdapters: adapters, deadline: deadline)
+    }
+
+    var configuredKinds: [AgentKind] { adapters.map(\.kind) }
+
+    package func probeAll(context: AdapterProbeContext) async -> [AdapterProbeResult] {
         await withTaskGroup(of: AdapterProbeResult.self) { group in
             for adapter in adapters {
                 group.addTask { await self.probe(adapter, context: context) }
@@ -109,6 +126,14 @@ public actor AdapterCoordinator {
 
         switch outcome {
         case .result(let result):
+            guard result.adapter == adapter.kind else {
+                await breaker.recordFailure()
+                return Self.failure(adapter.kind, reason: "adapter_result_kind_mismatch")
+            }
+            guard result.identities.allSatisfy({ $0.agentKind == adapter.kind }) else {
+                await breaker.recordFailure()
+                return Self.failure(adapter.kind, reason: "adapter_identity_kind_mismatch")
+            }
             switch result.capability {
             case .degraded:
                 await breaker.recordFailure()
@@ -140,3 +165,9 @@ public actor AdapterCoordinator {
 }
 
 extension AdapterCoordinator: AdapterCoordinating {}
+
+enum ProbeBudgets {
+    static let openClawCommand = Duration.milliseconds(350)
+    static let terminationGrace = Duration.milliseconds(100)
+    static let hermesHTTP = Duration.milliseconds(450)
+}

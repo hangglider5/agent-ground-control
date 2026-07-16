@@ -6,6 +6,35 @@ import XCTest
 @testable import AgentAdapters
 
 final class ProcessGroupCommandRunnerTests: XCTestCase {
+    func testCombinedOutputBudgetAllowsOnlyCapPlusOneAcrossBothStreams() throws {
+        var output = BoundedProbeOutput(limit: 4)
+
+        XCTAssertEqual(output.nextReadCount(maximumChunk: 16), 5)
+        try output.append(Data("abc".utf8), stream: .stdout)
+        XCTAssertEqual(output.nextReadCount(maximumChunk: 16), 2)
+        XCTAssertThrowsError(try output.append(Data("de".utf8), stream: .stderr)) { error in
+            XCTAssertEqual(error as? CommandRunnerError, .outputLimitExceeded)
+        }
+        XCTAssertEqual(output.totalCount, 5)
+    }
+
+    func testLingeringRegistryBlocksSameExecutableUntilExitCallbackReapsPID() {
+        let watcher = FakeProcessExitWatcher()
+        let reaped = LockedPIDs()
+        let registry = LingeringProcessRegistry(
+            exitWatcher: watcher,
+            reap: { reaped.append($0) }
+        )
+
+        registry.register(executable: "/bin/tool", pid: 42)
+        XCTAssertFalse(registry.canSpawn(executable: "/bin/tool"))
+        XCTAssertTrue(registry.canSpawn(executable: "/bin/other"))
+
+        watcher.complete(pid: 42)
+        XCTAssertEqual(reaped.values, [42])
+        XCTAssertTrue(registry.canSpawn(executable: "/bin/tool"))
+    }
+
     func testUnconfirmedTimeoutSignalsWholeGroupWithTermAndClosesPipes() {
         let controller = RecordingTerminationController(reapResults: [false, false, false])
         let terminator = ProbeProcessGroupTerminator(
@@ -86,6 +115,74 @@ final class ProcessGroupCommandRunnerTests: XCTestCase {
         XCTAssertEqual(kill(pid, 0), -1)
         XCTAssertEqual(errno, ESRCH)
     }
+
+    func testContinuousWriterCannotStarveDeadlineOrExceedCombinedBudget() async throws {
+        let runner = ProcessGroupCommandRunner(terminationGrace: .milliseconds(100))
+        let clock = ContinuousClock()
+        let started = clock.now
+        do {
+            _ = try await runner.run(
+                CommandRequest(
+                    executable: "/bin/sh",
+                    arguments: [
+                        "-c",
+                        "yes stdout & writer=$!; sleep 0.20; kill $writer 2>/dev/null; wait $writer 2>/dev/null",
+                    ],
+                    environment: [:],
+                    timeout: .milliseconds(20),
+                    maximumOutputBytes: 1_024
+                ))
+            XCTFail("Expected bounded-output failure")
+        } catch {
+            XCTAssertTrue(
+                error as? CommandRunnerError == .outputLimitExceeded
+                    || error as? CommandRunnerError == .timedOut
+            )
+        }
+        XCTAssertLessThan(started.duration(to: clock.now), .milliseconds(150))
+    }
+
+    func testProductionOpenClawTimeoutIncludingTermGraceStaysWithinFiveHundredMilliseconds() async throws {
+        let runner = ProcessGroupCommandRunner(terminationGrace: ProbeBudgets.terminationGrace)
+        let clock = ContinuousClock()
+        let started = clock.now
+        do {
+            _ = try await runner.run(
+                CommandRequest(
+                    executable: "/bin/sleep",
+                    arguments: ["30"],
+                    environment: [:],
+                    timeout: ProbeBudgets.openClawCommand,
+                    maximumOutputBytes: 1_024
+                )
+            )
+            XCTFail("Expected timeout")
+        } catch {
+            XCTAssertEqual(error as? CommandRunnerError, .timedOut)
+        }
+        XCTAssertLessThanOrEqual(started.duration(to: clock.now), .milliseconds(500))
+    }
+}
+
+private final class FakeProcessExitWatcher: ProcessExitWatching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var callbacks: [pid_t: @Sendable () -> Void] = [:]
+
+    func watch(pid: pid_t, onExit: @escaping @Sendable () -> Void) {
+        lock.withLock { callbacks[pid] = onExit }
+    }
+
+    func complete(pid: pid_t) {
+        let callback = lock.withLock { callbacks.removeValue(forKey: pid) }
+        callback?()
+    }
+}
+
+private final class LockedPIDs: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [pid_t] = []
+    var values: [pid_t] { lock.withLock { storage } }
+    func append(_ pid: pid_t) { lock.withLock { storage.append(pid) } }
 }
 
 private final class RecordingTerminationController: ProbeProcessGroupTerminating, @unchecked Sendable {

@@ -3,6 +3,42 @@ import XCTest
 @testable import GroundControlModel
 
 final class ModelRoundTripTests: XCTestCase {
+    func testAdapterMetadataInitializerNormalizesAndDecoderRejectsDuplicateKinds() throws {
+        let available = AdapterSnapshotMetadata(
+            kind: .codex,
+            capability: .available,
+            detectedVersion: "2"
+        )
+        let degraded = AdapterSnapshotMetadata(
+            kind: .codex,
+            capability: .degraded(reason: "z"),
+            detectedVersion: "1"
+        )
+        let first = RuntimeSnapshot(
+            id: SnapshotID("snapshot:duplicates"),
+            observedAt: Date(timeIntervalSince1970: 1),
+            runs: [], resources: [], edges: [], findings: [], capabilityErrors: [],
+            adapterMetadata: [available, degraded]
+        )
+        let second = RuntimeSnapshot(
+            id: SnapshotID("snapshot:duplicates"),
+            observedAt: Date(timeIntervalSince1970: 1),
+            runs: [], resources: [], edges: [], findings: [], capabilityErrors: [],
+            adapterMetadata: [degraded, available]
+        )
+        XCTAssertEqual(first.adapterMetadata, second.adapterMetadata)
+        XCTAssertEqual(first.adapterMetadata.count, 1)
+
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder.groundControl.encode(first))
+                as? [String: Any]
+        )
+        let metadata = try XCTUnwrap(object["adapterMetadata"] as? [[String: Any]])
+        object["adapterMetadata"] = metadata + metadata
+        let duplicateData = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        XCTAssertThrowsError(try JSONDecoder.groundControl.decode(RuntimeSnapshot.self, from: duplicateData))
+    }
+
     func testSnapshotRoundTripsWithoutTranscriptFields() throws {
         let process = ProcessResource(
             id: ResourceID("process:501:42:2026-07-15T07:00:00Z"),

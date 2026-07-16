@@ -18,26 +18,11 @@ protocol CodexSocketOpening: Sendable {
 
 struct POSIXCodexSocketInspector: CodexControlSocketInspecting {
     func inspect(_ socketURL: URL, currentUID: uid_t) -> CodexControlSocketStatus {
-        let parentURL = socketURL.deletingLastPathComponent()
-        var parent = stat()
-        guard lstat(parentURL.path, &parent) == 0 else {
-            return errno == ENOENT ? .absent : .untrusted
-        }
-        guard (parent.st_mode & S_IFMT) == S_IFDIR,
-            parent.st_uid == currentUID,
-            (parent.st_mode & 0o777) == 0o700
-        else { return .untrusted }
-
-        var socket = stat()
-        guard lstat(socketURL.path, &socket) == 0 else {
-            return errno == ENOENT ? .absent : .untrusted
-        }
-        guard (socket.st_mode & S_IFMT) == S_IFSOCK,
-            socket.st_uid == currentUID,
-            (socket.st_mode & 0o777) == 0o600,
-            socket.st_nlink == 1
-        else { return .untrusted }
-        return .trusted
+        SecurePathWalker().inspectPrivateUnixSocket(
+            at: socketURL.path,
+            currentUID: currentUID,
+            privateDirectoryCount: 2
+        )
     }
 }
 
@@ -47,21 +32,21 @@ private struct DisabledCodexSocketOpener: CodexSocketOpening {
     }
 }
 
-public struct CodexAdapter: AgentAdapter {
+package struct CodexAdapter: AgentAdapter {
     static let pinnedCommit = "800715d201651a2a07c2706dca10400109dae3d3"
     static let observerTransportEnabled = false
     static let missingObserverCapabilities = [
         "noAutoSubscribe", "projectedContentFreeMetadataRPC",
     ]
 
-    public let kind = AgentKind.codex
+    package let kind = AgentKind.codex
     private let socketURL: URL
     private let currentUID: uid_t
     private let inspector: any CodexControlSocketInspecting
     private let opener: any CodexSocketOpening
     private let configuredPathIsTrusted: Bool
 
-    public init() {
+    package init() {
         let environment = ProcessInfo.processInfo.environment
         let configuredHome = environment["CODEX_HOME"]
         let homePath =
@@ -90,7 +75,7 @@ public struct CodexAdapter: AgentAdapter {
         configuredPathIsTrusted = socketURL.path.hasPrefix("/")
     }
 
-    public func probe(context _: AdapterProbeContext) async throws -> AdapterProbeResult {
+    package func probe(context _: AdapterProbeContext) async throws -> AdapterProbeResult {
         _ = opener
         guard configuredPathIsTrusted else {
             return unavailable("codex_control_socket_untrusted")

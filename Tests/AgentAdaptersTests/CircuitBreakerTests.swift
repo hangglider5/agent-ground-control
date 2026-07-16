@@ -7,6 +7,17 @@ import XCTest
 @testable import AgentAdapters
 
 final class CircuitBreakerTests: XCTestCase {
+    func testProductionCoordinatorHasFixedUniqueAdapterCompositionAndBoundedBudgets() async {
+        let coordinator = AdapterCoordinator()
+        let kinds = await coordinator.configuredKinds
+        XCTAssertEqual(kinds, [.codex, .hermes, .openClaw])
+        XCTAssertLessThanOrEqual(
+            ProbeBudgets.openClawCommand + ProbeBudgets.terminationGrace,
+            .milliseconds(500)
+        )
+        XCTAssertLessThanOrEqual(ProbeBudgets.hermesHTTP, .milliseconds(500))
+    }
+
     func testThreeFailuresWithinWindowOpenForSixtySecondsAndSuccessResets() async {
         let clock = TestClock(now: Date(timeIntervalSince1970: 100))
         let breaker = AdapterCircuitBreaker(
@@ -38,8 +49,8 @@ final class CircuitBreakerTests: XCTestCase {
     func testCoordinatorDeadlinesAreIndependentAndCircuitStateIsPerAgentKind() async throws {
         let cancellation = CancellationRecorder()
         let context = AdapterProbeContext(baseObservations: .empty, observedAt: .fixture)
-        let coordinator = AdapterCoordinator(
-            adapters: [
+        let coordinator = try AdapterCoordinator(
+            validatingAdapters: [
                 FixtureAdapter(kind: .codex, behavior: .success),
                 FixtureAdapter(kind: .hermes, behavior: .hang(cancellation)),
             ],
@@ -68,9 +79,9 @@ final class CircuitBreakerTests: XCTestCase {
         XCTAssertEqual(fourth.first(where: { $0.adapter == .codex })?.capability, .available)
     }
 
-    func testDegradedProbeResultsCountTowardCircuitFailure() async {
+    func testDegradedProbeResultsCountTowardCircuitFailure() async throws {
         let context = AdapterProbeContext(baseObservations: .empty, observedAt: .fixture)
-        let coordinator = AdapterCoordinator(adapters: [
+        let coordinator = try AdapterCoordinator(validatingAdapters: [
             FixtureAdapter(kind: .openClaw, behavior: .degraded)
         ])
         _ = await coordinator.probeAll(context: context)
@@ -80,6 +91,69 @@ final class CircuitBreakerTests: XCTestCase {
         XCTAssertEqual(
             fourth.single?.capability,
             .unavailable(reason: "adapter_circuit_open")
+        )
+    }
+
+    func testDuplicateConfigurationAndMismatchedResultsFailClosed() async throws {
+        XCTAssertThrowsError(
+            try AdapterCoordinator(validatingAdapters: [
+                FixtureAdapter(kind: .codex, behavior: .success),
+                FixtureAdapter(kind: .codex, behavior: .success),
+            ])
+        )
+
+        let context = AdapterProbeContext(baseObservations: .empty, observedAt: .fixture)
+        let wrongResultKind = try AdapterCoordinator(validatingAdapters: [
+            MismatchedAdapter(
+                kind: .codex,
+                resultKind: .hermes,
+                identityKind: .hermes
+            )
+        ])
+        let kindResult = await wrongResultKind.probeAll(context: context).single
+        XCTAssertEqual(kindResult?.identities, [])
+        XCTAssertEqual(
+            kindResult?.capability,
+            .degraded(reason: "adapter_result_kind_mismatch")
+        )
+
+        let wrongIdentityKind = try AdapterCoordinator(validatingAdapters: [
+            MismatchedAdapter(
+                kind: .codex,
+                resultKind: .codex,
+                identityKind: .hermes
+            )
+        ])
+        let identityResult = await wrongIdentityKind.probeAll(context: context).single
+        XCTAssertEqual(identityResult?.identities, [])
+        XCTAssertEqual(
+            identityResult?.capability,
+            .degraded(reason: "adapter_identity_kind_mismatch")
+        )
+    }
+}
+
+private struct MismatchedAdapter: AgentAdapter {
+    let kind: AgentKind
+    let resultKind: AgentKind
+    let identityKind: AgentKind
+
+    func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
+        AdapterProbeResult(
+            adapter: resultKind,
+            capability: .available,
+            identities: [
+                AgentIdentityObservation(
+                    agentKind: identityKind,
+                    externalID: "mismatch",
+                    displayName: "Mismatch",
+                    lifecycle: .live,
+                    rootProcessIdentity: nil,
+                    workingDirectory: nil,
+                    evidence: []
+                )
+            ],
+            detectedVersion: nil
         )
     }
 }

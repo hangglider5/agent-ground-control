@@ -30,6 +30,7 @@ public struct LoopbackHTTPClient: LoopbackHTTPGetting, Sendable {
         public init() {}
 
         public func validate(_ url: URL) throws {
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             guard url.scheme == "http",
                 let host = url.host,
                 host == "127.0.0.1" || host == "::1",
@@ -39,7 +40,9 @@ public struct LoopbackHTTPClient: LoopbackHTTPGetting, Sendable {
                 url.fragment == nil,
                 url.query == nil,
                 !url.absoluteString.contains("%25"),
-                url.path.hasPrefix("/")
+                url.path == "/health",
+                components?.percentEncodedPath == "/health",
+                !url.path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
             else { throw LoopbackHTTPError.invalidEndpoint }
         }
     }
@@ -69,7 +72,7 @@ public struct LoopbackHTTPClient: LoopbackHTTPGetting, Sendable {
             host: host,
             port: port,
             path: url.path,
-            timeout: .milliseconds(500)
+            timeout: ProbeBudgets.hermesHTTP
         )
         guard response.peerHost == host else { throw LoopbackHTTPError.peerMismatch }
         guard response.statusCode == 200 else { throw LoopbackHTTPError.invalidResponse }
@@ -271,6 +274,7 @@ private final class POSIXLoopbackHTTPExecution: @unchecked Sendable {
     ) throws -> LoopbackHTTPResponse {
         var data = Data()
         let maximumWireBytes = maximumBodyBytes + 16_384
+        var expectedWireBytes: Int?
         while true {
             try wait(descriptor, events: Int16(POLLIN), deadline: deadline)
             var chunk = [UInt8](repeating: 0, count: 16_384)
@@ -280,7 +284,23 @@ private final class POSIXLoopbackHTTPExecution: @unchecked Sendable {
                     throw LoopbackHTTPError.responseTooLarge
                 }
                 data.append(contentsOf: chunk.prefix(count))
-                if let parsed = try parseCompleteResponse(data, peerHost: peerHost) { return parsed }
+                if expectedWireBytes == nil,
+                    let separator = data.range(of: Data("\r\n\r\n".utf8))
+                {
+                    guard separator.lowerBound <= 16_384 else {
+                        throw LoopbackHTTPError.invalidResponse
+                    }
+                    let headers = try parseHeaders(Data(data[..<separator.lowerBound]))
+                    guard headers.contentLength <= maximumBodyBytes else {
+                        throw LoopbackHTTPError.responseTooLarge
+                    }
+                    expectedWireBytes = separator.upperBound + headers.contentLength
+                } else if expectedWireBytes == nil, data.count > 16_384 {
+                    throw LoopbackHTTPError.invalidResponse
+                }
+                if let expectedWireBytes, data.count > expectedWireBytes {
+                    throw LoopbackHTTPError.invalidResponse
+                }
             } else if count == 0 {
                 return try parseResponseAtEOF(data, peerHost: peerHost)
             } else if errno == EAGAIN || errno == EINTR {
@@ -291,40 +311,19 @@ private final class POSIXLoopbackHTTPExecution: @unchecked Sendable {
         }
     }
 
-    private func parseCompleteResponse(_ data: Data, peerHost: String) throws
-        -> LoopbackHTTPResponse?
-    {
-        guard let separator = data.range(of: Data("\r\n\r\n".utf8)) else {
-            guard data.count <= 16_384 else { throw LoopbackHTTPError.invalidResponse }
-            return nil
-        }
-        let headerData = data[..<separator.lowerBound]
-        let headers = try parseHeaders(Data(headerData))
-        guard let contentLength = headers.contentLength else { return nil }
-        guard contentLength <= maximumBodyBytes else { throw LoopbackHTTPError.responseTooLarge }
-        let bodyStart = separator.upperBound
-        guard data.count >= bodyStart + contentLength else { return nil }
-        guard data.count == bodyStart + contentLength else { throw LoopbackHTTPError.invalidResponse }
-        return LoopbackHTTPResponse(
-            statusCode: headers.status,
-            body: data.subdata(in: bodyStart..<(bodyStart + contentLength)),
-            peerHost: peerHost
-        )
-    }
-
     private func parseResponseAtEOF(_ data: Data, peerHost: String) throws -> LoopbackHTTPResponse {
         guard let separator = data.range(of: Data("\r\n\r\n".utf8)) else {
             throw LoopbackHTTPError.invalidResponse
         }
+        guard separator.lowerBound <= 16_384 else { throw LoopbackHTTPError.invalidResponse }
         let headers = try parseHeaders(Data(data[..<separator.lowerBound]))
         let body = Data(data[separator.upperBound...])
-        guard body.count <= maximumBodyBytes,
-            headers.contentLength == nil || headers.contentLength == body.count
+        guard body.count <= maximumBodyBytes, headers.contentLength == body.count
         else { throw LoopbackHTTPError.invalidResponse }
         return LoopbackHTTPResponse(statusCode: headers.status, body: body, peerHost: peerHost)
     }
 
-    private func parseHeaders(_ data: Data) throws -> (status: Int, contentLength: Int?) {
+    private func parseHeaders(_ data: Data) throws -> (status: Int, contentLength: Int) {
         guard let text = String(data: data, encoding: .utf8) else {
             throw LoopbackHTTPError.invalidResponse
         }
@@ -332,27 +331,52 @@ private final class POSIXLoopbackHTTPExecution: @unchecked Sendable {
         guard let statusLine = lines.first else { throw LoopbackHTTPError.invalidResponse }
         let statusParts = statusLine.split(separator: " ")
         guard statusParts.count >= 2, statusParts[0] == "HTTP/1.1",
-            let status = Int(statusParts[1])
+            statusParts[1].count == 3, let status = Int(statusParts[1])
         else { throw LoopbackHTTPError.invalidResponse }
         var contentLength: Int?
+        var contentType: String?
+        var connection: String?
+        var names = Set<String>()
         for line in lines.dropFirst() {
             guard let separator = line.firstIndex(of: ":") else {
                 throw LoopbackHTTPError.invalidResponse
             }
             let name = line[..<separator].lowercased()
             let value = line[line.index(after: separator)...].trimmingCharacters(in: .whitespaces)
-            if name == "transfer-encoding", value.lowercased() != "identity" {
+            guard !name.isEmpty,
+                name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }),
+                names.insert(name).inserted
+            else { throw LoopbackHTTPError.invalidResponse }
+            if name == "transfer-encoding" || name == "location" {
                 throw LoopbackHTTPError.invalidResponse
             }
-            if name == "location" { throw LoopbackHTTPError.invalidResponse }
             if name == "content-length" {
-                guard contentLength == nil, let parsed = Int(value), parsed >= 0 else {
+                guard !value.isEmpty,
+                    value.utf8.allSatisfy({ (48...57).contains($0) }),
+                    let parsed = Int(value), parsed >= 0
+                else {
                     throw LoopbackHTTPError.invalidResponse
                 }
                 contentLength = parsed
             }
+            if name == "content-type" { contentType = value }
+            if name == "connection" { connection = value }
         }
+        guard let contentLength,
+            let contentType,
+            Self.isAllowedJSONContentType(contentType),
+            connection?.lowercased() == "close"
+        else { throw LoopbackHTTPError.invalidResponse }
         return (status, contentLength)
+    }
+
+    private static func isAllowedJSONContentType(_ value: String) -> Bool {
+        let parts = value.split(separator: ";", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        guard parts.first == "application/json" else { return false }
+        if parts.count == 1 { return true }
+        return parts.count == 2 && parts[1] == "charset=utf-8"
     }
 
     private func wait(_ descriptor: Int32, events: Int16, deadline: UInt64) throws {

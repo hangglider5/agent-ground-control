@@ -7,47 +7,85 @@ protocol HermesRuntimeRevalidating: Sendable {
     func validate(identity: ProcessIdentity, port: PortObservation) async -> Bool
 }
 
-private struct DarwinHermesRuntimeRevalidator: HermesRuntimeRevalidating {
+struct DarwinHermesRuntimeRevalidator: HermesRuntimeRevalidating {
     private let processReader: any LibProcReading
-    private let portObserver: any PortObserving
 
-    init(
-        processReader: any LibProcReading = DarwinLibProcReader(),
-        portObserver: any PortObserving = PortObserver(runner: ProcessGroupCommandRunner())
-    ) {
+    init(processReader: any LibProcReading = DarwinLibProcReader()) {
         self.processReader = processReader
-        self.portObserver = portObserver
     }
 
     func validate(identity: ProcessIdentity, port: PortObservation) async -> Bool {
         guard let record = try? processReader.readAll().first(where: { $0.identity.pid == identity.pid }),
             record.identity == identity
         else { return false }
-        let process = ProcessObservation(
-            identity: record.identity,
-            resourceID: port.ownerProcessID,
-            parentPID: record.parentPID,
-            commandName: record.commandName,
-            cpuPercent: 0,
-            residentBytes: record.residentBytes,
-            workingDirectory: record.workingDirectory
+        return port.transport == "tcp"
+            && DarwinSocketOwnership.processOwnsListeningPort(
+                pid: identity.pid,
+                localAddress: port.localAddress,
+                port: port.port
+            )
+    }
+}
+
+enum DarwinSocketOwnership {
+    static func processOwnsListeningPort(
+        pid: pid_t,
+        localAddress: String,
+        port: UInt16
+    ) -> Bool {
+        let byteCount = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard byteCount > 0 else { return false }
+        var descriptors = [proc_fdinfo](
+            repeating: proc_fdinfo(),
+            count: Int(byteCount) / MemoryLayout<proc_fdinfo>.stride
         )
-        guard let ports = try? await portObserver.scan(processes: [process]) else { return false }
-        return ports.contains {
-            $0.transport == port.transport && $0.localAddress == port.localAddress
-                && $0.port == port.port && $0.ownerProcessID == port.ownerProcessID
+        let actualBytes = descriptors.withUnsafeMutableBytes {
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+        }
+        guard actualBytes > 0 else { return false }
+        let count = Int(actualBytes) / MemoryLayout<proc_fdinfo>.stride
+        return descriptors.prefix(count).contains { descriptor in
+            guard descriptor.proc_fdtype == PROX_FDTYPE_SOCKET else { return false }
+            var socket = socket_fdinfo()
+            let read = proc_pidfdinfo(
+                pid,
+                descriptor.proc_fd,
+                PROC_PIDFDSOCKETINFO,
+                &socket,
+                Int32(MemoryLayout<socket_fdinfo>.size)
+            )
+            guard read == MemoryLayout<socket_fdinfo>.size,
+                socket.psi.soi_kind == SOCKINFO_TCP,
+                socket.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN
+            else { return false }
+            let internet = socket.psi.soi_proto.pri_tcp.tcpsi_ini
+            let observedPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: internet.insi_lport))
+            guard observedPort == port else { return false }
+            if localAddress == "127.0.0.1", socket.psi.soi_family == AF_INET {
+                return internet.insi_laddr.ina_46.i46a_addr4.s_addr == inet_addr("127.0.0.1")
+            }
+            if localAddress == "::1", socket.psi.soi_family == AF_INET6 {
+                var observed = internet.insi_laddr.ina_6
+                var expected = in6addr_loopback
+                return withUnsafeBytes(of: &observed) { observedBytes in
+                    withUnsafeBytes(of: &expected) { expectedBytes in
+                        observedBytes.elementsEqual(expectedBytes)
+                    }
+                }
+            }
+            return false
         }
     }
 }
 
-public struct HermesAdapter: AgentAdapter {
-    public let kind = AgentKind.hermes
+package struct HermesAdapter: AgentAdapter {
+    package let kind = AgentKind.hermes
     private let http: any LoopbackHTTPGetting
     private let currentUID: uid_t
     private let executableTrust: any ExecutableTrustChecking
     private let revalidator: any HermesRuntimeRevalidating
 
-    public init() {
+    package init() {
         http = LoopbackHTTPClient()
         currentUID = getuid()
         executableTrust = POSIXDirectExecutableTrust()
@@ -66,11 +104,12 @@ public struct HermesAdapter: AgentAdapter {
         self.revalidator = revalidator
     }
 
-    public func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
+    package func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
         guard let candidate = candidate(in: context.baseObservations) else {
             return result(capability: .unavailable(reason: "hermes_direct_process_not_present"))
         }
-        guard await revalidator.validate(identity: candidate.process.identity, port: candidate.port)
+        guard executableTrust.revalidate(candidate.executable),
+            await revalidator.validate(identity: candidate.process.identity, port: candidate.port)
         else { return result(capability: .degraded(reason: "hermes_runtime_identity_changed")) }
 
         let host = candidate.port.localAddress == "::1" ? "[::1]" : "127.0.0.1"
@@ -81,10 +120,12 @@ public struct HermesAdapter: AgentAdapter {
         do {
             body = try await http.get(url)
         } catch {
-            let stillValid = await revalidator.validate(
+            let executableStillValid = executableTrust.revalidate(candidate.executable)
+            let runtimeStillValid = await revalidator.validate(
                 identity: candidate.process.identity,
                 port: candidate.port
             )
+            let stillValid = executableStillValid && runtimeStillValid
             return result(
                 capability: .degraded(
                     reason: stillValid
@@ -92,7 +133,8 @@ public struct HermesAdapter: AgentAdapter {
                 )
             )
         }
-        guard await revalidator.validate(identity: candidate.process.identity, port: candidate.port)
+        guard executableTrust.revalidate(candidate.executable),
+            await revalidator.validate(identity: candidate.process.identity, port: candidate.port)
         else { return result(capability: .degraded(reason: "hermes_runtime_identity_changed")) }
         guard let health = Self.decodeHealth(body) else {
             return result(capability: .degraded(reason: "hermes_health_untrusted"))
@@ -131,34 +173,41 @@ public struct HermesAdapter: AgentAdapter {
     private struct Candidate: Sendable {
         let process: ProcessObservation
         let port: PortObservation
+        let executable: ExecutableTrustEvidence
     }
 
     private struct Health: Sendable { let version: String }
 
     private func candidate(in batch: ObservationBatch) -> Candidate? {
-        let processes = batch.processes.filter { process in
+        let authorized = batch.processes.compactMap {
+            process -> (ProcessObservation, ExecutableTrustEvidence)? in
             let basename = URL(fileURLWithPath: process.identity.executablePath).lastPathComponent
-            return process.identity.uid == currentUID
-                && process.identity.executablePath.hasPrefix("/")
-                && (basename == "hermes" || basename == "hermes-agent")
-                && executableTrust.isTrustedDirectExecutable(process.identity.executablePath)
+            guard process.identity.uid == currentUID,
+                process.identity.executablePath.hasPrefix("/"),
+                basename == "hermes" || basename == "hermes-agent",
+                let evidence = executableTrust.pinTrustedDirectExecutable(
+                    process.identity.executablePath,
+                    currentUID: currentUID
+                )
+            else { return nil }
+            return (process, evidence)
         }
-        guard processes.count == 1, let process = processes.first else { return nil }
+        guard authorized.count == 1, let (process, executable) = authorized.first else { return nil }
         let ports = batch.ports.filter {
             $0.ownerProcessID == process.resourceID && $0.transport == "tcp"
                 && ($0.localAddress == "127.0.0.1" || $0.localAddress == "::1")
         }
         guard ports.count == 1, let port = ports.first else { return nil }
-        return Candidate(process: process, port: port)
+        return Candidate(process: process, port: port, executable: executable)
     }
 
     private static func decodeHealth(_ data: Data) -> Health? {
         guard data.count <= 1_048_576,
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let root = StrictJSON.parse(data)?.object,
             Set(root.keys) == ["status", "platform", "version"],
-            root["status"] as? String == "ok",
-            root["platform"] as? String == "hermes-agent",
-            let version = root["version"] as? String,
+            root["status"]?.string == "ok",
+            root["platform"]?.string == "hermes-agent",
+            let version = root["version"]?.string,
             isWhitelistedVersion(version)
         else { return nil }
         return Health(version: version)

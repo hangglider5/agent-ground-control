@@ -40,9 +40,7 @@ public final class AgentDaemonService: @unchecked Sendable {
                     registryURL: paths.demoRegistryURL,
                     fixtureExecutableURL: fixtureURL
                 ),
-                adapterCoordinator: AdapterCoordinator(adapters: [
-                    CodexAdapter(), OpenClawAdapter(), HermesAdapter(),
-                ]),
+                adapterCoordinator: AdapterCoordinator(),
                 graphBuilder: GraphBuilder(),
                 ruleEvaluator: RuleEngine.default,
                 store: store,

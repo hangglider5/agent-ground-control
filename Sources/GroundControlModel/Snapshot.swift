@@ -59,7 +59,7 @@ public struct RuntimeSnapshot: Codable, Equatable, Sendable {
         self.edges = edges.sorted(by: Self.edgeComesBefore)
         self.findings = findings.sorted { $0.id.rawValue < $1.id.rawValue }
         self.capabilityErrors = capabilityErrors.sorted(by: Self.capabilityErrorComesBefore)
-        self.adapterMetadata = adapterMetadata.sorted(by: Self.adapterMetadataComesBefore)
+        self.adapterMetadata = Self.normalizedAdapterMetadata(adapterMetadata)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -82,11 +82,19 @@ public struct RuntimeSnapshot: Codable, Equatable, Sendable {
             .sorted { $0.id.rawValue < $1.id.rawValue }
         capabilityErrors = try container.decode([CapabilityError].self, forKey: .capabilityErrors)
             .sorted(by: Self.capabilityErrorComesBefore)
-        adapterMetadata =
+        let decodedAdapterMetadata =
             try container.decodeIfPresent(
                 [AdapterSnapshotMetadata].self,
                 forKey: .adapterMetadata
-            )?.sorted(by: Self.adapterMetadataComesBefore) ?? []
+            ) ?? []
+        guard Set(decodedAdapterMetadata.map(\.kind)).count == decodedAdapterMetadata.count else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .adapterMetadata,
+                in: container,
+                debugDescription: "Duplicate adapter metadata kind"
+            )
+        }
+        adapterMetadata = decodedAdapterMetadata.sorted(by: Self.adapterMetadataComesBefore)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -115,7 +123,26 @@ public struct RuntimeSnapshot: Codable, Equatable, Sendable {
         _ lhs: AdapterSnapshotMetadata,
         _ rhs: AdapterSnapshotMetadata
     ) -> Bool {
-        lhs.kind.rawValue < rhs.kind.rawValue
+        adapterMetadataSortKey(lhs) < adapterMetadataSortKey(rhs)
+    }
+
+    private static func normalizedAdapterMetadata(
+        _ values: [AdapterSnapshotMetadata]
+    ) -> [AdapterSnapshotMetadata] {
+        var seen = Set<AgentKind>()
+        return values.sorted(by: adapterMetadataComesBefore).filter { seen.insert($0.kind).inserted }
+    }
+
+    private static func adapterMetadataSortKey(
+        _ value: AdapterSnapshotMetadata
+    ) -> (String, String, String) {
+        let capability: String
+        switch value.capability {
+        case .available: capability = "0"
+        case .degraded(let reason): capability = "1:\(reason)"
+        case .unavailable(let reason): capability = "2:\(reason)"
+        }
+        return (value.kind.rawValue, capability, value.detectedVersion ?? "")
     }
 }
 

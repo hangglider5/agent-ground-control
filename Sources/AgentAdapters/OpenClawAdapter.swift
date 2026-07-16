@@ -6,6 +6,26 @@ import SystemSupport
 
 protocol ExecutableTrustChecking: Sendable {
     func isTrustedDirectExecutable(_ path: String) -> Bool
+    func pinTrustedDirectExecutable(_ path: String, currentUID: uid_t) -> ExecutableTrustEvidence?
+    func revalidate(_ evidence: ExecutableTrustEvidence) -> Bool
+}
+
+struct ExecutableTrustEvidence: @unchecked Sendable {
+    let path: String
+    let device: dev_t
+    let inode: ino_t
+    let pinned: PinnedExecutable?
+}
+
+extension ExecutableTrustChecking {
+    func pinTrustedDirectExecutable(_ path: String, currentUID _: uid_t) -> ExecutableTrustEvidence? {
+        guard isTrustedDirectExecutable(path) else { return nil }
+        return ExecutableTrustEvidence(path: path, device: 0, inode: 0, pinned: nil)
+    }
+
+    func revalidate(_ evidence: ExecutableTrustEvidence) -> Bool {
+        isTrustedDirectExecutable(evidence.path)
+    }
 }
 
 struct POSIXDirectExecutableTrust: ExecutableTrustChecking {
@@ -19,35 +39,78 @@ struct POSIXDirectExecutableTrust: ExecutableTrustChecking {
         else { return false }
         return true
     }
+
+    func pinTrustedDirectExecutable(_ path: String, currentUID: uid_t) -> ExecutableTrustEvidence? {
+        guard let pinned = SecurePathWalker().pinExecutable(at: path, currentUID: currentUID) else {
+            return nil
+        }
+        return ExecutableTrustEvidence(
+            path: path,
+            device: pinned.device,
+            inode: pinned.inode,
+            pinned: pinned
+        )
+    }
+
+    func revalidate(_ evidence: ExecutableTrustEvidence) -> Bool {
+        evidence.pinned?.stillMatchesOriginalPath() == true
+    }
 }
 
-public struct OpenClawAdapter: AgentAdapter {
-    public let kind = AgentKind.openClaw
+private protocol TrustedCommandRunning: CommandRunning {
+    func runTrusted(_ request: CommandRequest, executable: PinnedExecutable) async throws
+        -> CommandResult
+}
+
+private struct ObservedRuntimeRevalidator: HermesRuntimeRevalidating {
+    func validate(identity _: ProcessIdentity, port _: PortObservation) async -> Bool { true }
+}
+
+extension ProcessGroupCommandRunner: TrustedCommandRunning {
+    func runTrusted(_ request: CommandRequest, executable: PinnedExecutable) async throws
+        -> CommandResult
+    { try await runPinned(request, executable: executable) }
+}
+
+package struct OpenClawAdapter: AgentAdapter {
+    package let kind = AgentKind.openClaw
     private let runner: any CommandRunning
     private let currentUID: uid_t
     private let executableTrust: any ExecutableTrustChecking
+    private let runtimeRevalidator: any HermesRuntimeRevalidating
 
-    public init() {
+    package init() {
         runner = ProcessGroupCommandRunner()
         currentUID = getuid()
         executableTrust = POSIXDirectExecutableTrust()
+        runtimeRevalidator = DarwinHermesRuntimeRevalidator()
     }
 
     init(
         runner: any CommandRunning,
         currentUID: uid_t,
-        executableTrust: any ExecutableTrustChecking
+        executableTrust: any ExecutableTrustChecking,
+        runtimeRevalidator: any HermesRuntimeRevalidating = ObservedRuntimeRevalidator()
     ) {
         self.runner = runner
         self.currentUID = currentUID
         self.executableTrust = executableTrust
+        self.runtimeRevalidator = runtimeRevalidator
     }
 
-    public func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
+    package func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
         guard let candidate = candidate(in: context.baseObservations) else {
             return result(
                 capability: .unavailable(reason: "openclaw_direct_process_not_present")
             )
+        }
+        guard executableTrust.revalidate(candidate.executable),
+            await runtimeRevalidator.validate(
+                identity: candidate.process.identity,
+                port: candidate.port
+            )
+        else {
+            return result(capability: .degraded(reason: "openclaw_runtime_identity_changed"))
         }
 
         let arguments =
@@ -55,20 +118,34 @@ public struct OpenClawAdapter: AgentAdapter {
             + ["gateway", "status", "--json", "--no-probe"]
         let commandResult: CommandResult
         do {
-            commandResult = try await runner.run(
-                CommandRequest(
-                    executable: candidate.process.identity.executablePath,
-                    arguments: arguments,
-                    environment: [:],
-                    timeout: .milliseconds(500),
-                    maximumOutputBytes: 1_048_576
-                ))
+            let request = CommandRequest(
+                executable: candidate.process.identity.executablePath,
+                arguments: arguments,
+                environment: [:],
+                timeout: ProbeBudgets.openClawCommand,
+                maximumOutputBytes: 1_048_576
+            )
+            if let trustedRunner = runner as? any TrustedCommandRunning,
+                let pinned = candidate.executable.pinned
+            {
+                commandResult = try await trustedRunner.runTrusted(request, executable: pinned)
+            } else {
+                commandResult = try await runner.run(request)
+            }
         } catch AdapterProbeRunnerError.terminationUnconfirmed {
             return result(
                 capability: .degraded(reason: "adapter_probe_termination_unconfirmed")
             )
         } catch {
             return result(capability: .degraded(reason: "openclaw_status_unavailable"))
+        }
+        guard executableTrust.revalidate(candidate.executable),
+            await runtimeRevalidator.validate(
+                identity: candidate.process.identity,
+                port: candidate.port
+            )
+        else {
+            return result(capability: .degraded(reason: "openclaw_runtime_identity_changed"))
         }
         guard commandResult.exitCode == 0,
             let status = Self.decodeStatus(commandResult.stdout, candidate: candidate)
@@ -120,18 +197,24 @@ public struct OpenClawAdapter: AgentAdapter {
         let service: ServiceObservation
         let port: PortObservation
         let profile: String?
+        let executable: ExecutableTrustEvidence
     }
 
     private struct ReducedStatus: Sendable { let version: String? }
 
     private func candidate(in batch: ObservationBatch) -> Candidate? {
-        let processes = batch.processes.filter {
-            $0.identity.uid == currentUID
-                && $0.identity.executablePath.hasPrefix("/")
-                && URL(fileURLWithPath: $0.identity.executablePath).lastPathComponent == "openclaw"
-                && executableTrust.isTrustedDirectExecutable($0.identity.executablePath)
+        let authorized = batch.processes.compactMap { process -> (ProcessObservation, ExecutableTrustEvidence)? in
+            guard process.identity.uid == currentUID,
+                process.identity.executablePath.hasPrefix("/"),
+                URL(fileURLWithPath: process.identity.executablePath).lastPathComponent == "openclaw",
+                let evidence = executableTrust.pinTrustedDirectExecutable(
+                    process.identity.executablePath,
+                    currentUID: currentUID
+                )
+            else { return nil }
+            return (process, evidence)
         }
-        guard processes.count == 1, let process = processes.first else { return nil }
+        guard authorized.count == 1, let (process, executable) = authorized.first else { return nil }
         let services = batch.services.filter {
             $0.ownerPID == process.identity.pid && Self.profile(for: $0.label) != .invalid
                 && $0.status == "running"
@@ -143,9 +226,15 @@ public struct OpenClawAdapter: AgentAdapter {
         guard ports.count == 1, let port = ports.first else { return nil }
         switch Self.profile(for: service.label) {
         case .defaultProfile:
-            return Candidate(process: process, service: service, port: port, profile: nil)
+            return Candidate(
+                process: process, service: service, port: port, profile: nil,
+                executable: executable
+            )
         case .named(let profile):
-            return Candidate(process: process, service: service, port: port, profile: profile)
+            return Candidate(
+                process: process, service: service, port: port, profile: profile,
+                executable: executable
+            )
         case .invalid:
             return nil
         }
@@ -166,40 +255,40 @@ public struct OpenClawAdapter: AgentAdapter {
 
     private static func decodeStatus(_ data: Data, candidate: Candidate) -> ReducedStatus? {
         guard data.count <= 1_048_576,
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let root = StrictJSON.parse(data)?.object,
             Set(root.keys).isSubset(of: allowedTopLevelKeys),
-            root["extraServices"] is [Any],
-            let service = root["service"] as? [String: Any],
-            let label = service["label"] as? String,
+            root["extraServices"]?.array != nil,
+            let service = root["service"]?.object,
+            let label = service["label"]?.string,
             label == candidate.service.label,
-            service["loaded"] as? Bool == true,
-            let runtime = service["runtime"] as? [String: Any],
-            runtime["status"] as? String == "running",
-            integer(runtime["pid"]) == Int(candidate.process.identity.pid),
-            let gateway = root["gateway"] as? [String: Any],
-            integer(gateway["port"]) == Int(candidate.port.port),
-            let port = root["port"] as? [String: Any],
-            integer(port["port"]) == Int(candidate.port.port),
-            port["status"] as? String == "busy"
+            service["loaded"]?.bool == true,
+            let runtime = service["runtime"]?.object,
+            runtime["status"]?.string == "running",
+            runtime["pid"]?.strictInteger == Int(candidate.process.identity.pid),
+            let gateway = root["gateway"]?.object,
+            gateway["port"]?.strictInteger == Int(candidate.port.port),
+            let port = root["port"]?.object,
+            port["port"]?.strictInteger == Int(candidate.port.port),
+            port["status"]?.string == "busy"
         else { return nil }
 
-        if let rpc = root["rpc"] as? [String: Any], rpc["ok"] as? Bool != true {
-            return nil
+        if let rpcValue = root["rpc"] {
+            guard let rpc = rpcValue.object, rpc["ok"]?.bool == true else { return nil }
         }
         if let expectedProfile = candidate.profile {
-            guard let command = service["command"] as? [String: Any],
-                let environment = command["environment"] as? [String: Any],
-                environment["OPENCLAW_PROFILE"] as? String == expectedProfile
+            guard let command = service["command"]?.object,
+                let environment = command["environment"]?.object,
+                environment["OPENCLAW_PROFILE"]?.string == expectedProfile
             else { return nil }
-        } else if let command = service["command"] as? [String: Any],
-            let environment = command["environment"] as? [String: Any],
-            let profile = environment["OPENCLAW_PROFILE"] as? String,
+        } else if let command = service["command"]?.object,
+            let environment = command["environment"]?.object,
+            let profile = environment["OPENCLAW_PROFILE"]?.string,
             !profile.isEmpty
         {
             return nil
         }
 
-        let version = (root["cli"] as? [String: Any])?["version"] as? String
+        let version = root["cli"]?.object?["version"]?.string
         guard version == nil || isWhitelistedVersion(version!) else { return nil }
         return ReducedStatus(version: version)
     }
@@ -208,14 +297,6 @@ public struct OpenClawAdapter: AgentAdapter {
         "cli", "logFile", "service", "config", "gateway", "port", "portCli", "connections",
         "lastError", "rpc", "health", "extraServices", "pluginVersionDrift",
     ]
-
-    private static func integer(_ value: Any?) -> Int? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
-            return nil
-        }
-        let integer = number.intValue
-        return number.doubleValue == Double(integer) ? integer : nil
-    }
 
     private static func isWhitelistedVersion(_ value: String) -> Bool {
         guard (1...64).contains(value.count), let first = value.first,

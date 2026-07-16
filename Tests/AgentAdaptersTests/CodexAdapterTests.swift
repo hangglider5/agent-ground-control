@@ -74,6 +74,21 @@ final class CodexAdapterTests: XCTestCase {
             ["noAutoSubscribe", "projectedContentFreeMetadataRPC"]
         )
     }
+
+    func testMetadataInspectorRejectsSymlinkedCodexHomeAncestor() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/agc-codex-home-\(UUID().uuidString)")
+        let realHome = root.appendingPathComponent("real-home", isDirectory: true)
+        let control = realHome.appendingPathComponent("app-server-control", isDirectory: true)
+        try FileManager.default.createDirectory(at: control, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: realHome.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: control.path)
+        let linkedHome = root.appendingPathComponent("linked-home", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkedHome, withDestinationURL: realHome)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let socket = linkedHome.appendingPathComponent("app-server-control/app-server-control.sock")
+        XCTAssertEqual(POSIXCodexSocketInspector().inspect(socket, currentUID: getuid()), .untrusted)
+    }
 }
 
 private actor RecordingCodexSocketOpener: CodexSocketOpening {

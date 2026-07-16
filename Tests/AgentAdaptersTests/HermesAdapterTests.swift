@@ -21,6 +21,10 @@ final class HermesAdapterTests: XCTestCase {
             "http://127.0.0.1/health",
             "http://127.0.0.1:8642/health#fragment",
             "http://[::1%25lo0]:8642/health",
+            "http://127.0.0.1:8642/other",
+            "http://127.0.0.1:8642/%68ealth",
+            "http://127.0.0.1:8642/health?probe=1",
+            "http://127.0.0.1:8642/health%0d%0aX-Evil:yes",
         ] {
             XCTAssertThrowsError(try policy.validate(URL(string: raw)!), raw)
         }
@@ -44,7 +48,8 @@ final class HermesAdapterTests: XCTestCase {
 
     func testPOSIXLoopbackClientReadsBoundedConnectionCloseResponse() async throws {
         let fixture = try OneShotHTTPFixture(
-            response: "HTTP/1.1 200 OK\r\nContent-Length: 55\r\nConnection: close\r\n\r\n"
+            response:
+                "HTTP/1.1 200 OK\r\nContent-Length: 55\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n\r\n"
                 + #"{"status":"ok","platform":"hermes-agent","version":"1"}"#
         )
         defer { fixture.stop() }
@@ -54,6 +59,86 @@ final class HermesAdapterTests: XCTestCase {
         XCTAssertEqual(
             String(decoding: body, as: UTF8.self),
             #"{"status":"ok","platform":"hermes-agent","version":"1"}"#
+        )
+    }
+
+    func testPOSIXLoopbackClientRejectsMissingOrDuplicateJSONTypeAndAnyTransferEncoding() async throws {
+        let body = #"{"status":"ok","platform":"hermes-agent","version":"1"}"#
+        for headers in [
+            "Content-Length: 55\r\n",
+            "Content-Length: 55\r\nContent-Type: application/json\r\nContent-Type: application/json\r\n",
+            "Content-Length: 55\r\nContent-Type: text/plain\r\n",
+            "Content-Length: 55\r\nContent-Type: application/json\r\nTransfer-Encoding: identity\r\n",
+        ] {
+            let fixture = try OneShotHTTPFixture(
+                response: "HTTP/1.1 200 OK\r\n\(headers)Connection: close\r\n\r\n\(body)"
+            )
+            defer { fixture.stop() }
+            await XCTAssertThrowsErrorAsync(
+                try await LoopbackHTTPClient().get(
+                    URL(string: "http://127.0.0.1:\(fixture.port)/health")!
+                )
+            )
+        }
+    }
+
+    func testPOSIXLoopbackClientWaitsForEOFAndRejectsSplitTrailingBytes() async throws {
+        let body = #"{"status":"ok","platform":"hermes-agent","version":"1"}"#
+        let response =
+            "HTTP/1.1 200 OK\r\nContent-Length: 55\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\(body)"
+        let heldOpen = try OneShotHTTPFixture(response: response, closeDelayMicroseconds: 650_000)
+        defer { heldOpen.stop() }
+        await XCTAssertThrowsErrorAsync(
+            try await LoopbackHTTPClient().get(
+                URL(string: "http://127.0.0.1:\(heldOpen.port)/health")!
+            )
+        )
+
+        let trailing = try OneShotHTTPFixture(
+            chunks: [Data(response.utf8), Data("TRAILING".utf8)],
+            interChunkDelayMicroseconds: 20_000
+        )
+        defer { trailing.stop() }
+        await XCTAssertThrowsErrorAsync(
+            try await LoopbackHTTPClient().get(
+                URL(string: "http://127.0.0.1:\(trailing.port)/health")!
+            )
+        )
+    }
+
+    func testPOSIXLoopbackClientRejectsMalformedStatusHeadersAndPrematureEOF() async throws {
+        let body = #"{"status":"ok","platform":"hermes-agent","version":"1"}"#
+        let invalidResponses = [
+            "HTTP/1.1 200 OK\r\nContent-Length: 55\r\nContent-Length: 55\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\(body)",
+            "HTTP/1.1 200 OK\r\nHTTP/1.1 200 OK\r\nContent-Length: 55\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\(body)",
+            "HTTP/1.1 200 OK\r\nX-Fill: \(String(repeating: "a", count: 16_385))\r\nContent-Length: 55\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\(body)",
+            "HTTP/1.1 200 OK\r\nContent-Length: 56\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\(body)",
+            "HTTP/1.1 200 OK\r\nBroken\r\nContent-Length: 55\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\(body)",
+            "HTTP/1.1 200 OK\r\nContent-Length: +55\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\(body)",
+        ]
+        for response in invalidResponses {
+            let fixture = try OneShotHTTPFixture(response: response)
+            defer { fixture.stop() }
+            await XCTAssertThrowsErrorAsync(
+                try await LoopbackHTTPClient().get(
+                    URL(string: "http://127.0.0.1:\(fixture.port)/health")!
+                )
+            )
+        }
+
+        var invalidUTF8 = Data("HTTP/1.1 200 OK\r\nX-Bad: ".utf8)
+        invalidUTF8.append(0xFF)
+        invalidUTF8.append(
+            Data("\r\nContent-Length: 0\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".utf8))
+        let fixture = try OneShotHTTPFixture(
+            chunks: [invalidUTF8],
+            interChunkDelayMicroseconds: 0
+        )
+        defer { fixture.stop() }
+        await XCTAssertThrowsErrorAsync(
+            try await LoopbackHTTPClient().get(
+                URL(string: "http://127.0.0.1:\(fixture.port)/health")!
+            )
         )
     }
 
@@ -144,6 +229,53 @@ final class HermesAdapterTests: XCTestCase {
                 .contains(poison)
         )
     }
+
+    func testExecutableVnodeIsRevalidatedAfterHealthBeforeIdentityEmission() async throws {
+        let trust = SequenceHermesExecutableTrust([true, true, false])
+        let result = try await HermesAdapter(
+            http: RecordingHermesHTTP(
+                result: .success(
+                    Data(#"{"status":"ok","platform":"hermes-agent","version":"1"}"#.utf8)
+                )
+            ),
+            currentUID: 501,
+            executableTrust: trust,
+            revalidator: SequenceHermesRevalidator([true, true])
+        ).probe(context: .hermes)
+        XCTAssertEqual(result.identities, [])
+        XCTAssertEqual(result.capability, .degraded(reason: "hermes_runtime_identity_changed"))
+    }
+
+    func testDirectDarwinSocketOwnershipMatchesExactCurrentProcessLoopbackPort() throws {
+        let fixture = try OneShotHTTPFixture(
+            response:
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+        )
+        defer { fixture.stop() }
+        XCTAssertTrue(
+            DarwinSocketOwnership.processOwnsListeningPort(
+                pid: getpid(),
+                localAddress: "127.0.0.1",
+                port: fixture.port
+            )
+        )
+        XCTAssertFalse(
+            DarwinSocketOwnership.processOwnsListeningPort(
+                pid: getpid(),
+                localAddress: "127.0.0.1",
+                port: fixture.port &+ 1
+            )
+        )
+    }
+}
+
+private final class SequenceHermesExecutableTrust: ExecutableTrustChecking, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Bool]
+    init(_ values: [Bool]) { self.values = values }
+    func isTrustedDirectExecutable(_: String) -> Bool {
+        lock.withLock { values.isEmpty ? false : values.removeFirst() }
+    }
 }
 
 private struct FixedLoopbackTransport: LoopbackHTTPTransporting {
@@ -191,7 +323,19 @@ private final class OneShotHTTPFixture: @unchecked Sendable {
     private let descriptor: Int32
     private var task: Task<Void, Never>?
 
-    init(response: String) throws {
+    convenience init(response: String, closeDelayMicroseconds: useconds_t = 0) throws {
+        try self.init(
+            chunks: [Data(response.utf8)],
+            interChunkDelayMicroseconds: 0,
+            closeDelayMicroseconds: closeDelayMicroseconds
+        )
+    }
+
+    init(
+        chunks: [Data],
+        interChunkDelayMicroseconds: useconds_t,
+        closeDelayMicroseconds: useconds_t = 0
+    ) throws {
         let server = socket(AF_INET, SOCK_STREAM, 0)
         guard server >= 0 else { throw HermesTestError.expected }
         descriptor = server
@@ -227,10 +371,15 @@ private final class OneShotHTTPFixture: @unchecked Sendable {
             defer { Darwin.close(client) }
             var request = [UInt8](repeating: 0, count: 2_048)
             _ = Darwin.read(client, &request, request.count)
-            let bytes = Data(response.utf8)
-            bytes.withUnsafeBytes { buffer in
-                _ = Darwin.write(client, buffer.baseAddress, buffer.count)
+            for (index, bytes) in chunks.enumerated() {
+                if index > 0, interChunkDelayMicroseconds > 0 {
+                    usleep(interChunkDelayMicroseconds)
+                }
+                bytes.withUnsafeBytes { buffer in
+                    _ = Darwin.write(client, buffer.baseAddress, buffer.count)
+                }
             }
+            if closeDelayMicroseconds > 0 { usleep(closeDelayMicroseconds) }
         }
     }
 
