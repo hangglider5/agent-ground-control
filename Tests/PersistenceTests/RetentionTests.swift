@@ -4,9 +4,9 @@ import XCTest
 
 @testable import Persistence
 
-final class RetentionTests: XCTestCase {
+final class RetentionTests: PersistenceTestCase {
     func testSevenDaySnapshotBoundaryIsRetainedAndJustOlderIsDeleted() async throws {
-        let paths = try PersistenceFixtures.paths()
+        let paths = try makePaths()
         let clock = TestClock(now: PersistenceFixtures.now)
         let store = try GroundControlStore(paths: paths, clock: clock)
         try await store.saveSnapshot(
@@ -29,7 +29,7 @@ final class RetentionTests: XCTestCase {
     }
 
     func testThirtyDayPlanAndReceiptBoundaryIsRetainedAndJustOlderIsDeleted() async throws {
-        let paths = try PersistenceFixtures.paths()
+        let paths = try makePaths()
         let clock = TestClock(now: PersistenceFixtures.now)
         let store = try GroundControlStore(paths: paths, clock: clock)
         let exact = clock.now.addingTimeInterval(-30 * 86_400)
@@ -57,5 +57,15 @@ final class RetentionTests: XCTestCase {
             try SQLiteProbe.texts(paths.databaseURL, "SELECT id FROM action_receipts ORDER BY id"),
             ["receipt:exactly-thirty-days"]
         )
+    }
+
+    func testRetentionReadsClockExactlyOnceForAConsistentCutoff() async throws {
+        let paths = try makePaths()
+        let clock = CountingClock(now: PersistenceFixtures.now)
+        let store = try GroundControlStore(paths: paths, clock: clock)
+
+        try await store.applyRetention()
+
+        XCTAssertEqual(clock.readCount, 1)
     }
 }

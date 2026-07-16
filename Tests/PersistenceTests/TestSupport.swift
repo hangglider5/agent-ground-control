@@ -1,4 +1,5 @@
 import CSQLite
+import Darwin
 import Foundation
 import GroundControlModel
 import Persistence
@@ -10,7 +11,7 @@ enum PersistenceFixtures {
 
     static func paths(_ name: String = #function) throws -> GroundControlPaths {
         _ = name
-        let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
             .appendingPathComponent("agc-p-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let runtime = root.appendingPathComponent("runtime", isDirectory: true)
@@ -135,43 +136,163 @@ enum PersistenceFixtures {
 
     static func receipt(
         id: String = "receipt:fixture",
-        createdAt: Date = now
+        createdAt: Date = now,
+        outcome: ActionOutcome = .succeeded,
+        errorCode: String? = nil
     ) -> ActionReceipt {
         ActionReceipt(
             id: ActionReceiptID(id),
             planID: ActionPlanID("plan:fixture"),
             findingID: FindingID("finding:eligible"),
             createdAt: createdAt,
-            outcome: .succeeded,
+            outcome: outcome,
             preconditionResults: [],
-            operationResults: [],
+            operationResults: errorCode.map {
+                [
+                    OperationResult(
+                        operation: .terminate(
+                            identity: ProcessIdentity(
+                                uid: 501,
+                                pid: 42,
+                                startedAt: Date(timeIntervalSince1970: 3_999_000),
+                                executablePath: "/usr/bin/fixture"
+                            )),
+                        succeeded: false,
+                        errorCode: $0
+                    )
+                ]
+            } ?? [],
             postActionSnapshotID: SnapshotID("snapshot:post")
         )
     }
 
-    static func poisonedSnapshotData() throws -> Data {
-        let canonical = try JSONEncoder.groundControl.encode(snapshot())
-        var object = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: canonical) as? [String: Any]
+    static func snapshotWithCapabilityMessage(_ message: String) -> RuntimeSnapshot {
+        let value = snapshot()
+        return RuntimeSnapshot(
+            id: value.id,
+            observedAt: value.observedAt,
+            runs: value.runs,
+            resources: value.resources,
+            edges: value.edges,
+            findings: value.findings,
+            capabilityErrors: [
+                CapabilityError(capability: "adapter", code: "rejected", message: message)
+            ]
         )
-        let poison: [String: String] = [
-            "prompt": "AGC_POISON_PROMPT_VALUE",
-            "reasoning": "AGC_POISON_REASONING_VALUE",
-            "transcript": "AGC_POISON_TRANSCRIPT_VALUE",
-            "message": "AGC_POISON_MESSAGE_VALUE",
-            "history": "AGC_POISON_HISTORY_VALUE",
-            "content": "AGC_POISON_CONTENT_VALUE",
-            "toolOutput": "AGC_POISON_TOOL_OUTPUT_VALUE",
-            "tokenUsage": "AGC_POISON_TOKEN_USAGE_VALUE",
-            "secret": "AGC_POISON_SECRET_VALUE",
-            "apiKey": "AGC_POISON_API_KEY_VALUE",
-            "api_key": "AGC_POISON_API_KEY_UNDERSCORE_VALUE",
-            "environment": "AGC_POISON_ENVIRONMENT_VALUE",
-        ]
-        for (key, value) in poison {
-            object[key] = value
+    }
+
+    static func envelopeWithBlocker(_ message: String) -> PlanEnvelope {
+        let value = envelope(confirmationToken: "safe-token")
+        return PlanEnvelope(
+            plan: ActionPlan(
+                id: value.plan.id,
+                snapshotID: value.plan.snapshotID,
+                findingID: value.plan.findingID,
+                createdAt: value.plan.createdAt,
+                expiresAt: value.plan.expiresAt,
+                operations: value.plan.operations,
+                blockers: [
+                    PlanBlocker(
+                        code: .capabilityUnavailable,
+                        message: message,
+                        evidence: [
+                            EvidenceReference(
+                                source: "fixture",
+                                key: "safe",
+                                confidence: .verified,
+                                observedAt: now
+                            )
+                        ]
+                    )
+                ],
+                affectedRunIDs: value.plan.affectedRunIDs,
+                affectedResourceIDs: value.plan.affectedResourceIDs
+            ),
+            confirmationToken: value.confirmationToken
+        )
+    }
+}
+
+class PersistenceTestCase: XCTestCase {
+    private var temporaryRoots: [URL] = []
+
+    func makePaths(_ name: String = #function) throws -> GroundControlPaths {
+        let paths = try PersistenceFixtures.paths(name)
+        temporaryRoots.append(paths.databaseURL.deletingLastPathComponent())
+        return paths
+    }
+
+    override func tearDown() {
+        for root in temporaryRoots {
+            try? FileManager.default.removeItem(at: root)
         }
-        return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        temporaryRoots.removeAll()
+        super.tearDown()
+    }
+}
+
+struct FileArtifactSnapshot: Equatable {
+    let data: Data
+    let mode: mode_t
+    let uid: uid_t
+    let gid: gid_t
+    let size: off_t
+    let inode: ino_t
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+
+    init(url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw ArtifactError.stat }
+        data = try Data(contentsOf: url)
+        mode = info.st_mode & 0o777
+        uid = info.st_uid
+        gid = info.st_gid
+        size = info.st_size
+        inode = info.st_ino
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanoseconds = info.st_mtimespec.tv_nsec
+    }
+
+    enum ArtifactError: Error {
+        case stat
+    }
+}
+
+func artifactSnapshots(_ urls: [URL]) throws -> [String: FileArtifactSnapshot] {
+    try Dictionary(
+        uniqueKeysWithValues: urls.map { ($0.lastPathComponent, try FileArtifactSnapshot(url: $0)) }
+    )
+}
+
+func posixMode(_ url: URL) throws -> mode_t {
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else { throw FileArtifactSnapshot.ArtifactError.stat }
+    return info.st_mode & 0o777
+}
+
+final class CountingClock: Clock, @unchecked Sendable {
+    private let lock = NSLock()
+    private let value: Date
+    private var count = 0
+
+    init(now: Date) {
+        value = now
+    }
+
+    var now: Date {
+        lock.withLock {
+            count += 1
+            return value
+        }
+    }
+
+    var readCount: Int {
+        lock.withLock { count }
+    }
+
+    func sleep(for duration: Duration) async throws {
+        _ = duration
     }
 }
 
@@ -254,6 +375,25 @@ enum SQLiteProbe {
         return Data(bytes: sqlite3_column_blob(statement, 0), count: count)
     }
 
+    static func double(_ url: URL, _ sql: String) throws -> Double {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+            let handle
+        else {
+            throw ProbeError.open
+        }
+        defer { sqlite3_close(handle) }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK,
+            let statement
+        else {
+            throw ProbeError.prepare
+        }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw ProbeError.step }
+        return sqlite3_column_double(statement, 0)
+    }
+
     enum ProbeError: Error {
         case open, execute, prepare, step
     }
@@ -266,6 +406,20 @@ func XCTAssertPersistenceError<T>(
     line: UInt = #line
 ) {
     XCTAssertThrowsError(try expression(), file: file, line: line) { error in
+        XCTAssertEqual(error as? PersistenceError, expected, file: file, line: line)
+    }
+}
+
+func XCTAssertPersistenceErrorAsync<T>(
+    _ expression: @autoclosure () async throws -> T,
+    _ expected: PersistenceError,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async {
+    do {
+        _ = try await expression()
+        XCTFail("Expected persistence error", file: file, line: line)
+    } catch {
         XCTAssertEqual(error as? PersistenceError, expected, file: file, line: line)
     }
 }

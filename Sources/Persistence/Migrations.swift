@@ -3,28 +3,33 @@ import Foundation
 enum Migrations {
     static let currentVersion = 1
 
+    static func schemaVersion(in database: SQLiteDatabase) throws -> Int {
+        let tables = try database.textValues(
+            "SELECT name FROM sqlite_master WHERE type = ? AND name = ?",
+            bindings: [.text("table"), .text("metadata")]
+        )
+        guard tables.count <= 1 else { throw PersistenceError.invalidSchemaVersion }
+        guard !tables.isEmpty else { return 0 }
+
+        let values = try database.textValues(
+            "SELECT value FROM metadata WHERE key = ?",
+            bindings: [.text("schema_version")]
+        )
+        guard values.count <= 1 else { throw PersistenceError.invalidSchemaVersion }
+        guard let value = values.first else { return 0 }
+        guard let version = Int(value), version >= 0 else {
+            throw PersistenceError.invalidSchemaVersion
+        }
+        return version
+    }
+
     static func apply(to database: SQLiteDatabase) throws {
         try database.transaction {
             try database.execute(
                 "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
 
-            let storedVersions = try database.textValues(
-                "SELECT value FROM metadata WHERE key = ?",
-                bindings: [.text("schema_version")]
-            )
-            guard storedVersions.count <= 1 else {
-                throw PersistenceError.invalidSchemaVersion
-            }
-            let storedVersion: Int
-            if let value = storedVersions.first {
-                guard let version = Int(value) else {
-                    throw PersistenceError.invalidSchemaVersion
-                }
-                storedVersion = version
-            } else {
-                storedVersion = 0
-            }
+            let storedVersion = try schemaVersion(in: database)
 
             guard storedVersion <= currentVersion else {
                 throw PersistenceError.unsupportedSchema(

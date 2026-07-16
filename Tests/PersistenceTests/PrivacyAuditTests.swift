@@ -5,49 +5,119 @@ import XCTest
 
 @testable import Persistence
 
-final class PrivacyAuditTests: XCTestCase {
-    func testDatabaseWalAndShmNeverContainConfirmationTokenOrProhibitedPayloadCategories() async throws {
-        let paths = try PersistenceFixtures.paths()
+final class PrivacyAuditTests: PersistenceTestCase {
+    func testModeledSensitiveValuesAreRejectedBeforeAnyPersistence() async throws {
+        let paths = try makePaths()
         let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))
-        let decodedPoison = try JSONDecoder.groundControl.decode(
-            RuntimeSnapshot.self,
-            from: PersistenceFixtures.poisonedSnapshotData()
+        try await store.saveSnapshot(PersistenceFixtures.snapshot())
+        try await store.savePlanMetadata(PersistenceFixtures.envelope(confirmationToken: "safe-token"))
+        try await store.saveReceipt(PersistenceFixtures.receipt())
+
+        let modeledPoison = [
+            "prompt=AGC_PRIVATE_MARKER",
+            "reasoning: AGC_PRIVATE_MARKER",
+            "transcript: AGC_PRIVATE_MARKER",
+            "message history: AGC_PRIVATE_MARKER",
+            "assistant reply: AGC_PRIVATE_MARKER",
+            "raw response: AGC_PRIVATE_MARKER",
+            "stdout: AGC_PRIVATE_MARKER",
+            "stderr: AGC_PRIVATE_MARKER",
+            "tool output: AGC_PRIVATE_MARKER",
+            "file contents: AGC_PRIVATE_MARKER",
+            "token usage: AGC_PRIVATE_MARKER",
+            "api_key=AGC_PRIVATE_MARKER",
+            "Authorization: Bearer AGC_PRIVATE_MARKER",
+            "credential=AGC_PRIVATE_MARKER",
+            "password=AGC_PRIVATE_MARKER",
+            "secret=AGC_PRIVATE_MARKER",
+            "environment=AGC_PRIVATE_MARKER",
+            "raw adapter payload: {\"content\":\"AGC_PRIVATE_MARKER\"}",
+        ]
+
+        for value in modeledPoison {
+            do {
+                try await store.saveSnapshot(PersistenceFixtures.snapshotWithCapabilityMessage(value))
+                XCTFail("Expected privacy rejection")
+            } catch {
+                XCTAssertEqual(error as? PersistenceError, .privacyViolation)
+                XCTAssertFalse(String(describing: error).lowercased().contains("agc_private_marker"))
+            }
+        }
+        await XCTAssertPersistenceErrorAsync(
+            try await store.savePlanMetadata(
+                PersistenceFixtures.envelopeWithBlocker("tool output: AGC_PRIVATE_MARKER")
+            ),
+            .privacyViolation
         )
+        await XCTAssertPersistenceErrorAsync(
+            try await store.saveReceipt(
+                PersistenceFixtures.receipt(errorCode: "stderr: AGC_PRIVATE_MARKER")
+            ),
+            .privacyViolation
+        )
+
+        try assertEveryPersistedArtifactUnder(paths: paths, excludes: ["agc_private_marker"])
+    }
+
+    func testConfirmationTokenIsExcludedAndAllLiveSQLiteMembersAreAudited() async throws {
+        let paths = try makePaths()
+        let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))
         let token = "AGC_SINGLE_USE_CONFIRMATION_TOKEN_VALUE"
-        try await store.saveSnapshot(decodedPoison)
+        try await store.saveSnapshot(PersistenceFixtures.snapshot())
         try await store.savePlanMetadata(
             PersistenceFixtures.envelope(confirmationToken: token)
         )
         try await store.saveReceipt(PersistenceFixtures.receipt())
 
-        let expectedURLs = [
-            paths.databaseURL,
-            URL(fileURLWithPath: paths.databaseURL.path + "-wal"),
-            URL(fileURLWithPath: paths.databaseURL.path + "-shm"),
-        ]
-        XCTAssertEqual(store.persistedSQLiteURLs(), expectedURLs)
-        try assertPrivate(store.persistedSQLiteURLs(), token: token)
+        let urls = store.persistedSQLiteURLs()
+        for url in urls {
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: url.path),
+                "live SQLite member missing before checkpoint: \(url.lastPathComponent)"
+            )
+        }
+        try assertEach(urls, excludes: [token.lowercased()])
 
         try await store.checkpointForTesting()
 
-        try assertPrivate(store.persistedSQLiteURLs(), token: token)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.databaseURL.path))
+        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        XCTAssertFalse(existing.isEmpty)
+        try assertEach(existing, excludes: [token.lowercased()])
     }
 
-    private func assertPrivate(_ urls: [URL], token: String) throws {
-        let bytes =
-            try urls
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
-            .map { try Data(contentsOf: $0) }
-            .reduce(into: Data()) { $0.append($1) }
-        let text = String(decoding: bytes, as: UTF8.self).lowercased()
-        let forbidden = [
-            "prompt", "reasoning", "transcript", "message", "history", "content",
-            "tooloutput", "tokenusage", "secret", "apikey", "api_key", "environment",
-            "agc_poison_", token.lowercased(),
-        ]
-        for value in forbidden {
-            XCTAssertFalse(text.contains(value), "found forbidden persisted value: \(value)")
+    private func assertEach(_ urls: [URL], excludes: [String]) throws {
+        for url in urls {
+            let text = String(decoding: try Data(contentsOf: url), as: UTF8.self).lowercased()
+            for value in excludes {
+                XCTAssertFalse(
+                    text.contains(value.lowercased()),
+                    "forbidden value found in \(url.lastPathComponent)"
+                )
+            }
+        }
+    }
+
+    private func assertEveryPersistedArtifactUnder(
+        paths: GroundControlPaths,
+        excludes: [String]
+    ) throws {
+        let root = paths.databaseURL.deletingLastPathComponent()
+        guard
+            let enumerator = FileManager.default.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey]
+            )
+        else {
+            XCTFail("Unable to enumerate persistence artifacts")
+            return
+        }
+        for case let url as URL in enumerator {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey])
+            guard values.isRegularFile == true else { continue }
+            let text = String(decoding: try Data(contentsOf: url), as: UTF8.self).lowercased()
+            for value in excludes {
+                XCTAssertFalse(text.contains(value.lowercased()), url.lastPathComponent)
+            }
         }
     }
 }

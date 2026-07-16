@@ -4,6 +4,12 @@ import Foundation
 public enum PersistenceError: Error, Equatable, Sendable {
     case integrityFailed
     case unsupportedSchema(found: Int, supported: Int)
+    case untrustedStorage
+    case privacyViolation
+    case immutableConflict
+    case resetFailed
+    case cleanupFailed
+    case recoveryRequired
     case invalidSchemaVersion
     case invalidStoredData
     case invalidLimit
@@ -20,53 +26,47 @@ enum SQLiteValue: Sendable {
 
 final class SQLiteDatabase {
     private var handle: OpaquePointer?
-    private let url: URL
 
-    init(url: URL, configureForUse: Bool = true) throws {
-        self.url = url
-        let fileManager = FileManager.default
-        let existed = fileManager.fileExists(atPath: url.path)
-
-        if existed {
-            let originalFiles = Self.capturePersistedFiles(for: url)
-            do {
-                try Self.preflightQuickCheck(url: url)
-            } catch {
-                try? Self.restorePersistedFiles(originalFiles, for: url)
-                throw PersistenceError.integrityFailed
-            }
-        }
-
+    init(
+        url: URL,
+        createIfMissing: Bool = true,
+        configureForUse: Bool = true,
+        runQuickCheck: Bool = true
+    ) throws {
         var opened: OpaquePointer?
-        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        var flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        if createIfMissing { flags |= SQLITE_OPEN_CREATE }
         let result = sqlite3_open_v2(url.path, &opened, flags, nil)
         guard result == SQLITE_OK, let opened else {
-            let message = opened.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+            let message = "sqlite open failed"
             if let opened { sqlite3_close(opened) }
             throw PersistenceError.sqliteFailure(code: result, message: message)
         }
         handle = opened
 
         do {
-            if !existed {
-                try quickCheck()
-            }
+            if runQuickCheck { try quickCheck() }
             if configureForUse {
                 try configureConnection()
             }
         } catch {
-            close()
+            do {
+                try closeChecked()
+            } catch {
+                throw PersistenceError.recoveryRequired
+            }
             throw error
         }
     }
 
     deinit {
-        close()
+        if let handle { sqlite3_close_v2(handle) }
     }
 
-    func close() {
+    func closeChecked() throws {
         guard let handle else { return }
-        sqlite3_close(handle)
+        let result = sqlite3_close_v2(handle)
+        guard result == SQLITE_OK else { throw failure(code: result) }
         self.handle = nil
     }
 
@@ -100,7 +100,9 @@ final class SQLiteDatabase {
 
     func textValues(_ sql: String, bindings: [SQLiteValue] = []) throws -> [String] {
         try query(sql, bindings: bindings) { statement in
-            guard let bytes = sqlite3_column_text(statement, 0) else {
+            guard sqlite3_column_type(statement, 0) == SQLITE_TEXT,
+                let bytes = sqlite3_column_text(statement, 0)
+            else {
                 throw PersistenceError.invalidStoredData
             }
             return String(cString: bytes)
@@ -109,6 +111,9 @@ final class SQLiteDatabase {
 
     func blobValues(_ sql: String, bindings: [SQLiteValue] = []) throws -> [Data] {
         try query(sql, bindings: bindings) { statement in
+            guard sqlite3_column_type(statement, 0) == SQLITE_BLOB else {
+                throw PersistenceError.invalidStoredData
+            }
             let count = Int(sqlite3_column_bytes(statement, 0))
             guard count == 0 || sqlite3_column_blob(statement, 0) != nil else {
                 throw PersistenceError.invalidStoredData
@@ -118,6 +123,30 @@ final class SQLiteDatabase {
         }
     }
 
+    func timestampedBlob(
+        _ sql: String,
+        bindings: [SQLiteValue] = []
+    ) throws -> (timestamp: Double, payload: Data)? {
+        let rows = try query(sql, bindings: bindings) { statement in
+            guard sqlite3_column_type(statement, 0) == SQLITE_FLOAT,
+                sqlite3_column_type(statement, 1) == SQLITE_BLOB
+            else {
+                throw PersistenceError.invalidStoredData
+            }
+            let count = Int(sqlite3_column_bytes(statement, 1))
+            guard count == 0 || sqlite3_column_blob(statement, 1) != nil else {
+                throw PersistenceError.invalidStoredData
+            }
+            let payload =
+                count > 0
+                ? Data(bytes: sqlite3_column_blob(statement, 1), count: count)
+                : Data()
+            return (sqlite3_column_double(statement, 0), payload)
+        }
+        guard rows.count <= 1 else { throw PersistenceError.invalidStoredData }
+        return rows.first
+    }
+
     func transaction<T>(_ body: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")
         do {
@@ -125,7 +154,11 @@ final class SQLiteDatabase {
             try execute("COMMIT")
             return value
         } catch {
-            try? execute("ROLLBACK")
+            do {
+                try execute("ROLLBACK")
+            } catch {
+                throw PersistenceError.recoveryRequired
+            }
             throw error
         }
     }
@@ -181,6 +214,12 @@ final class SQLiteDatabase {
         var persistWAL: Int32 = 1
         let result = sqlite3_file_control(handle, nil, SQLITE_FCNTL_PERSIST_WAL, &persistWAL)
         guard result == SQLITE_OK else { throw failure(code: result) }
+        let noCheckpointResult = agc_sqlite3_no_ckpt_on_close(handle, 1)
+        guard noCheckpointResult == SQLITE_OK else { throw failure(code: noCheckpointResult) }
+
+        // Keep the full WAL triple present while the store is live so every member can be
+        // permission-checked, audited, and moved as one reset unit.
+        try execute("PRAGMA user_version=1")
     }
 
     var hasConnectionMutex: Bool {
@@ -201,12 +240,34 @@ final class SQLiteDatabase {
         guard prepareResult == SQLITE_OK, let statement else {
             throw failure(code: prepareResult)
         }
-        defer { sqlite3_finalize(statement) }
-
         for (offset, value) in bindings.enumerated() {
-            try bind(value, to: statement, index: Int32(offset + 1))
+            do {
+                try bind(value, to: statement, index: Int32(offset + 1))
+            } catch {
+                let finalizeResult = sqlite3_finalize(statement)
+                guard finalizeResult == SQLITE_OK else {
+                    throw PersistenceError.recoveryRequired
+                }
+                throw error
+            }
         }
-        return try body(statement)
+        let result: Result<T, Error>
+        do {
+            result = .success(try body(statement))
+        } catch {
+            result = .failure(error)
+        }
+        let finalizeResult = sqlite3_finalize(statement)
+        switch result {
+        case .success(let value):
+            guard finalizeResult == SQLITE_OK else { throw failure(code: finalizeResult) }
+            return value
+        case .failure(let error):
+            guard finalizeResult == SQLITE_OK else {
+                throw PersistenceError.recoveryRequired
+            }
+            throw error
+        }
     }
 
     private func bind(_ value: SQLiteValue, to statement: OpaquePointer, index: Int32) throws {
@@ -230,70 +291,7 @@ final class SQLiteDatabase {
     }
 
     private func failure(code: Int32) -> PersistenceError {
-        let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "sqlite failure"
-        return .sqliteFailure(code: code, message: message)
-    }
-
-    private static func preflightQuickCheck(url: URL) throws {
-        var handle: OpaquePointer?
-        let result = sqlite3_open_v2(
-            url.path,
-            &handle,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
-            nil
-        )
-        guard result == SQLITE_OK, let handle else {
-            if let handle { sqlite3_close(handle) }
-            throw PersistenceError.integrityFailed
-        }
-        defer { sqlite3_close(handle) }
-        sqlite3_busy_timeout(handle, 1_000)
-        var statement: OpaquePointer?
-        let prepare = sqlite3_prepare_v2(handle, "PRAGMA quick_check", -1, &statement, nil)
-        guard prepare == SQLITE_OK,
-            let statement
-        else {
-            throw PersistenceError.sqliteFailure(code: prepare, message: String(cString: sqlite3_errmsg(handle)))
-        }
-        defer { sqlite3_finalize(statement) }
-        let first = sqlite3_step(statement)
-        guard first == SQLITE_ROW,
-            let bytes = sqlite3_column_text(statement, 0)
-        else {
-            throw PersistenceError.sqliteFailure(code: first, message: String(cString: sqlite3_errmsg(handle)))
-        }
-        guard String(cString: bytes) == "ok" else {
-            throw PersistenceError.integrityFailed
-        }
-        let second = sqlite3_step(statement)
-        guard second == SQLITE_DONE else {
-            throw PersistenceError.sqliteFailure(code: second, message: String(cString: sqlite3_errmsg(handle)))
-        }
-    }
-
-    private static func capturePersistedFiles(for databaseURL: URL) -> [URL: Data?] {
-        Dictionary(
-            uniqueKeysWithValues: persistedURLs(for: databaseURL).map { url in
-                (url, try? Data(contentsOf: url))
-            })
-    }
-
-    private static func restorePersistedFiles(_ files: [URL: Data?], for databaseURL: URL) throws {
-        let fileManager = FileManager.default
-        for url in persistedURLs(for: databaseURL) {
-            if let data = files[url] ?? nil {
-                try data.write(to: url)
-            } else if fileManager.fileExists(atPath: url.path) {
-                try fileManager.removeItem(at: url)
-            }
-        }
-    }
-
-    private static func persistedURLs(for databaseURL: URL) -> [URL] {
-        [
-            databaseURL,
-            URL(fileURLWithPath: databaseURL.path + "-wal"),
-            URL(fileURLWithPath: databaseURL.path + "-shm"),
-        ]
+        _ = handle
+        return .sqliteFailure(code: code, message: "sqlite operation failed")
     }
 }
