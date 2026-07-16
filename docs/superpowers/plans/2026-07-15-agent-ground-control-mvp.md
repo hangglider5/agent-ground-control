@@ -1740,7 +1740,6 @@ git commit -m "feat: close preview-confirm-cleanup loop"
 - Modify: `Package.swift`
 - Create: `Sources/AgentAdapters/AgentAdapter.swift`
 - Create: `Sources/AgentAdapters/AdapterCircuitBreaker.swift`
-- Create: `Sources/AgentAdapters/CodexWebSocketClient.swift`
 - Create: `Sources/AgentAdapters/CodexAdapter.swift`
 - Create: `Sources/AgentAdapters/OpenClawAdapter.swift`
 - Create: `Sources/AgentAdapters/LoopbackHTTPClient.swift`
@@ -1758,38 +1757,42 @@ git commit -m "feat: close preview-confirm-cleanup loop"
 - Produces: `AdapterCoordinator.probeAll(context:)` with independent 500 ms deadlines and circuit breakers.
 - Modifies: `ScanCoordinator` merges reduced identity observations before graph construction.
 
-- [ ] **Step 1: Write failing Adapter reduction, timeout, and privacy tests**
+**Pinned-source safety override (2026-07-16):**
+- Evidence: `/Users/kennyliang/CodexProjects/OpenAI Build Week/agent-ground-control-references/UPSTREAM_COMPATIBILITY_AUDIT.md`.
+- Pins: Codex `800715d201651a2a07c2706dca10400109dae3d3`; OpenClaw `a14fad5ff8091435a19c9fa2392ecd921f1bd19e`; Hermes Agent `f8b6d381e2f8e8b2cf84ac0e9e628ea062a173e3`.
+- Codex app-server is not observer-safe at the pin: initialization auto-subscribes connections to new threads, content-bearing notifications/requests cannot be fully disabled, and ordinary `clientInfo.name` mutates process-global originator metadata. The MVP must not connect or initialize it.
+- OpenClaw status JSON is nested. Only `gateway status --json --no-probe` is within the identity-only boundary, and only through a directly observed exact `openclaw` executable identity. Observed Node processes, wrappers, PATH-only candidates, general `gateway probe`, auth, SSH, and discovery are fail-closed.
+- Hermes has no privacy-safe unauthenticated run/session listing. `/v1/runs` creates work. The MVP may emit process-runtime identity and optionally use public `/health` solely to corroborate an already proven Hermes API-server process/port.
 
-Use fake local transports with payloads that deliberately contain fields the Adapter must discard:
+- [ ] **Step 1: Write failing fail-closed Adapter, timeout, and privacy tests**
+
+Use fake process, command, socket, and HTTP boundaries. Poison fixtures deliberately contain fields that must never reach results, logs, or persistence:
 
 ```swift
-func testCodexAdapterKeepsThreadIdentityButDropsTurnsAndTokenUsage() async throws {
-    let client = FakeCodexClient(threads: [[
-        "id": "thr_123",
-        "status": "active",
-        "cwd": "/Users/test/Project",
-        "turns": [["items": [["type": "agentMessage", "text": "secret reply"]]]],
-        "tokenUsage": ["total": 9001],
-    ]])
-    let result = try await CodexAdapter(client: client).probe(context: .fixture)
-    XCTAssertEqual(result.identities.map(\.externalID), ["thr_123"])
-    let reduced = try JSONEncoder.groundControl.encode(result)
-    let text = String(decoding: reduced, as: UTF8.self)
-    XCTAssertFalse(text.contains("secret reply"))
-    XCTAssertFalse(text.contains("tokenUsage"))
+func testCodexPinnedProtocolNeverOpensSocket() async throws {
+    let opener = RecordingSocketOpener()
+    let result = try await CodexAdapter.fixture(socketExists: true, opener: opener)
+        .probe(context: .fixture)
+    XCTAssertEqual(result.capability, .unavailable(reason: "codex_observer_protocol_unsupported"))
+    XCTAssertEqual(result.identities, [])
+    XCTAssertEqual(await opener.openCount, 0)
 }
 
-func testOpenClawProfilesMapToOfficialLaunchAgentLabels() async throws {
-    let result = try await OpenClawAdapter.fixture(statusJSON: #"{"running":true,"profile":"personal","pid":42,"port":18789}"#).probe(context: .fixture)
+func testOpenClawDecodesNestedNoProbeStatusOnlyAfterDirectProcessProof() async throws {
+    let result = try await OpenClawAdapter.fixture(
+        process: .directOpenClaw,
+        statusJSON: nestedOpenClawStatusJSON
+    ).probe(context: .fixture)
     XCTAssertEqual(result.identities[0].externalID, "personal")
     XCTAssertEqual(result.identities[0].evidence.map(\.key), ["ai.openclaw.personal", "pid:42", "port:18789"])
+    XCTAssertEqual(result.fixtureRequests.single?.arguments, ["--profile", "personal", "gateway", "status", "--json", "--no-probe"])
 }
 
-func testHermesRefusesNonLoopbackEndpoint() async throws {
-    let adapter = HermesAdapter(http: .fixture, endpoints: [URL(string: "http://192.0.2.10:8080")!])
+func testHermesNeverCallsRunSessionOrDetailedStatusSurfaces() async throws {
+    let adapter = HermesAdapter.fixture(process: .directHermesAPIServer, response: hermesHealthJSON)
     let result = try await adapter.probe(context: .fixture)
-    XCTAssertEqual(result.capability, .unavailable(reason: "no_loopback_endpoint"))
-    XCTAssertEqual(result.identities, [])
+    XCTAssertEqual(result.identities.map(\.externalID), ["process:501:1234"])
+    XCTAssertEqual(adapter.requestedPaths, ["/health"])
 }
 
 func testThreeFailuresOpenOnlyOneAdapterCircuitForSixtySeconds() async throws {
@@ -1843,34 +1846,39 @@ public protocol AgentAdapter: Sendable {
 
 `AdapterCoordinator` calls each Adapter in a task group with an independent 500 ms deadline. One failure becomes that Adapter's degraded result. A circuit opens after three consecutive failures for sixty seconds and resets after one successful probe. Never combine circuit state across Agent kinds.
 
-- [ ] **Step 4: Implement metadata-only Codex control-socket access**
+- [ ] **Step 4: Implement the pinned Codex observer-safety gate**
 
-Locate the existing socket at `${CODEX_HOME:-~/.codex}/app-server-control/app-server-control.sock`; never launch a new app-server. `CodexWebSocketClient` performs a WebSocket HTTP Upgrade over the Unix socket, applies a 1 MiB frame limit, masks client frames, accepts only text/ping/pong/close frames, and closes after the metadata request.
+Locate `${CODEX_HOME:-~/.codex}/app-server-control/app-server-control.sock` without launching a daemon. The default app-server transport is stdio, so an absent socket is normal. If present, inspect it only with filesystem metadata: reject symlinks/non-sockets, wrong owner, a parent directory broader than `0700`, or a socket broader than `0600`.
 
-Send the official sequence:
-
-```json
-{"method":"initialize","id":1,"params":{"clientInfo":{"name":"agent-ground-control","version":"0.1.0"},"capabilities":{"optOutNotificationMethods":["item/agentMessage/delta","item/commandExecution/outputDelta","thread/tokenUsage/updated"]}}}
-{"method":"initialized","params":{}}
-{"method":"thread/list","id":2,"params":{"limit":100,"sortKey":"updated_at","sortDirection":"desc"}}
-```
-
-Decode each thread through a DTO containing only `id`, `status`, `cwd`, `createdAt`, `updatedAt`, and optional `parentThreadId`; Swift decoding ignores every other key. Correlate active/loading threads to base process/worktree evidence by exact standardized cwd. Do not request `thread/read`, turn pages, items, or token usage. Close after response `id=2` and reduce all raw data before returning.
-
-- [ ] **Step 5: Implement OpenClaw gateway identity and lifecycle probing**
-
-Discover the `openclaw` executable from an observed process first, then PATH. Run these argv-only commands with a 500 ms deadline and 1 MiB output cap:
+At the pinned protocol, do not open the socket and do not send `initialize`. Return exactly one of:
 
 ```text
-openclaw gateway status --json
-openclaw gateway probe
+socket absent -> unavailable("codex_control_socket_not_present"), identities=[]
+socket untrusted -> unavailable("codex_control_socket_untrusted"), identities=[]
+trusted socket at pinned protocol -> unavailable("codex_observer_protocol_unsupported"), identities=[]
 ```
 
-Decode only profile, running/status, PID, port, and version fields. Corroborate with `ai.openclaw.gateway` or `ai.openclaw.<profile>` service observations and exact PID/port ownership. Return no config, auth, channel, message, or account fields. A nonzero status/probe is degraded evidence, not a global scan failure.
+Generic Codex process/worktree detection must still complete. Adapter absence, errors, or empty identities never mean an existing run ended or became orphaned. Add a source-pin test that prevents enabling transport until an upstream non-originating `noAutoSubscribe` observer capability and projected content-free metadata RPC are explicitly recognized.
 
-- [ ] **Step 6: Implement Hermes loopback-only metadata probing**
+- [ ] **Step 5: Implement reduced OpenClaw nested-status corroboration**
 
-Discover candidate ports only from base port observations whose owner process belongs to a Hermes candidate tree. Define and reuse the validation boundary:
+Start only from a base process whose full `ProcessIdentity.executablePath` basename is exactly `openclaw`, owned by the current UID. The MVP does not capture full argv, so observed Node/Python processes and opaque wrappers are insufficient; PATH-only discovery is also insufficient. Corroborate the process with exact launchd PID and port-owner evidence before invoking anything.
+
+Run one argv-only command with a 500 ms deadline, sanitized environment, 1 MiB streaming output cap, and process-group termination on timeout:
+
+```text
+openclaw [--profile <validated-candidate>] gateway status --json --no-probe
+```
+
+Decode the real nested schema under `service`, `gateway`, `port`, and optional `rpc`; whitelist only service label, runtime status/PID, `OPENCLAW_PROFILE`, gateway port, and version. Canonical labels are `ai.openclaw.gateway` and `ai.openclaw.<profile>`, but label override exists, so label/profile/PID/port must agree before emitting identity. Exit zero with `rpc.ok == false`, nonzero exit, timeout, truncation, old flat JSON, unknown schema, or conflicting evidence degrades only this Adapter and emits no identity.
+
+Never invoke observed Node/wrappers, general `gateway probe`, auth resolution, SSH, Bonjour/discovery, or config-dump surfaces. Never log raw stdout/stderr.
+
+- [ ] **Step 6: Implement Hermes process-runtime identity with optional public-health corroboration**
+
+The current observation model does not capture full argv. Accept only a directly observed, current-UID Hermes standalone executable identity; Python/Node/wrapper ambiguity is fail-closed. Candidate ports must already be base port observations owned by that exact process. Revalidate PID/start time and port ownership immediately before and after a request.
+
+Define and reuse the validation boundary:
 
 ```swift
 public struct EndpointPolicy: Sendable {
@@ -1879,9 +1887,11 @@ public struct EndpointPolicy: Sendable {
 }
 ```
 
-Expose it as `LoopbackHTTPClient.EndpointPolicy`. It accepts only `http` URLs whose host is exactly `127.0.0.1`, `::1`, or `localhost`, and whose port is explicit; every other scheme, host, missing port, embedded credentials, and redirect target is rejected. `LoopbackHTTPClient` disables cookies/cache/redirects, applies a 500 ms deadline and 1 MiB body cap, and never sends credentials.
+Expose it as `LoopbackHTTPClient.EndpointPolicy`. It accepts only `http` with a literal `127.0.0.1` or `::1` host and explicit port. Reject `localhost`, every non-loopback address, credentials, fragment, IPv6 zone ID, redirect, proxy, DNS resolution, or peer mismatch. Disable cookies/cache, apply a 500 ms deadline and 1 MiB streaming body cap, and never send credentials.
 
-Probe `/health` or `/health/detailed`, then `/v1/runs` only when advertised/available. Decode only run/session ID, lifecycle status, start/end timestamps, cwd/workspace, and server version. If an already running TUI-gateway metadata endpoint is configured in the Demo fixture, use `session.active_list` and `session.status`; never call `session.history` or subscribe to message/tool events.
+Optionally `GET /health` only on a port already proven to belong to a Hermes API-server candidate. Require `platform == "hermes-agent"`; decode only health status/platform/version and use it as corroboration, never sole identity. Emit a process-runtime external ID derived from the observed `ProcessIdentity`; do not claim a Hermes session/run ID.
+
+Never call `/health/detailed`, `/v1/runs`, `/v1/runs/{id}`, dashboard `/api/status`, WebSocket `/api/ws`, `session.active_list`, `session.status`, `session.history`, or any message/tool method. Poison fixtures containing preview/title/path/model/token fields must prove that none reach reduced results, logs, or persistence.
 
 - [ ] **Step 7: Integrate Adapters into scan ordering**
 
@@ -1896,7 +1906,7 @@ RuleEngine
 persist/publish snapshot
 ```
 
-Record Adapter capability and detected version in snapshot capability metadata. If every Adapter is unavailable, generic process/worktree detection still completes. Add a regression test where Hermes times out while Codex and OpenClaw identities remain visible.
+Record Adapter capability and detected version in snapshot capability metadata. If every Adapter is unavailable, generic process/worktree detection still completes. Add a regression test where Hermes times out while generic Codex/OpenClaw process and worktree observations remain visible; no Adapter absence may promote lifecycle to ended/orphaned.
 
 - [ ] **Step 8: Run Adapter and daemon regression tests**
 
@@ -1905,7 +1915,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --filter Age
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --filter ScanServiceTests
 ```
 
-Expected: PASS; privacy reduction test finds no transcript/token fields; no test opens a non-loopback endpoint.
+Expected: PASS; Codex opens no socket; OpenClaw issues only nested-status `--no-probe`; Hermes issues only an already-corroborated literal-loopback `/health`; privacy reduction finds no preview/title/path/model/token/transcript fields.
 
 - [ ] **Step 9: Format and commit**
 
