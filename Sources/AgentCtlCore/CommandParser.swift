@@ -33,12 +33,14 @@ public enum CommandParserError: Error, Equatable, Sendable { case invalidInput }
 public enum CommandParser {
     public static func parse(_ arguments: [String]) throws -> AgentCtlCommand {
         if arguments.count == 3,
-            arguments[0] == "runs", arguments[1] == "inspect", !arguments[2].isEmpty
+            arguments[0] == "runs", arguments[1] == "inspect", !arguments[2].isEmpty,
+            !arguments[2].hasPrefix("-")
         {
             return .runsInspect(id: RunID(arguments[2]), json: false)
         }
         if arguments.count == 4,
             arguments[0] == "runs", arguments[1] == "inspect", !arguments[2].isEmpty,
+            !arguments[2].hasPrefix("-"),
             arguments[3] == "--json"
         {
             return .runsInspect(id: RunID(arguments[2]), json: true)

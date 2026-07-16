@@ -129,6 +129,34 @@ final class ScanServiceTests: XCTestCase {
         XCTAssertEqual(callCount, 2)
     }
 
+    func testPeriodicScansCoalesceWhileLatestSnapshotReadIsSuspended() async throws {
+        let store = GatedLatestStore()
+        let scanner = ImmediateScanner()
+        let coordinator = ScanCoordinator(
+            scanner: scanner,
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: FakeRuleEvaluator(),
+            store: store,
+            clock: TestClock(now: Date(timeIntervalSince1970: 100)),
+            eventPublisher: { _ in }
+        )
+
+        let first = Task { try await coordinator.scanNow(reason: .periodic) }
+        try await waitUntil { await store.latestSnapshotCallCount == 1 }
+        let overlapping = Task { try await coordinator.scanNow(reason: .periodic) }
+        try await Task.sleep(for: .milliseconds(20))
+        let callsWhileSuspended = await store.latestSnapshotCallCount
+
+        await store.resumeAll(with: nil)
+        let firstSnapshot = try await first.value
+        let overlappingSnapshot = try await overlapping.value
+        let scannerCallCount = await scanner.callCount
+
+        XCTAssertEqual(callsWhileSuspended, 1)
+        XCTAssertEqual(firstSnapshot.id, overlappingSnapshot.id)
+        XCTAssertEqual(scannerCallCount, 1)
+    }
+
     func testPeriodicStopStartDoesNotLetCancelledGenerationStopReplacement() async throws {
         let clock = TestClock(now: Date(timeIntervalSince1970: 100))
         let harness = Harness(clock: clock)
@@ -140,6 +168,56 @@ final class ScanServiceTests: XCTestCase {
         clock.advance(by: .seconds(2))
         try await waitUntil { await harness.scanner.callCount == 1 }
         await coordinator.stopPeriodicScan()
+    }
+
+    func testRuntimeCanStopAndRemoveSocketWhileInitialScanIsSuspended() async throws {
+        let paths = try daemonTestPaths()
+        let scanner = GatedScanner()
+        let store = FakeStore(failure: nil, order: OrderRecorder())
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let coordinator = ScanCoordinator(
+            scanner: scanner,
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: FakeRuleEvaluator(),
+            store: store,
+            clock: clock,
+            eventPublisher: { _ in }
+        )
+        let service = AgentDaemonService(
+            scanCoordinator: coordinator,
+            store: store,
+            startupFailure: nil
+        )
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        let runtime = AgentDaemonRuntime(
+            server: server,
+            service: service,
+            detachEvents: {}
+        )
+        let startCompleted = LockedFlag()
+        let startTask = Task {
+            try await runtime.start()
+            startCompleted.set()
+        }
+
+        try await waitUntil { await scanner.callCount == 1 }
+        try await Task.sleep(for: .milliseconds(20))
+        let completedWhileScanWasGated = startCompleted.value
+
+        await runtime.stop()
+        let socketExistsAfterStop = FileManager.default.fileExists(atPath: paths.socketURL.path)
+        await scanner.resumeNext(at: Date(timeIntervalSince1970: 101))
+        try await startTask.value
+        clock.advance(by: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        let scanCountAfterStoppedStartupCompleted = await scanner.callCount
+        if scanCountAfterStoppedStartupCompleted > 1 {
+            await scanner.resumeNext(at: Date(timeIntervalSince1970: 102))
+        }
+
+        XCTAssertTrue(completedWhileScanWasGated)
+        XCTAssertFalse(socketExistsAfterStop)
+        XCTAssertEqual(scanCountAfterStoppedStartupCompleted, 1)
     }
 
     func testPersistenceIntegrityAndFutureSchemaReasonsAreStableAndReadOnly() async throws {
@@ -291,10 +369,57 @@ private actor FakeStore: GroundControlStoring {
     func resetLocalData() async throws {}
 }
 
+private actor GatedLatestStore: GroundControlStoring {
+    private var snapshot: RuntimeSnapshot?
+    private var latestSnapshotContinuations: [CheckedContinuation<RuntimeSnapshot?, Never>] = []
+    private(set) var latestSnapshotCallCount = 0
+
+    func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws { self.snapshot = snapshot }
+
+    func latestSnapshot() async throws -> RuntimeSnapshot? {
+        latestSnapshotCallCount += 1
+        return await withCheckedContinuation { continuation in
+            latestSnapshotContinuations.append(continuation)
+        }
+    }
+
+    func resumeAll(with snapshot: RuntimeSnapshot?) {
+        let continuations = latestSnapshotContinuations
+        latestSnapshotContinuations.removeAll()
+        continuations.forEach { $0.resume(returning: snapshot) }
+    }
+
+    func savePlanMetadata(_: PlanEnvelope) async throws {}
+    func saveReceipt(_: ActionReceipt) async throws {}
+    func listReceipts(limit _: Int) async throws -> [ActionReceipt] { [] }
+    func applyRetention() async throws {}
+    func resetLocalData() async throws {}
+}
+
 private actor OrderRecorder {
     private var storage: [String] = []
     var values: [String] { storage }
     func append(_ value: String) { storage.append(value) }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = false
+    var value: Bool { lock.withLock { storage } }
+    func set() { lock.withLock { storage = true } }
+}
+
+private func daemonTestPaths() throws -> GroundControlPaths {
+    let root = URL(
+        fileURLWithPath: "/tmp/agc-runtime-\(UUID().uuidString.prefix(8))",
+        isDirectory: true
+    )
+    return try GroundControlPaths(
+        databaseURL: root.appendingPathComponent("ground-control.sqlite3"),
+        runtimeDirectoryURL: root.appendingPathComponent("runtime", isDirectory: true),
+        socketURL: root.appendingPathComponent("runtime/agentd.sock"),
+        demoRegistryURL: root.appendingPathComponent("demo/registry.json")
+    )
 }
 
 private func emptyBatch(at date: Date) -> ObservationBatch {

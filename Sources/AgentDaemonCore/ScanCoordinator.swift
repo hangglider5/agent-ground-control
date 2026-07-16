@@ -62,8 +62,8 @@ public actor ScanCoordinator {
         let graphBuilder = self.graphBuilder
         let ruleEvaluator = self.ruleEvaluator
         let store = self.store
-        let previous = try await store.latestSnapshot()
         let task = Task<RuntimeSnapshot, Error> {
+            let previous = try await store.latestSnapshot()
             let batch = await scanner.scan()
             let previousGraph = previous.map {
                 ResourceOwnershipGraph(runs: $0.runs, resources: $0.resources, edges: $0.edges)

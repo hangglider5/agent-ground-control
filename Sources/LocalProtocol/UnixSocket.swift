@@ -5,6 +5,7 @@ public enum UnixSocketError: Error, Equatable, Sendable {
     case invalidRuntimeDirectory
     case untrustedExistingPath
     case pathChanged
+    case alreadyRunning
     case socketPathTooLong
     case systemCallFailed
     case disconnected
@@ -144,18 +145,21 @@ final class UnixSocketListener: @unchecked Sendable {
     let descriptor: Int32
     private let socketURL: URL
     private let identity: SocketIdentity
+    private let instanceLock: UnixSocketInstanceLock
     private let closeLock = NSLock()
     private var isClosed = false
 
     init(socketURL: URL, hooks: UnixSocketHooks) throws {
         self.socketURL = socketURL
         try prepareRuntimeDirectory(socketURL.deletingLastPathComponent())
-        try removeTrustedStaleSocket(socketURL, hooks: hooks)
+        let instanceLock = try UnixSocketInstanceLock.acquire(for: socketURL)
 
-        let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        var descriptor: Int32 = -1
         var boundIdentity: SocketIdentity?
-        guard descriptor >= 0 else { throw UnixSocketError.systemCallFailed }
         do {
+            try removeTrustedStaleSocket(socketURL, hooks: hooks)
+            descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard descriptor >= 0 else { throw UnixSocketError.systemCallFailed }
             try UnixSocketConnection.configure(descriptor)
             var address = try socketAddress(socketURL.path)
             let bindResult: Int32 = socketCreationLock.withLock {
@@ -184,13 +188,15 @@ final class UnixSocketListener: @unchecked Sendable {
             }
             self.descriptor = descriptor
             self.identity = identity
+            self.instanceLock = instanceLock
         } catch {
-            _ = Darwin.close(descriptor)
+            if descriptor >= 0 { _ = Darwin.close(descriptor) }
             if let boundIdentity,
                 let current = try? trustedSocketIdentity(socketURL), current == boundIdentity
             {
                 _ = unlink(socketURL.path)
             }
+            instanceLock.closeAndRemove()
             throw error
         }
     }
@@ -213,8 +219,10 @@ final class UnixSocketListener: @unchecked Sendable {
         guard shouldClose else { return }
         _ = shutdown(descriptor, SHUT_RDWR)
         _ = Darwin.close(descriptor)
-        guard let current = try? trustedSocketIdentity(socketURL), current == identity else { return }
-        _ = unlink(socketURL.path)
+        if let current = try? trustedSocketIdentity(socketURL), current == identity {
+            _ = unlink(socketURL.path)
+        }
+        instanceLock.closeAndRemove()
     }
 
     deinit { closeAndRemove() }
@@ -223,6 +231,82 @@ final class UnixSocketListener: @unchecked Sendable {
 private struct SocketIdentity: Equatable {
     let device: dev_t
     let inode: ino_t
+}
+
+private final class UnixSocketInstanceLock: @unchecked Sendable {
+    private let descriptor: Int32
+    private let lockURL: URL
+    private let identity: SocketIdentity
+    private let closeLock = NSLock()
+    private var isClosed = false
+
+    private init(descriptor: Int32, lockURL: URL, identity: SocketIdentity) {
+        self.descriptor = descriptor
+        self.lockURL = lockURL
+        self.identity = identity
+    }
+
+    static func acquire(for socketURL: URL) throws -> UnixSocketInstanceLock {
+        let lockURL = socketURL.deletingLastPathComponent()
+            .appendingPathComponent(".agentd.lock")
+        let descriptor = Darwin.open(
+            lockURL.path,
+            O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
+        guard descriptor >= 0 else { throw UnixSocketError.untrustedExistingPath }
+        do {
+            var descriptorInfo = stat()
+            guard fstat(descriptor, &descriptorInfo) == 0,
+                descriptorInfo.st_mode & S_IFMT == S_IFREG,
+                descriptorInfo.st_uid == getuid(),
+                fchmod(descriptor, 0o600) == 0
+            else {
+                throw UnixSocketError.untrustedExistingPath
+            }
+            let identity = SocketIdentity(
+                device: descriptorInfo.st_dev,
+                inode: descriptorInfo.st_ino
+            )
+            guard trustedLockIdentity(lockURL) == identity else {
+                throw UnixSocketError.pathChanged
+            }
+            guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                if errno == EWOULDBLOCK || errno == EAGAIN {
+                    throw UnixSocketError.alreadyRunning
+                }
+                throw UnixSocketError.systemCallFailed
+            }
+            guard trustedLockIdentity(lockURL) == identity else {
+                _ = flock(descriptor, LOCK_UN)
+                throw UnixSocketError.pathChanged
+            }
+            return UnixSocketInstanceLock(
+                descriptor: descriptor,
+                lockURL: lockURL,
+                identity: identity
+            )
+        } catch {
+            _ = Darwin.close(descriptor)
+            throw error
+        }
+    }
+
+    func closeAndRemove() {
+        let shouldClose = closeLock.withLock { () -> Bool in
+            guard !isClosed else { return false }
+            isClosed = true
+            return true
+        }
+        guard shouldClose else { return }
+        if trustedLockIdentity(lockURL) == identity {
+            _ = unlink(lockURL.path)
+        }
+        _ = flock(descriptor, LOCK_UN)
+        _ = Darwin.close(descriptor)
+    }
+
+    deinit { closeAndRemove() }
 }
 
 private func socketAddress(_ path: String) throws -> sockaddr_un {
@@ -282,6 +366,17 @@ private func trustedSocketIdentity(_ url: URL) throws -> SocketIdentity {
         info.st_uid == getuid()
     else {
         throw UnixSocketError.untrustedExistingPath
+    }
+    return SocketIdentity(device: info.st_dev, inode: info.st_ino)
+}
+
+private func trustedLockIdentity(_ url: URL) -> SocketIdentity? {
+    var info = stat()
+    guard lstat(url.path, &info) == 0,
+        info.st_mode & S_IFMT == S_IFREG,
+        info.st_uid == getuid()
+    else {
+        return nil
     }
     return SocketIdentity(device: info.st_dev, inode: info.st_ino)
 }

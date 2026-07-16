@@ -17,19 +17,26 @@ final class UnixSocketTests: XCTestCase {
         XCTAssertEqual(try mode(paths.runtimeDirectoryURL), 0o700)
         XCTAssertEqual(try mode(paths.socketURL), 0o600)
         XCTAssertEqual(try fileType(paths.socketURL), S_IFSOCK)
+        let lockURL = paths.runtimeDirectoryURL.appendingPathComponent(".agentd.lock")
+        XCTAssertEqual(try mode(lockURL), 0o600)
+        XCTAssertEqual(try fileType(lockURL), S_IFREG)
 
         await server.stop()
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.socketURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lockURL.path))
     }
 
     func testServerReplacesOnlyOwnedStaleSocketAndRejectsRegularFileAndSymlink() async throws {
         let stalePaths = try makePaths()
         try createStaleSocket(at: stalePaths.socketURL)
+        let staleLockURL = stalePaths.runtimeDirectoryURL.appendingPathComponent(".agentd.lock")
+        FileManager.default.createFile(atPath: staleLockURL.path, contents: Data())
         let server = try DaemonServer(socketURL: stalePaths.socketURL)
         try await server.start { request in
             .success(requestID: request.requestID, body: .subscribed)
         }
         await server.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleLockURL.path))
 
         let filePaths = try makePaths()
         FileManager.default.createFile(atPath: filePaths.socketURL.path, contents: Data("keep".utf8))
@@ -50,6 +57,51 @@ final class UnixSocketTests: XCTestCase {
                 .success(requestID: "unused", body: .subscribed)
             })
         XCTAssertEqual(try Data(contentsOf: target), Data("keep".utf8))
+    }
+
+    func testSecondServerCannotReplaceActiveListenerAndFirstStillResponds() async throws {
+        let paths = try makePaths()
+        let firstStatus = DaemonStatus(
+            connected: true,
+            snapshotID: nil,
+            observedAt: nil,
+            readOnlyReason: "first"
+        )
+        let first = try DaemonServer(socketURL: paths.socketURL)
+        try await first.start { request in
+            .success(requestID: request.requestID, body: .status(firstStatus))
+        }
+
+        let second = try DaemonServer(socketURL: paths.socketURL)
+        var secondStartError: Error?
+        do {
+            try await second.start { request in
+                .success(
+                    requestID: request.requestID,
+                    body: .status(
+                        DaemonStatus(
+                            connected: true,
+                            snapshotID: nil,
+                            observedAt: nil,
+                            readOnlyReason: "second"
+                        )
+                    )
+                )
+            }
+        } catch {
+            secondStartError = error
+        }
+
+        let response = try await rawRequest(
+            WireRequest(requestID: "owner", body: .status),
+            socketURL: paths.socketURL
+        )
+        await second.stop()
+        await first.stop()
+
+        XCTAssertNotNil(secondStartError)
+        XCTAssertEqual(response.body, .status(firstStatus))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.socketURL.path))
     }
 
     func testStalePathSwapIsRejectedWithoutUnlinkingReplacement() async throws {
@@ -89,6 +141,26 @@ final class UnixSocketTests: XCTestCase {
         await server.stop()
         XCTAssertEqual(try Data(contentsOf: paths.socketURL), Data("replacement".utf8))
         XCTAssertEqual(try fileType(displaced), S_IFSOCK)
+    }
+
+    func testCleanupDoesNotRemoveAReplacementAtTheInstanceLockPath() async throws {
+        let paths = try makePaths()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .subscribed)
+        }
+        let lockURL = paths.runtimeDirectoryURL.appendingPathComponent(".agentd.lock")
+        let displaced = paths.runtimeDirectoryURL.appendingPathComponent("displaced.lock")
+        try FileManager.default.moveItem(at: lockURL, to: displaced)
+        FileManager.default.createFile(
+            atPath: lockURL.path,
+            contents: Data("replacement".utf8)
+        )
+
+        await server.stop()
+
+        XCTAssertEqual(try Data(contentsOf: lockURL), Data("replacement".utf8))
+        XCTAssertEqual(try fileType(displaced), S_IFREG)
     }
 
     func testSlowSubscriberIsDisconnectedWhenItsBoundedQueueFills() async throws {

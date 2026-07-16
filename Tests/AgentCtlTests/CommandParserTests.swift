@@ -20,6 +20,8 @@ final class CommandParserTests: XCTestCase {
         for arguments in [
             [], ["cleanup", "x"], ["status", "--verbose"], ["status", "--json", "--json"],
             ["--json", "status"], ["runs", "inspect"], ["runs", "inspect", ""],
+            ["runs", "inspect", "--json"], ["runs", "inspect", "--bogus"],
+            ["runs", "inspect", "-x", "--json"],
             ["runs", "list", "extra"], ["receipts", "list", "5"],
         ] {
             XCTAssertThrowsError(try CommandParser.parse(arguments), "arguments: \(arguments)")
