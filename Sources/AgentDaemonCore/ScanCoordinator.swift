@@ -1,0 +1,188 @@
+import CryptoKit
+import Foundation
+import GroundControlModel
+import OwnershipGraph
+import Persistence
+import RuleEngine
+import RuntimeObserver
+import SystemSupport
+
+public enum ScanReason: String, Codable, Sendable {
+    case periodic, manual, preview, confirmation, postAction, adapterEvent
+}
+
+public actor ScanCoordinator {
+    private struct InFlight {
+        let id: UUID
+        let task: Task<RuntimeSnapshot, Error>
+    }
+
+    private let scanner: any RuntimeScanning
+    private let graphBuilder: any GraphBuilding
+    private let ruleEvaluator: any RuleEvaluating
+    private let store: any GroundControlStoring
+    private let clock: any Clock
+    private let eventPublisher: @Sendable (WireEvent) async -> Void
+    private var inFlight: InFlight?
+    private var currentSnapshot: RuntimeSnapshot?
+    private var periodicTask: Task<Void, Never>?
+    private var periodicGeneration: UUID?
+
+    init(
+        scanner: any RuntimeScanning,
+        graphBuilder: any GraphBuilding,
+        ruleEvaluator: any RuleEvaluating,
+        store: any GroundControlStoring,
+        clock: any Clock,
+        eventPublisher: @escaping @Sendable (WireEvent) async -> Void
+    ) {
+        self.scanner = scanner
+        self.graphBuilder = graphBuilder
+        self.ruleEvaluator = ruleEvaluator
+        self.store = store
+        self.clock = clock
+        self.eventPublisher = eventPublisher
+    }
+
+    public func scanNow(reason: ScanReason) async throws -> RuntimeSnapshot {
+        if reason == .periodic, let running = inFlight {
+            return try await awaitAndFinish(running)
+        }
+
+        while let running = inFlight {
+            do {
+                _ = try await awaitAndFinish(running)
+            } catch {
+                // Explicit scans still run fresh after a failed overlapping scan.
+            }
+        }
+
+        let id = UUID()
+        let scanner = self.scanner
+        let graphBuilder = self.graphBuilder
+        let ruleEvaluator = self.ruleEvaluator
+        let store = self.store
+        let previous = try await store.latestSnapshot()
+        let task = Task<RuntimeSnapshot, Error> {
+            let batch = await scanner.scan()
+            let previousGraph = previous.map {
+                ResourceOwnershipGraph(runs: $0.runs, resources: $0.resources, edges: $0.edges)
+            }
+            let graph = try graphBuilder.build(batch: batch, previous: previousGraph)
+            let evaluation = ruleEvaluator.evaluate(
+                graph: graph,
+                previousFindings: previous?.findings ?? [],
+                now: batch.observedAt
+            )
+            let findingsByRun = Dictionary(
+                grouping: evaluation.findings.flatMap { finding in
+                    finding.runIDs.map { ($0, finding.id) }
+                }, by: \.0
+            ).mapValues { values in values.map(\.1) }
+            let runs = graph.runs.map { run in
+                AgentRun(
+                    id: run.id,
+                    agentKind: run.agentKind,
+                    externalID: run.externalID,
+                    displayName: run.displayName,
+                    lifecycle: run.lifecycle,
+                    state: evaluation.runStates[run.id] ?? .unknown,
+                    startedAt: run.startedAt,
+                    lastObservedAt: run.lastObservedAt,
+                    workingDirectory: run.workingDirectory,
+                    resourceIDs: run.resourceIDs,
+                    findingIDs: findingsByRun[run.id] ?? [],
+                    capability: run.capability
+                )
+            }
+            let snapshot = try Self.canonicalSnapshot(
+                observedAt: batch.observedAt,
+                runs: runs,
+                resources: graph.resources,
+                edges: graph.edges,
+                findings: evaluation.findings,
+                capabilityErrors: batch.capabilityErrors
+            )
+            try await store.saveSnapshot(snapshot)
+            return snapshot
+        }
+        let running = InFlight(id: id, task: task)
+        inFlight = running
+        return try await awaitAndFinish(running)
+    }
+
+    public func latestSnapshot() async throws -> RuntimeSnapshot? { currentSnapshot }
+
+    public func startPeriodicScan(interval: Duration = .seconds(2)) {
+        guard periodicTask == nil else { return }
+        let generation = UUID()
+        periodicGeneration = generation
+        let clock = self.clock
+        periodicTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await clock.sleep(for: interval)
+                } catch {
+                    return
+                }
+                guard let self, await self.isCurrentPeriodicGeneration(generation) else { return }
+                _ = try? await self.scanNow(reason: .periodic)
+            }
+        }
+    }
+
+    public func stopPeriodicScan() {
+        periodicGeneration = nil
+        periodicTask?.cancel()
+        periodicTask = nil
+    }
+
+    private func isCurrentPeriodicGeneration(_ generation: UUID) -> Bool {
+        periodicGeneration == generation
+    }
+
+    private func awaitAndFinish(_ running: InFlight) async throws -> RuntimeSnapshot {
+        do {
+            let snapshot = try await running.task.value
+            if inFlight?.id == running.id {
+                inFlight = nil
+                currentSnapshot = snapshot
+                await eventPublisher(.snapshotChanged(snapshot.id))
+            }
+            return snapshot
+        } catch {
+            if inFlight?.id == running.id { inFlight = nil }
+            throw error
+        }
+    }
+
+    private static func canonicalSnapshot(
+        observedAt: Date,
+        runs: [AgentRun],
+        resources: [Resource],
+        edges: [OwnershipEdge],
+        findings: [Finding],
+        capabilityErrors: [CapabilityError]
+    ) throws -> RuntimeSnapshot {
+        let provisional = RuntimeSnapshot(
+            id: SnapshotID("snapshot:pending"),
+            observedAt: observedAt,
+            runs: runs,
+            resources: resources,
+            edges: edges,
+            findings: findings,
+            capabilityErrors: capabilityErrors
+        )
+        let data = try JSONEncoder.groundControl.encode(provisional)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return RuntimeSnapshot(
+            id: SnapshotID("snapshot:\(digest)"),
+            observedAt: observedAt,
+            runs: runs,
+            resources: resources,
+            edges: edges,
+            findings: findings,
+            capabilityErrors: capabilityErrors
+        )
+    }
+}

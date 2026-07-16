@@ -1,0 +1,340 @@
+import Foundation
+import GroundControlModel
+import LocalProtocol
+import OwnershipGraph
+import Persistence
+import RuleEngine
+import RuntimeObserver
+import SystemSupport
+import XCTest
+
+@testable import AgentDaemonCore
+
+final class ScanServiceTests: XCTestCase {
+    func testDaemonDataDirectoryCanonicalizesThePrivateTmpAlias() throws {
+        let requested = URL(
+            fileURLWithPath: "/tmp/agc-daemon-path-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let paths = try AgentDaemonPaths.dataDirectory(requested)
+        defer { try? FileManager.default.removeItem(at: paths.databaseURL.deletingLastPathComponent()) }
+        XCTAssertTrue(paths.databaseURL.path.hasPrefix("/private/tmp/"))
+        XCTAssertNoThrow(try GroundControlStore(paths: paths))
+    }
+
+    func testDaemonDataDirectoryDoesNotCanonicalizeAnArbitrarySymlinkEscape() throws {
+        let suffix = UUID().uuidString
+        let outside = URL(fileURLWithPath: "/private/tmp/agc-outside-\(suffix)", isDirectory: true)
+        let link = URL(fileURLWithPath: "/private/tmp/agc-link-\(suffix)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        defer {
+            try? FileManager.default.removeItem(at: link)
+            try? FileManager.default.removeItem(at: outside)
+        }
+
+        let requested = URL(fileURLWithPath: "/tmp/\(link.lastPathComponent)", isDirectory: true)
+        let paths = try AgentDaemonPaths.dataDirectory(requested)
+        XCTAssertThrowsError(try GroundControlStore(paths: paths)) { error in
+            XCTAssertEqual(error as? PersistenceError, .untrustedStorage)
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: outside.appendingPathComponent("ground-control.sqlite3").path
+            )
+        )
+    }
+
+    func testProtocolMismatchReturnsTypedFailureWithoutScanning() async throws {
+        let harness = Harness()
+        let service = harness.service()
+        let response = await service.handle(
+            WireRequest(protocolVersion: 2, requestID: "r", body: .status)
+        )
+        XCTAssertEqual(response.failure?.code, .protocolMismatch)
+        let scanCount = await harness.scanner.callCount
+        XCTAssertEqual(scanCount, 0)
+    }
+
+    func testReadRequestsAreUnavailableBeforeFirstSuccessfulScanAndMutationsFailClosed() async throws {
+        let harness = Harness()
+        let service = harness.service()
+        let unavailable = await service.handle(
+            WireRequest(requestID: "runs", body: .listRuns)
+        )
+        XCTAssertEqual(unavailable.failure?.code, .daemonUnavailable)
+
+        let blocked = await service.handle(
+            WireRequest(requestID: "mutate", body: .dismissFinding(FindingID("finding:x")))
+        )
+        XCTAssertEqual(blocked.failure?.code, .planBlocked)
+
+        let status = await service.handle(WireRequest(requestID: "status", body: .status))
+        XCTAssertEqual(status.body, ResponseBody.status(.empty))
+    }
+
+    func testSuccessfulScanPersistsBeforePublishingAndServiceReturnsSortedReads() async throws {
+        let snapshotRun = makeRun(id: "run:b")
+        let harness = Harness(graphRuns: [snapshotRun])
+        let service = harness.service()
+        let snapshot = try await service.scanNow(reason: .manual)
+        let order = await harness.order.values
+        XCTAssertEqual(order, ["save:\(snapshot.id.rawValue)", "publish:\(snapshot.id.rawValue)"])
+
+        let response = await service.handle(WireRequest(requestID: "runs", body: .listRuns))
+        XCTAssertEqual(response.body, ResponseBody.runs([snapshotRun]))
+        let inspect = await service.handle(
+            WireRequest(requestID: "inspect", body: .inspectRun(snapshotRun.id))
+        )
+        XCTAssertEqual(inspect.body, ResponseBody.run(snapshotRun))
+    }
+
+    func testPersistenceFailurePublishesNoSnapshotEvent() async throws {
+        let harness = Harness(storeFailure: TestFailure.expected)
+        let service = harness.service()
+        do {
+            _ = try await service.scanNow(reason: .manual)
+            XCTFail("Expected persistence failure")
+        } catch {}
+        let order = await harness.order.values
+        XCTAssertEqual(order, [])
+        let response = await service.handle(WireRequest(requestID: "runs", body: .listRuns))
+        XCTAssertEqual(response.failure?.code, .daemonUnavailable)
+    }
+
+    func testOverlappingPeriodicScansCoalesceAndExplicitCleanupWaitsThenRunsFresh() async throws {
+        let scanner = GatedScanner()
+        let harness = Harness(scanner: scanner)
+        let coordinator = harness.coordinator()
+
+        let first = Task { try await coordinator.scanNow(reason: .periodic) }
+        try await waitUntil { await scanner.callCount == 1 }
+        let overlapping = Task { try await coordinator.scanNow(reason: .periodic) }
+        try await Task.sleep(for: .milliseconds(20))
+        var callCount = await scanner.callCount
+        XCTAssertEqual(callCount, 1)
+
+        let cleanup = Task { try await coordinator.scanNow(reason: .confirmation) }
+        try await Task.sleep(for: .milliseconds(20))
+        callCount = await scanner.callCount
+        XCTAssertEqual(callCount, 1)
+        await scanner.resumeNext(at: Date(timeIntervalSince1970: 10))
+        _ = try await first.value
+        _ = try await overlapping.value
+
+        try await waitUntil { await scanner.callCount == 2 }
+        await scanner.resumeNext(at: Date(timeIntervalSince1970: 20))
+        _ = try await cleanup.value
+        callCount = await scanner.callCount
+        XCTAssertEqual(callCount, 2)
+    }
+
+    func testPeriodicStopStartDoesNotLetCancelledGenerationStopReplacement() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(clock: clock)
+        let coordinator = harness.coordinator()
+        await coordinator.startPeriodicScan(interval: .seconds(2))
+        await coordinator.stopPeriodicScan()
+        await coordinator.startPeriodicScan(interval: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await harness.scanner.callCount == 1 }
+        await coordinator.stopPeriodicScan()
+    }
+
+    func testPersistenceIntegrityAndFutureSchemaReasonsAreStableAndReadOnly() async throws {
+        let integrity = Harness().service(startupFailure: PersistenceError.integrityFailed)
+        let integrityStatus = await integrity.handle(
+            WireRequest(requestID: "status", body: .status)
+        )
+        XCTAssertEqual(
+            integrityStatus.body,
+            ResponseBody.status(
+                DaemonStatus(
+                    connected: true,
+                    snapshotID: nil,
+                    observedAt: nil,
+                    readOnlyReason: "persistence_integrity_failed"
+                )
+            )
+        )
+        let schema = Harness().service(
+            startupFailure: PersistenceError.unsupportedSchema(found: 2, supported: 1)
+        )
+        let schemaStatus = await schema.handle(WireRequest(requestID: "status", body: .status))
+        XCTAssertEqual(
+            schemaStatus.body,
+            ResponseBody.status(
+                DaemonStatus(
+                    connected: true,
+                    snapshotID: nil,
+                    observedAt: nil,
+                    readOnlyReason: "persistence_schema_unsupported"
+                )
+            )
+        )
+    }
+}
+
+private enum TestFailure: Error { case expected }
+
+private final class Harness: @unchecked Sendable {
+    let scanner: any CountingScanner
+    let store: FakeStore
+    let order = OrderRecorder()
+    private let graphRuns: [AgentRun]
+    private let clock: any Clock
+
+    init(
+        scanner: (any CountingScanner)? = nil,
+        graphRuns: [AgentRun] = [],
+        storeFailure: Error? = nil,
+        clock: any Clock = TestClock(now: Date(timeIntervalSince1970: 100))
+    ) {
+        self.scanner = scanner ?? ImmediateScanner()
+        self.graphRuns = graphRuns
+        self.clock = clock
+        store = FakeStore(failure: storeFailure, order: order)
+    }
+
+    func coordinator() -> ScanCoordinator {
+        ScanCoordinator(
+            scanner: scanner,
+            graphBuilder: FakeGraphBuilder(runs: graphRuns),
+            ruleEvaluator: FakeRuleEvaluator(),
+            store: store,
+            clock: clock,
+            eventPublisher: { [order] (event: WireEvent) in
+                if case .snapshotChanged(let id) = event {
+                    await order.append("publish:\(id.rawValue)")
+                }
+            }
+        )
+    }
+
+    func service(startupFailure: Error? = nil) -> AgentDaemonService {
+        AgentDaemonService(
+            scanCoordinator: coordinator(),
+            store: store,
+            startupFailure: startupFailure
+        )
+    }
+}
+
+private protocol CountingScanner: RuntimeScanning {
+    var callCount: Int { get async }
+}
+
+private actor ImmediateScanner: CountingScanner {
+    private var calls = 0
+    var callCount: Int { calls }
+    func scan() async -> ObservationBatch {
+        calls += 1
+        return emptyBatch(at: Date(timeIntervalSince1970: TimeInterval(calls)))
+    }
+}
+
+private actor GatedScanner: CountingScanner {
+    private var calls = 0
+    private var continuations: [CheckedContinuation<ObservationBatch, Never>] = []
+    var callCount: Int { calls }
+    func scan() async -> ObservationBatch {
+        calls += 1
+        return await withCheckedContinuation { continuations.append($0) }
+    }
+    func resumeNext(at date: Date) {
+        guard !continuations.isEmpty else { return }
+        continuations.removeFirst().resume(returning: emptyBatch(at: date))
+    }
+}
+
+private struct FakeGraphBuilder: GraphBuilding {
+    let runs: [AgentRun]
+    func build(batch _: ObservationBatch, previous _: ResourceOwnershipGraph?) throws
+        -> ResourceOwnershipGraph
+    {
+        ResourceOwnershipGraph(runs: runs, resources: [], edges: [])
+    }
+}
+
+private struct FakeRuleEvaluator: RuleEvaluating {
+    func evaluate(
+        graph: ResourceOwnershipGraph,
+        previousFindings _: [Finding],
+        now _: Date
+    ) -> RuleEvaluation {
+        RuleEvaluation(
+            runStates: Dictionary(uniqueKeysWithValues: graph.runs.map { ($0.id, $0.state) }),
+            findings: []
+        )
+    }
+}
+
+private actor FakeStore: GroundControlStoring {
+    private var snapshot: RuntimeSnapshot?
+    private let failure: Error?
+    private let order: OrderRecorder
+    init(failure: Error?, order: OrderRecorder) {
+        self.failure = failure
+        self.order = order
+    }
+    func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws {
+        if let failure { throw failure }
+        self.snapshot = snapshot
+        await order.append("save:\(snapshot.id.rawValue)")
+    }
+    func latestSnapshot() async throws -> RuntimeSnapshot? { snapshot }
+    func savePlanMetadata(_: PlanEnvelope) async throws {}
+    func saveReceipt(_: ActionReceipt) async throws {}
+    func listReceipts(limit _: Int) async throws -> [ActionReceipt] { [] }
+    func applyRetention() async throws {}
+    func resetLocalData() async throws {}
+}
+
+private actor OrderRecorder {
+    private var storage: [String] = []
+    var values: [String] { storage }
+    func append(_ value: String) { storage.append(value) }
+}
+
+private func emptyBatch(at date: Date) -> ObservationBatch {
+    ObservationBatch(
+        observedAt: date,
+        processes: [],
+        ports: [],
+        services: [],
+        worktrees: [],
+        identities: [],
+        capabilityErrors: []
+    )
+}
+
+private func makeRun(id: String) -> AgentRun {
+    AgentRun(
+        id: RunID(id),
+        agentKind: .generic,
+        externalID: nil,
+        displayName: id,
+        lifecycle: .live,
+        state: .idle,
+        startedAt: nil,
+        lastObservedAt: Date(timeIntervalSince1970: 1),
+        workingDirectory: nil,
+        resourceIDs: [],
+        findingIDs: [],
+        capability: .available
+    )
+}
+
+private func waitUntil(
+    timeout: Duration = .seconds(2),
+    condition: @escaping @Sendable () async -> Bool
+) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    while clock.now < deadline {
+        if await condition() { return }
+        try await clock.sleep(for: .milliseconds(10))
+    }
+    XCTFail("Timed out waiting for condition")
+}

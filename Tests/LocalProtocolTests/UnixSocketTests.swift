@@ -1,0 +1,315 @@
+import Darwin
+import Foundation
+import GroundControlModel
+import SystemSupport
+import XCTest
+
+@testable import LocalProtocol
+
+final class UnixSocketTests: XCTestCase {
+    func testSocketDirectoryAndFileArePrivateAndCleanupRemovesOwnSocket() async throws {
+        let paths = try makePaths()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .status(.empty))
+        }
+
+        XCTAssertEqual(try mode(paths.runtimeDirectoryURL), 0o700)
+        XCTAssertEqual(try mode(paths.socketURL), 0o600)
+        XCTAssertEqual(try fileType(paths.socketURL), S_IFSOCK)
+
+        await server.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.socketURL.path))
+    }
+
+    func testServerReplacesOnlyOwnedStaleSocketAndRejectsRegularFileAndSymlink() async throws {
+        let stalePaths = try makePaths()
+        try createStaleSocket(at: stalePaths.socketURL)
+        let server = try DaemonServer(socketURL: stalePaths.socketURL)
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .subscribed)
+        }
+        await server.stop()
+
+        let filePaths = try makePaths()
+        FileManager.default.createFile(atPath: filePaths.socketURL.path, contents: Data("keep".utf8))
+        let fileServer = try DaemonServer(socketURL: filePaths.socketURL)
+        await XCTAssertThrowsErrorAsync(
+            try await fileServer.start { _ in
+                .success(requestID: "unused", body: .subscribed)
+            })
+        XCTAssertEqual(try Data(contentsOf: filePaths.socketURL), Data("keep".utf8))
+
+        let linkPaths = try makePaths()
+        let target = linkPaths.runtimeDirectoryURL.appendingPathComponent("target")
+        FileManager.default.createFile(atPath: target.path, contents: Data("keep".utf8))
+        try FileManager.default.createSymbolicLink(at: linkPaths.socketURL, withDestinationURL: target)
+        let linkServer = try DaemonServer(socketURL: linkPaths.socketURL)
+        await XCTAssertThrowsErrorAsync(
+            try await linkServer.start { _ in
+                .success(requestID: "unused", body: .subscribed)
+            })
+        XCTAssertEqual(try Data(contentsOf: target), Data("keep".utf8))
+    }
+
+    func testStalePathSwapIsRejectedWithoutUnlinkingReplacement() async throws {
+        let paths = try makePaths()
+        try createStaleSocket(at: paths.socketURL)
+        let displaced = paths.runtimeDirectoryURL.appendingPathComponent("displaced.sock")
+        let server = try DaemonServer(
+            socketURL: paths.socketURL,
+            hooks: UnixSocketHooks(beforeStaleQuarantine: { socketURL in
+                try FileManager.default.moveItem(at: socketURL, to: displaced)
+                FileManager.default.createFile(
+                    atPath: socketURL.path,
+                    contents: Data("replacement".utf8)
+                )
+            })
+        )
+        await XCTAssertThrowsErrorAsync(
+            try await server.start { _ in
+                .success(requestID: "unused", body: .subscribed)
+            })
+        XCTAssertEqual(try Data(contentsOf: paths.socketURL), Data("replacement".utf8))
+        XCTAssertEqual(try fileType(displaced), S_IFSOCK)
+    }
+
+    func testCleanupDoesNotRemoveAReplacementAtTheBoundPath() async throws {
+        let paths = try makePaths()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .subscribed)
+        }
+        let displaced = paths.runtimeDirectoryURL.appendingPathComponent("bound.sock")
+        try FileManager.default.moveItem(at: paths.socketURL, to: displaced)
+        FileManager.default.createFile(
+            atPath: paths.socketURL.path,
+            contents: Data("replacement".utf8)
+        )
+        await server.stop()
+        XCTAssertEqual(try Data(contentsOf: paths.socketURL), Data("replacement".utf8))
+        XCTAssertEqual(try fileType(displaced), S_IFSOCK)
+    }
+
+    func testSlowSubscriberIsDisconnectedWhenItsBoundedQueueFills() async throws {
+        let paths = try makePaths()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .subscribed)
+        }
+        let connection = try UnixSocketConnection.connect(to: paths.socketURL)
+        try connection.writeAll(
+            FrameCodec().encode(WireRequest(requestID: "subscribe", body: .subscribe))
+        )
+        _ = try connection.readFrame()
+        try await waitUntil { server.subscriberCount == 1 }
+
+        let largeID = SnapshotID("snapshot:" + String(repeating: "x", count: 65_536))
+        for _ in 0..<256 { await server.publish(.snapshotChanged(largeID)) }
+        try await waitUntil { server.subscriberCount == 0 }
+        connection.close()
+        await server.stop()
+    }
+
+    func testClientEventBufferOverflowFailsAndClosesTheSubscription() async throws {
+        let paths = try makePaths()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .subscribed)
+        }
+        let stream = DaemonClient(socketURL: paths.socketURL).events()
+        try await waitUntil { server.subscriberCount == 1 }
+        for index in 0..<80 {
+            await server.publish(.snapshotChanged(SnapshotID("snapshot:\(index)")))
+            try await Task.sleep(for: .milliseconds(1))
+        }
+
+        do {
+            for try await _ in stream {}
+            XCTFail("Expected bounded client buffer overflow")
+        } catch {
+            XCTAssertEqual(error as? DaemonClientError, .eventBufferOverflow)
+        }
+        try await waitUntil { server.subscriberCount == 0 }
+        await server.stop()
+    }
+
+    func testOversizedHandlerResponseReturnsExactlyOneTypedInternalFailure() async throws {
+        let paths = try makePaths()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            .success(
+                requestID: request.requestID,
+                body: .status(
+                    DaemonStatus(
+                        connected: true,
+                        snapshotID: nil,
+                        observedAt: nil,
+                        readOnlyReason: String(repeating: "x", count: 1_048_576)
+                    )
+                )
+            )
+        }
+        let response = try await rawRequest(
+            WireRequest(requestID: "oversized", body: .status),
+            socketURL: paths.socketURL
+        )
+        XCTAssertEqual(response.requestID, "oversized")
+        XCTAssertEqual(response.failure?.code, .internalError)
+        await server.stop()
+    }
+
+    func testProtocolMismatchIsRejectedBeforeDispatch() async throws {
+        let paths = try makePaths()
+        let calls = LockedCounter()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            calls.increment()
+            return .success(requestID: request.requestID, body: .subscribed)
+        }
+        defer { Task { await server.stop() } }
+
+        let response = try await rawRequest(
+            WireRequest(protocolVersion: 2, requestID: "mismatch", body: .status),
+            socketURL: paths.socketURL
+        )
+        XCTAssertEqual(response.failure?.code, .protocolMismatch)
+        XCTAssertEqual(calls.value, 0)
+    }
+
+    func testInvalidTypedRequestWithRecoverableIDReturnsInvalidInputOtherwiseCloses() async throws {
+        let paths = try makePaths()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .subscribed)
+        }
+        defer { Task { await server.stop() } }
+
+        let connection = try UnixSocketConnection.connect(to: paths.socketURL)
+        try connection.writeAll(Data("{\"protocolVersion\":1,\"requestID\":\"bad\",\"body\":{}}\n".utf8))
+        let responseFrame = try connection.readFrame()
+        let response = try FrameCodec().decode(WireResponse.self, from: responseFrame)
+        XCTAssertEqual(response.requestID, "bad")
+        XCTAssertEqual(response.failure?.code, .invalidInput)
+        connection.close()
+
+        let invalid = try UnixSocketConnection.connect(to: paths.socketURL)
+        try invalid.writeAll(Data("not-json\n".utf8))
+        XCTAssertThrowsError(try invalid.readFrame())
+        invalid.close()
+    }
+
+    func testDaemonClientCorrelatesResponseAndEventCancellationClosesConnection() async throws {
+        let paths = try makePaths()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            switch request.body {
+            case .status: .success(requestID: request.requestID, body: .status(.empty))
+            case .subscribe: .success(requestID: request.requestID, body: .subscribed)
+            default:
+                WireResponse(
+                    requestID: request.requestID,
+                    failure: WireFailure(code: .invalidInput, message: "Unsupported request", retryable: false)
+                )
+            }
+        }
+        let client = DaemonClient(socketURL: paths.socketURL)
+        let response = try await client.send(.status)
+        XCTAssertEqual(response.body, .status(.empty))
+
+        let eventTask = Task { () -> WireEvent? in
+            for try await event in client.events() { return event }
+            return nil
+        }
+        try await waitUntil { server.subscriberCount == 1 }
+        await server.publish(.snapshotChanged(SnapshotID("snapshot:one")))
+        let event = try await eventTask.value
+        XCTAssertEqual(event, .snapshotChanged(SnapshotID("snapshot:one")))
+        eventTask.cancel()
+        try await waitUntil { server.subscriberCount == 0 }
+        await server.stop()
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+    var value: Int { lock.withLock { storage } }
+    func increment() { lock.withLock { storage += 1 } }
+}
+
+private func makePaths() throws -> GroundControlPaths {
+    let root = URL(
+        fileURLWithPath: "/tmp/agc-\(UUID().uuidString.prefix(8))",
+        isDirectory: true
+    )
+    return try GroundControlPaths(
+        databaseURL: root.appendingPathComponent("db.sqlite3"),
+        runtimeDirectoryURL: root.appendingPathComponent("runtime", isDirectory: true),
+        socketURL: root.appendingPathComponent("runtime/agentd.sock"),
+        demoRegistryURL: root.appendingPathComponent("demo/registry.json")
+    )
+}
+
+private func mode(_ url: URL) throws -> mode_t {
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else { throw POSIXError(.ENOENT) }
+    return info.st_mode & 0o777
+}
+
+private func fileType(_ url: URL) throws -> mode_t {
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else { throw POSIXError(.ENOENT) }
+    return info.st_mode & S_IFMT
+}
+
+private func createStaleSocket(at url: URL) throws {
+    let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard descriptor >= 0 else { throw POSIXError(.EIO) }
+    defer { close(descriptor) }
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(url.path.utf8CString)
+    bytes.withUnsafeBufferPointer { source in
+        withUnsafeMutablePointer(to: &address.sun_path.0) { destination in
+            destination.update(from: source.baseAddress!, count: bytes.count)
+        }
+    }
+    let result = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+}
+
+private func rawRequest(_ request: WireRequest, socketURL: URL) async throws -> WireResponse {
+    let connection = try UnixSocketConnection.connect(to: socketURL)
+    defer { connection.close() }
+    try connection.writeAll(FrameCodec().encode(request))
+    return try FrameCodec().decode(WireResponse.self, from: connection.readFrame())
+}
+
+private func waitUntil(
+    timeout: Duration = .seconds(2),
+    condition: @escaping @Sendable () async -> Bool
+) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    while clock.now < deadline {
+        if await condition() { return }
+        try await clock.sleep(for: .milliseconds(10))
+    }
+    XCTFail("Timed out waiting for condition")
+}
+
+private func XCTAssertThrowsErrorAsync<T>(
+    _ expression: @autoclosure () async throws -> T,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async {
+    do {
+        _ = try await expression()
+        XCTFail("Expected error", file: file, line: line)
+    } catch {}
+}

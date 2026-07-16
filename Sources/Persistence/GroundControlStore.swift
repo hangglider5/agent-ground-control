@@ -40,6 +40,10 @@ public actor GroundControlStore: GroundControlStoring {
         try self.init(paths: GroundControlPaths.live(), clock: SystemClock())
     }
 
+    public init(paths: GroundControlPaths) throws {
+        try self.init(paths: paths, clock: SystemClock())
+    }
+
     init(
         paths: GroundControlPaths,
         clock: any Clock,

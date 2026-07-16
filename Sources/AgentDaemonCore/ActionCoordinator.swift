@@ -1,0 +1,1 @@
+struct ActionCoordinator: Sendable {}
