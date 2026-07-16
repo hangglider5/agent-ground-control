@@ -44,6 +44,56 @@ public actor GroundControlStore: GroundControlStoring {
         try self.init(paths: paths, clock: SystemClock())
     }
 
+    public static func recoverLocalData(paths: GroundControlPaths) throws {
+        try recoverLocalData(paths: paths, hooks: PersistenceHooks())
+    }
+
+    static func recoverLocalData(
+        paths: GroundControlPaths,
+        hooks: PersistenceHooks
+    ) throws {
+        let storage = try SecureSQLiteStorage(
+            databaseURL: paths.databaseURL,
+            hooks: hooks
+        )
+        let identities = try SecureSQLiteStorage.captureFileIdentities(storage.files)
+        let existing = zip(storage.files.urls, identities).compactMap { url, identity in
+            identity == nil ? nil : url
+        }
+        let quarantine = try SecureSQLiteStorage.createPrivateDirectory(
+            parent: storage.files.parentURL,
+            prefix: ".reset-quarantine"
+        )
+        var moved: [(source: URL, destination: URL)] = []
+        do {
+            for source in existing {
+                let destination = quarantine.appendingPathComponent(source.lastPathComponent)
+                try SecureSQLiteStorage.moveRegularFile(from: source, to: destination)
+                moved.append((source, destination))
+            }
+            try hooks.reset(.beforeInstallReplacement(0))
+            _ = try GroundControlStore(paths: paths)
+            try storage.scavengePrivateCopies()
+        } catch {
+            do {
+                try removeFileSet(storage.files)
+                for pair in moved.reversed() {
+                    try SecureSQLiteStorage.moveRegularFile(
+                        from: pair.destination,
+                        to: pair.source
+                    )
+                }
+                try SecureSQLiteStorage.removePrivateDirectory(
+                    quarantine,
+                    databaseName: storage.files.databaseURL.lastPathComponent
+                )
+            } catch {
+                throw PersistenceError.recoveryRequired
+            }
+            throw PersistenceError.resetFailed
+        }
+    }
+
     init(
         paths: GroundControlPaths,
         clock: any Clock,

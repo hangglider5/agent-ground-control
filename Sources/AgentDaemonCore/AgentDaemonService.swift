@@ -1,6 +1,9 @@
+import ActionPlanner
+import DemoLab
 import Foundation
 import GroundControlModel
 import LocalProtocol
+import NativeExecutor
 import OwnershipGraph
 import Persistence
 import RuleEngine
@@ -8,9 +11,12 @@ import RuntimeObserver
 import SystemSupport
 
 public final class AgentDaemonService: @unchecked Sendable {
-    private let scanCoordinator: ScanCoordinator
+    private let scanCoordinator: any DaemonScanning
     private let store: any GroundControlStoring
     private let readOnlyReason: String?
+    private let actionCoordinator: ActionCoordinator?
+    private let demoController: (any DemoControlling)?
+    private let recoveryReset: (@Sendable () throws -> Void)?
 
     public convenience init(paths: GroundControlPaths) {
         self.init(paths: paths, eventPublisher: { _ in })
@@ -22,15 +28,39 @@ public final class AgentDaemonService: @unchecked Sendable {
     ) {
         do {
             let store = try GroundControlStore(paths: paths)
+            let clock = SystemClock()
             let coordinator = ScanCoordinator(
-                scanner: RuntimeScanner(),
+                scanner: DemoRuntimeScanner(
+                    base: RuntimeScanner(),
+                    registryURL: paths.demoRegistryURL
+                ),
                 graphBuilder: GraphBuilder(),
                 ruleEvaluator: RuleEngine.default,
                 store: store,
-                clock: SystemClock(),
+                clock: clock,
                 eventPublisher: eventPublisher
             )
-            self.init(scanCoordinator: coordinator, store: store, startupFailure: nil)
+            let actions = ActionCoordinator(
+                scanner: coordinator,
+                planner: ActionPlanner(),
+                validator: ActionValidator(),
+                tokenVault: ConfirmationVault(),
+                executor: NativeExecutor(allowedLaunchdLabels: [
+                    "ai.openclaw.gateway",
+                    "io.github.hangglider5.agent-ground-control.agentd",
+                ]),
+                store: store,
+                clock: clock,
+                eventPublisher: eventPublisher
+            )
+            self.init(
+                scanCoordinator: coordinator,
+                store: store,
+                startupFailure: nil,
+                actionCoordinator: actions,
+                demoController: DemoController(paths: paths),
+                recoveryReset: nil
+            )
         } catch {
             let store = UnavailableStore()
             let coordinator = ScanCoordinator(
@@ -41,18 +71,31 @@ public final class AgentDaemonService: @unchecked Sendable {
                 clock: SystemClock(),
                 eventPublisher: eventPublisher
             )
-            self.init(scanCoordinator: coordinator, store: store, startupFailure: error)
+            self.init(
+                scanCoordinator: coordinator,
+                store: store,
+                startupFailure: error,
+                actionCoordinator: nil,
+                demoController: nil,
+                recoveryReset: { try GroundControlStore.recoverLocalData(paths: paths) }
+            )
         }
     }
 
     init(
-        scanCoordinator: ScanCoordinator,
+        scanCoordinator: any DaemonScanning,
         store: any GroundControlStoring,
-        startupFailure: Error?
+        startupFailure: Error?,
+        actionCoordinator: ActionCoordinator? = nil,
+        demoController: (any DemoControlling)? = nil,
+        recoveryReset: (@Sendable () throws -> Void)? = nil
     ) {
         self.scanCoordinator = scanCoordinator
         self.store = store
         readOnlyReason = Self.reason(for: startupFailure)
+        self.actionCoordinator = actionCoordinator
+        self.demoController = demoController
+        self.recoveryReset = recoveryReset
     }
 
     public func scanNow(reason: ScanReason) async throws -> RuntimeSnapshot {
@@ -66,6 +109,38 @@ public final class AgentDaemonService: @unchecked Sendable {
     }
 
     public func stopPeriodicScan() async { await scanCoordinator.stopPeriodicScan() }
+
+    public func latestSnapshot() async throws -> RuntimeSnapshot {
+        guard let snapshot = try await scanCoordinator.latestSnapshot() else {
+            throw Self.wireFailure(.daemonUnavailable, "No completed scan is available")
+        }
+        return snapshot
+    }
+
+    public func preview(findingID: FindingID) async throws -> PlanEnvelope {
+        guard readOnlyReason == nil, let actionCoordinator else {
+            throw Self.wireFailure(.planBlocked, "Mutation is unavailable")
+        }
+        return try await actionCoordinator.preview(findingID: findingID)
+    }
+
+    public func confirm(findingID: FindingID, token: String) async throws -> ActionReceipt {
+        guard readOnlyReason == nil, let actionCoordinator else {
+            throw Self.wireFailure(.planBlocked, "Mutation is unavailable")
+        }
+        return try await actionCoordinator.confirm(findingID: findingID, token: token)
+    }
+
+    public func dismissFinding(_ findingID: FindingID) async throws -> RuntimeSnapshot {
+        guard readOnlyReason == nil, actionCoordinator != nil else {
+            throw Self.wireFailure(.planBlocked, "Mutation is unavailable")
+        }
+        do {
+            return try await scanCoordinator.dismissFinding(findingID)
+        } catch ScanCoordinatorError.findingNotFound {
+            throw Self.wireFailure(.invalidInput, "Finding does not exist")
+        }
+    }
 
     public func handle(_ request: WireRequest) async -> WireResponse {
         guard request.protocolVersion == WireRequest.currentProtocolVersion else {
@@ -140,11 +215,83 @@ public final class AgentDaemonService: @unchecked Sendable {
                     message: "Read request failed"
                 )
             }
-        case .dismissFinding, .planCleanup, .confirmCleanup, .demo, .resetLocalData:
+        case .dismissFinding(let findingID):
+            return await mutationResponse(requestID: request.requestID) {
+                _ = try await self.dismissFinding(findingID)
+                return .findingDismissed(findingID)
+            }
+        case .planCleanup(let findingID):
+            return await mutationResponse(requestID: request.requestID) {
+                .plan(try await self.preview(findingID: findingID))
+            }
+        case .confirmCleanup(let findingID, let confirmationToken):
+            return await mutationResponse(requestID: request.requestID) {
+                .receipt(
+                    try await self.confirm(findingID: findingID, token: confirmationToken)
+                )
+            }
+        case .demo(let command):
+            return await mutationResponse(requestID: request.requestID) {
+                .demoStatus(try await self.runDemoCommand(command))
+            }
+        case .resetLocalData:
+            return await mutationResponse(requestID: request.requestID) {
+                try await self.resetLocalData()
+                return .resetAcknowledged
+            }
+        }
+    }
+
+    private func runDemoCommand(_ command: DemoCommand) async throws -> String {
+        guard readOnlyReason == nil, let demoController else {
+            throw Self.wireFailure(.planBlocked, "Demo mutation is unavailable")
+        }
+        switch command {
+        case .start:
+            let registry = try await demoController.start(.orphanBrowser)
+            _ = try await scanCoordinator.scanNow(reason: .manual)
+            return try Self.registryString(registry)
+        case .stop:
+            try await demoController.stop()
+            _ = try await scanCoordinator.scanNow(reason: .manual)
+            return "stopped"
+        case .status:
+            return try Self.registryString(try await demoController.status())
+        }
+    }
+
+    private func resetLocalData() async throws {
+        if readOnlyReason != nil {
+            guard let recoveryReset else {
+                throw Self.wireFailure(.planBlocked, "Data reset is unavailable")
+            }
+            try recoveryReset()
+            return
+        }
+        await scanCoordinator.stopPeriodicScan()
+        do {
+            try await scanCoordinator.prepareForDataReset()
+            try await store.resetLocalData()
+            await scanCoordinator.startPeriodicScan(interval: .seconds(2))
+        } catch {
+            await scanCoordinator.startPeriodicScan(interval: .seconds(2))
+            throw error
+        }
+    }
+
+    private func mutationResponse(
+        requestID: String,
+        operation: () async throws -> ResponseBody
+    ) async -> WireResponse {
+        do {
+            return .success(requestID: requestID, body: try await operation())
+        } catch let failure as WireFailure {
+            return WireResponse(requestID: requestID, failure: failure)
+        } catch {
             return failure(
-                requestID: request.requestID,
-                code: .planBlocked,
-                message: "Mutation is unavailable in read-only daemon mode"
+                requestID: requestID,
+                code: .internalError,
+                message: "Mutation failed"
             )
         }
     }
@@ -164,9 +311,29 @@ public final class AgentDaemonService: @unchecked Sendable {
         case nil: nil
         }
     }
+
+    private static func wireFailure(_ code: WireErrorCode, _ message: String) -> WireFailure {
+        WireFailure(code: code, message: message, retryable: false)
+    }
+
+    private static func registryString(_ registry: DemoRegistry) throws -> String {
+        let data = try JSONEncoder.groundControl.encode(registry)
+        guard let value = String(data: data, encoding: .utf8) else {
+            throw AgentDaemonServiceError.invalidDemoStatus
+        }
+        return value
+    }
 }
 
-public enum AgentDaemonServiceError: Error, Sendable { case readOnly }
+public enum AgentDaemonServiceError: Error, Sendable { case readOnly, invalidDemoStatus }
+
+protocol DemoControlling: Actor {
+    func start(_ scenario: DemoScenarioID) async throws -> DemoRegistry
+    func stop() async throws
+    func status() throws -> DemoRegistry
+}
+
+extension DemoController: DemoControlling {}
 
 private actor UnavailableStore: GroundControlStoring {
     func saveSnapshot(_: RuntimeSnapshot) async throws { throw AgentDaemonServiceError.readOnly }

@@ -11,6 +11,15 @@ public enum ScanReason: String, Codable, Sendable {
     case periodic, manual, preview, confirmation, postAction, adapterEvent
 }
 
+protocol DaemonScanning: Actor {
+    func scanNow(reason: ScanReason) async throws -> RuntimeSnapshot
+    func latestSnapshot() async throws -> RuntimeSnapshot?
+    func startPeriodicScan(interval: Duration)
+    func stopPeriodicScan()
+    func dismissFinding(_ findingID: FindingID) async throws -> RuntimeSnapshot
+    func prepareForDataReset() async throws
+}
+
 public actor ScanCoordinator {
     private struct InFlight {
         let id: UUID
@@ -113,6 +122,48 @@ public actor ScanCoordinator {
 
     public func latestSnapshot() async throws -> RuntimeSnapshot? { currentSnapshot }
 
+    public func dismissFinding(_ findingID: FindingID) async throws -> RuntimeSnapshot {
+        while let running = inFlight {
+            _ = try await awaitAndFinish(running)
+        }
+        let previous =
+            if let currentSnapshot {
+                currentSnapshot
+            } else {
+                try await store.latestSnapshot()
+            }
+        guard let previous,
+            previous.findings.contains(where: { $0.id == findingID })
+        else {
+            throw ScanCoordinatorError.findingNotFound
+        }
+        let findings = previous.findings.map { finding -> Finding in
+            guard finding.id == findingID else { return finding }
+            var dismissed = finding
+            dismissed.dismissed = true
+            return dismissed
+        }
+        let snapshot = try Self.canonicalSnapshot(
+            observedAt: clock.now,
+            runs: previous.runs,
+            resources: previous.resources,
+            edges: previous.edges,
+            findings: findings,
+            capabilityErrors: previous.capabilityErrors
+        )
+        try await store.saveSnapshot(snapshot)
+        currentSnapshot = snapshot
+        await eventPublisher(.snapshotChanged(snapshot.id))
+        return snapshot
+    }
+
+    public func prepareForDataReset() async throws {
+        while let running = inFlight {
+            _ = try await awaitAndFinish(running)
+        }
+        currentSnapshot = nil
+    }
+
     public func startPeriodicScan(interval: Duration = .seconds(2)) {
         guard periodicTask == nil else { return }
         let generation = UUID()
@@ -186,3 +237,7 @@ public actor ScanCoordinator {
         )
     }
 }
+
+extension ScanCoordinator: DaemonScanning {}
+
+enum ScanCoordinatorError: Error { case findingNotFound }

@@ -18,6 +18,7 @@ let package = Package(
         .library(name: "AgentDaemonCore", targets: ["AgentDaemonCore"]),
         .library(name: "AgentCtlCore", targets: ["AgentCtlCore"]),
         .executable(name: "agent-fixture", targets: ["AgentFixture"]),
+        .executable(name: "agent-browser", targets: ["AgentBrowser"]),
         .executable(name: "agentd", targets: ["AgentDaemon"]),
         .executable(name: "agentctl", targets: ["AgentCtl"]),
     ],
@@ -55,6 +56,7 @@ let package = Package(
             dependencies: ["GroundControlModel", "SystemSupport", "LocalProtocol"]
         ),
         .executableTarget(name: "AgentFixture", dependencies: ["DemoLab", "SystemSupport"]),
+        .executableTarget(name: "AgentBrowser", dependencies: ["DemoLab", "SystemSupport"]),
         .executableTarget(name: "AgentDaemon", dependencies: ["AgentDaemonCore"]),
         .executableTarget(name: "AgentCtl", dependencies: ["AgentCtlCore"]),
         .testTarget(name: "GroundControlModelTests", dependencies: ["GroundControlModel"]),
@@ -96,6 +98,14 @@ let package = Package(
         .testTarget(
             name: "AgentCtlTests",
             dependencies: ["AgentCtlCore", "GroundControlModel"]
+        ),
+        .testTarget(
+            name: "IntegrationTests",
+            dependencies: [
+                "AgentDaemonCore", "AgentCtlCore", "DemoLab", "GroundControlModel",
+                "ActionPlanner", "NativeExecutor", "Persistence", "RuntimeObserver",
+                "OwnershipGraph", "RuleEngine", "SystemSupport",
+            ]
         ),
     ],
     swiftLanguageModes: [.v6]

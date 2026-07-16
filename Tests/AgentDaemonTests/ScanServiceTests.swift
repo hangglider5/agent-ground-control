@@ -268,6 +268,47 @@ final class ScanServiceTests: XCTestCase {
             )
         )
     }
+
+    func testReadOnlyDaemonExplicitResetRecoversDiskAndKeepsReasonUntilRestart() async throws {
+        let root = URL(
+            fileURLWithPath: "/private/tmp/agc-recovery-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let paths = try GroundControlPaths(
+            databaseURL: root.appendingPathComponent("ground-control.sqlite3"),
+            runtimeDirectoryURL: root.appendingPathComponent("runtime", isDirectory: true),
+            socketURL: root.appendingPathComponent("runtime/agentd.sock"),
+            demoRegistryURL: root.appendingPathComponent("demo/registry.json")
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("corrupt database".utf8).write(to: paths.databaseURL)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: paths.databaseURL.path
+        )
+        let service = AgentDaemonService(paths: paths)
+        let before = await service.handle(WireRequest(requestID: "before", body: .status))
+        XCTAssertEqual(
+            before.body,
+            .status(
+                DaemonStatus(
+                    connected: true,
+                    snapshotID: nil,
+                    observedAt: nil,
+                    readOnlyReason: "persistence_integrity_failed"
+                )
+            )
+        )
+
+        let reset = await service.handle(WireRequest(requestID: "reset", body: .resetLocalData))
+        let after = await service.handle(WireRequest(requestID: "after", body: .status))
+        let reopened = try GroundControlStore(paths: paths)
+        let latest = try await reopened.latestSnapshot()
+
+        XCTAssertEqual(reset.body, .resetAcknowledged)
+        XCTAssertNil(latest)
+        XCTAssertEqual(after.body, before.body)
+    }
 }
 
 private enum TestFailure: Error { case expected }

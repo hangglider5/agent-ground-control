@@ -255,7 +255,7 @@ public actor DemoController {
                 registryURL: paths.demoRegistryURL,
                 port: port,
                 arguments: arguments,
-                workingDirectory: workingDirectory
+                workingDirectory: workingDirectory ?? paths.demoDirectoryURL
             ))
         launchedIdentities.insert(identity)
     }

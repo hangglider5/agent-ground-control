@@ -25,12 +25,17 @@ struct AgentFixtureMain {
             port: nil
         )
 
-        let executableURL = URL(
+        let fixtureExecutableURL = URL(
             fileURLWithPath: CommandLine.arguments[0],
             relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         ).standardizedFileURL
+        let browserExecutableURL = fixtureExecutableURL.deletingLastPathComponent()
+            .appendingPathComponent("agent-browser")
+        guard FileManager.default.isExecutableFile(atPath: browserExecutableURL.path) else {
+            throw FixtureError.invalidArguments
+        }
         let child = Process()
-        child.executableURL = executableURL
+        child.executableURL = browserExecutableURL
         child.arguments = [
             "browser",
             "--run-id",

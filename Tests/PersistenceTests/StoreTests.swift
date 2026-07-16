@@ -6,6 +6,71 @@ import XCTest
 @testable import Persistence
 
 final class StoreTests: PersistenceTestCase {
+    func testExplicitRecoveryResetReplacesUnopenableDatabaseAndRequiresNoPriorStore() async throws {
+        let paths = try makePaths()
+        try Data("not a sqlite database".utf8).write(to: paths.databaseURL)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: paths.databaseURL.path
+        )
+        XCTAssertThrowsError(try GroundControlStore(paths: paths))
+
+        try GroundControlStore.recoverLocalData(paths: paths)
+        let recovered = try GroundControlStore(paths: paths)
+        let latest = try await recovered.latestSnapshot()
+
+        XCTAssertNil(latest)
+    }
+
+    func testRecoveryResetFailureRestoresExactUncheckpointedDatabaseWALAndSHM() async throws {
+        let paths = try makePaths()
+        var store: GroundControlStore? = try GroundControlStore(
+            paths: paths,
+            clock: TestClock(now: PersistenceFixtures.now)
+        )
+        try await store?.saveSnapshot(PersistenceFixtures.snapshot())
+        let urls = try XCTUnwrap(store).persistedSQLiteURLs()
+        XCTAssertGreaterThan(try Data(contentsOf: urls[1]).count, 0)
+        let before = try artifactSnapshots(urls)
+        store = nil
+
+        XCTAssertThrowsError(
+            try GroundControlStore.recoverLocalData(
+                paths: paths,
+                hooks: PersistenceHooks(
+                    reset: { phase in
+                        if phase == .beforeInstallReplacement(0) { throw ResetFailure.expected }
+                    }
+                )
+            )
+        ) { error in
+            XCTAssertEqual(error as? PersistenceError, .resetFailed)
+        }
+
+        XCTAssertEqual(try artifactSnapshots(urls), before)
+        let reopened = try GroundControlStore(paths: paths)
+        let latest = try await reopened.latestSnapshot()
+        XCTAssertEqual(latest, PersistenceFixtures.snapshot())
+    }
+
+    func testRecoveryResetRejectsSymlinkedDatabaseWithoutTouchingTarget() throws {
+        let paths = try makePaths()
+        let target = paths.databaseURL.deletingLastPathComponent()
+            .appendingPathComponent("outside-target")
+        try Data("outside".utf8).write(to: target)
+        let before = try FileArtifactSnapshot(url: target)
+        XCTAssertEqual(symlink(target.path, paths.databaseURL.path), 0)
+
+        XCTAssertThrowsError(try GroundControlStore.recoverLocalData(paths: paths)) { error in
+            XCTAssertEqual(error as? PersistenceError, .untrustedStorage)
+        }
+
+        XCTAssertEqual(try FileArtifactSnapshot(url: target), before)
+        var info = stat()
+        XCTAssertEqual(lstat(paths.databaseURL.path, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFLNK)
+    }
+
     func testLatestSnapshotRoundTripsCanonicalJSON() async throws {
         let paths = try makePaths()
         let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))

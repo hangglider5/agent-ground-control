@@ -16,6 +16,10 @@ public enum Renderer {
             : try renderHuman(command: command, body: body)
     }
 
+    public static func canonicalPlanData(from response: WireResponse) throws -> Data {
+        try response.canonicalPlanData()
+    }
+
     private static func renderJSON(command: AgentCtlCommand, body: ResponseBody) throws -> String {
         let data: Data
         switch (command, body) {
@@ -39,6 +43,20 @@ public enum Renderer {
                 data: values.sorted {
                     ($0.createdAt, $0.id.rawValue) > ($1.createdAt, $1.id.rawValue)
                 }
+            )
+        case (.cleanupDryRun, .plan(let envelope)):
+            data = try encodeEnvelope(command: "cleanup.dry-run", data: envelope)
+        case (.cleanupConfirm, .receipt(let receipt)):
+            data = try encodeEnvelope(command: "cleanup.confirm", data: receipt)
+        case (.demo(let command, _), .demoStatus(let status)):
+            data = try encodeEnvelope(
+                command: "demo.\(command.rawValue)",
+                data: DemoStatusOutput(status: status)
+            )
+        case (.dataReset, .resetAcknowledged):
+            data = try encodeEnvelope(
+                command: "data.reset",
+                data: ResetOutput(reset: true)
             )
         default: throw RendererError.unexpectedResponse
         }
@@ -74,6 +92,33 @@ public enum Renderer {
             return receipts.sorted {
                 ($0.createdAt, $0.id.rawValue) > ($1.createdAt, $1.id.rawValue)
             }.map { "\($0.id.rawValue)\t\($0.outcome.rawValue)" }.joined(separator: "\n")
+        case (.cleanupDryRun(let findingID, _), .plan(let envelope)):
+            var lines = [
+                "plan\t\(envelope.plan.id.rawValue)",
+                "expires\t\(envelope.plan.expiresAt.timeIntervalSince1970)",
+                "blockers\t\(envelope.plan.blockers.map { $0.code.rawValue }.joined(separator: ","))",
+                "resources\t\(envelope.plan.affectedResourceIDs.map(\.rawValue).joined(separator: ","))",
+            ]
+            lines.append(
+                contentsOf: envelope.plan.operations.enumerated().map { index, operation in
+                    "operation.\(index + 1)\t\(describe(operation))"
+                })
+            if let token = envelope.confirmationToken {
+                lines.append(
+                    "confirm\tagentctl cleanup \(findingID.rawValue) --confirm \(token)"
+                )
+            }
+            return lines.joined(separator: "\n")
+        case (.cleanupConfirm, .receipt(let receipt)):
+            return [
+                "receipt\t\(receipt.id.rawValue)",
+                "plan\t\(receipt.planID.rawValue)",
+                "outcome\t\(receipt.outcome.rawValue)",
+            ].joined(separator: "\n")
+        case (.demo, .demoStatus(let status)):
+            return sanitize(status)
+        case (.dataReset, .resetAcknowledged):
+            return "reset\tacknowledged"
         default: throw RendererError.unexpectedResponse
         }
     }
@@ -93,6 +138,32 @@ public enum Renderer {
             CharacterSet.controlCharacters.contains(scalar) ? " " : String(scalar)
         }.joined()
     }
+
+    private static func describe(_ operation: PlannedOperation) -> String {
+        switch operation {
+        case .agentControl(let agent, let action, let profile, let identity):
+            return [
+                "agent", agent.rawValue, action, profile ?? "default", "pid=\(identity.pid)",
+            ].joined(separator: ":")
+        case .launchctl(let label, let action):
+            return "launchctl:\(action):\(sanitize(label))"
+        case .terminate(let identity):
+            return "sigterm:pid=\(identity.pid)"
+        }
+    }
+}
+
+public extension WireResponse {
+    func canonicalPlanData() throws -> Data {
+        guard failure == nil, case .plan(let envelope)? = body else {
+            throw RendererError.unexpectedResponse
+        }
+        do {
+            return try JSONEncoder.groundControl.encode(envelope.plan)
+        } catch {
+            throw RendererError.encodingFailed
+        }
+    }
 }
 
 private struct Envelope<T: Encodable>: Encodable {
@@ -100,3 +171,6 @@ private struct Envelope<T: Encodable>: Encodable {
     let command: String
     let data: T
 }
+
+private struct DemoStatusOutput: Encodable { let status: String }
+private struct ResetOutput: Encodable { let reset: Bool }

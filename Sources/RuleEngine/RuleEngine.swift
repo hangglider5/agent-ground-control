@@ -30,6 +30,13 @@ public struct RuleEngine: RuleEvaluating, Sendable {
     private struct PreviousFindingState {
         let firstObservedAt: Date
         let dismissed: Bool
+        let materialEvidence: Set<[EvidenceMaterial]>
+    }
+
+    private struct EvidenceMaterial: Hashable {
+        let source: String
+        let key: String
+        let confidence: ConfidenceTier
     }
 
     public static let `default` = RuleEngine(rules: [
@@ -55,7 +62,8 @@ public struct RuleEngine: RuleEvaluating, Sendable {
         let previousByID = Dictionary(grouping: previousFindings, by: \.id).mapValues {
             PreviousFindingState(
                 firstObservedAt: $0.map(\.firstObservedAt).min() ?? now,
-                dismissed: $0.allSatisfy(\.dismissed)
+                dismissed: $0.allSatisfy(\.dismissed),
+                materialEvidence: Set($0.map { Self.materialEvidence($0.evidence) })
             )
         }
         let current = rules.flatMap { $0.evaluate(graph: graph, now: now) }
@@ -73,6 +81,7 @@ public struct RuleEngine: RuleEvaluating, Sendable {
                 firstObservedAt: previous.firstObservedAt,
                 lastObservedAt: now,
                 dismissed: previous.dismissed
+                    && previous.materialEvidence == [Self.materialEvidence(finding.evidence)]
             )
         }
         let runStates = resolveRunStates(graph: graph)
@@ -85,6 +94,22 @@ public struct RuleEngine: RuleEvaluating, Sendable {
             runStates: runStates,
             findings: findings
         )
+    }
+
+    private static func materialEvidence(_ evidence: [EvidenceReference]) -> [EvidenceMaterial] {
+        Array(
+            Set(
+                evidence.map {
+                    EvidenceMaterial(
+                        source: $0.source,
+                        key: $0.key,
+                        confidence: $0.confidence
+                    )
+                })
+        ).sorted {
+            ($0.source, $0.key, $0.confidence.rawValue)
+                < ($1.source, $1.key, $1.confidence.rawValue)
+        }
     }
 
     private func reconcileCleanupActionability(

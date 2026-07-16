@@ -209,6 +209,30 @@ final class FindingRuleTests: XCTestCase {
         XCTAssertTrue(replay.dismissed)
     }
 
+    func testStableFindingIDDoesNotPreserveDismissalWhenMaterialEvidenceChanges() throws {
+        let oldEngine = RuleEngine(rules: [FixedEvidenceRule(key: "process:old")])
+        let old = try XCTUnwrap(
+            oldEngine.evaluate(
+                graph: ResourceOwnershipGraph(runs: [], resources: [], edges: []),
+                previousFindings: [],
+                now: RuleTestFixtures.now
+            ).findings.first
+        )
+        var dismissed = old
+        dismissed.dismissed = true
+
+        let changed = try XCTUnwrap(
+            RuleEngine(rules: [FixedEvidenceRule(key: "process:new")]).evaluate(
+                graph: ResourceOwnershipGraph(runs: [], resources: [], edges: []),
+                previousFindings: [dismissed],
+                now: RuleTestFixtures.now.addingTimeInterval(30)
+            ).findings.first
+        )
+
+        XCTAssertEqual(changed.id, old.id)
+        XCTAssertFalse(changed.dismissed)
+    }
+
     func testMaterialResourceChangeCreatesNewUndismissedFinding() throws {
         let oldGraph = RuleTestFixtures.singleProcessGraph(
             lifecycle: .ended,
@@ -459,6 +483,36 @@ final class FindingRuleTests: XCTestCase {
         )
         XCTAssertEqual(allDismissed.findings.first?.firstObservedAt, earliest)
         XCTAssertEqual(allDismissed.findings.first?.dismissed, true)
+    }
+}
+
+private struct FixedEvidenceRule: FindingRule {
+    let version = "fixed-evidence/v1"
+    let key: String
+
+    func evaluate(graph _: ResourceOwnershipGraph, now: Date) -> [Finding] {
+        [
+            Finding(
+                id: FindingID("finding:fixed"),
+                kind: .orphanBrowser,
+                severity: .warning,
+                actionability: .informational,
+                runIDs: [],
+                resourceIDs: [],
+                ruleVersion: version,
+                evidence: [
+                    EvidenceReference(
+                        source: "fixture",
+                        key: key,
+                        confidence: .verified,
+                        observedAt: now
+                    )
+                ],
+                firstObservedAt: now,
+                lastObservedAt: now,
+                dismissed: false
+            )
+        ]
     }
 }
 
