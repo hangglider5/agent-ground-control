@@ -8,6 +8,32 @@ import XCTest
 @testable import NativeExecutor
 
 final class ExecutorTests: XCTestCase {
+    func testProductionExecutorsUseSafePublicConstructionAndRejectWrongOperationKinds() async {
+        let signal = await SignalExecutor().execute(
+            .launchctl(
+                label: "com.example.fixture",
+                action: LaunchctlAction.bootout.rawValue
+            )
+        )
+        let launchctl = await LaunchctlExecutor(
+            allowedLabels: ["com.example.fixture"]
+        ).execute(.terminate(identity: ExecutorFixtures.identity))
+        let agent = await AgentControlExecutor().execute(
+            .launchctl(
+                label: "com.example.fixture",
+                action: LaunchctlAction.bootout.rawValue
+            )
+        )
+        let native = await NativeExecutor(
+            allowedLaunchdLabels: ["com.example.fixture"]
+        ).execute(.launchctl(label: "../fixture", action: LaunchctlAction.bootout.rawValue))
+
+        for result in [signal, launchctl, agent, native] {
+            XCTAssertFalse(result.succeeded)
+            XCTAssertEqual(result.errorCode, NativeExecutionErrorCode.notAllowListed.rawValue)
+        }
+    }
+
     func testOpenClawControlUsesDiscoveredExecutableAndArgvOnly() async {
         let runner = RecordingCommandRunner()
         let executor = makeAgentExecutor(runner: runner)

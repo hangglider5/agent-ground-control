@@ -106,8 +106,8 @@ public struct SignalExecutor: OperationExecuting, Sendable {
     private let signalSender: any SignalSending
     private let uid: UInt32
 
-    public init(reader: any ProcessIdentityReading = SystemProcessIdentityReader()) {
-        self.reader = reader
+    public init() {
+        reader = SystemProcessIdentityReader()
         signalSender = DarwinSignalSender()
         uid = getuid()
     }

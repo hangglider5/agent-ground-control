@@ -9,12 +9,9 @@ public struct LaunchctlExecutor: OperationExecuting, Sendable {
     private let runner: any CommandRunning
     private let uid: UInt32
 
-    public init(
-        allowedLabels: Set<String>,
-        runner: any CommandRunning = CommandRunner()
-    ) {
+    public init(allowedLabels: Set<String>) {
         self.allowedLabels = allowedLabels
-        self.runner = runner
+        runner = CommandRunner()
         uid = getuid()
     }
 

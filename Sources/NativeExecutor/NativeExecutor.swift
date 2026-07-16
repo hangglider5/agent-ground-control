@@ -17,7 +17,13 @@ public struct NativeExecutor: OperationExecuting, Sendable {
     private let launchctlExecutor: any OperationExecuting
     private let signalExecutor: any OperationExecuting
 
-    public init(
+    public init(allowedLaunchdLabels: Set<String>) {
+        agentControlExecutor = AgentControlExecutor()
+        launchctlExecutor = LaunchctlExecutor(allowedLabels: allowedLaunchdLabels)
+        signalExecutor = SignalExecutor()
+    }
+
+    init(
         agentControlExecutor: any OperationExecuting,
         launchctlExecutor: any OperationExecuting,
         signalExecutor: any OperationExecuting
