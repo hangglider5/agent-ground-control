@@ -105,12 +105,14 @@ package struct OpenClawAdapter: AgentAdapter {
     private let currentUID: uid_t
     private let executableTrust: any ExecutableTrustChecking
     private let runtimeRevalidator: any HermesRuntimeRevalidating
+    private let runtimeValidationGate: RuntimeValidationDeadlineGate
 
     package init() {
         runner = ProcessGroupCommandRunner()
         currentUID = getuid()
         executableTrust = POSIXDirectExecutableTrust()
         runtimeRevalidator = DarwinHermesRuntimeRevalidator()
+        runtimeValidationGate = RuntimeValidationDeadlineGate()
     }
 
     init(
@@ -123,6 +125,7 @@ package struct OpenClawAdapter: AgentAdapter {
         self.currentUID = currentUID
         self.executableTrust = executableTrust
         self.runtimeRevalidator = runtimeRevalidator
+        runtimeValidationGate = RuntimeValidationDeadlineGate()
     }
 
     package func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
@@ -137,14 +140,7 @@ package struct OpenClawAdapter: AgentAdapter {
         guard !deadline.isExpired,
             executableTrust.revalidate(candidate.executable),
             !deadline.isExpired,
-            let runtimeValid = await awaitBeforeDeadline(
-                deadline,
-                operation: {
-                    await runtimeRevalidator.validate(
-                        identity: candidate.process.identity,
-                        port: candidate.port
-                    )
-                }),
+            let runtimeValid = await validateRuntime(candidate, deadline: deadline),
             runtimeValid
         else {
             if deadline.isExpired || Task.isCancelled { return timedOut() }
@@ -191,14 +187,7 @@ package struct OpenClawAdapter: AgentAdapter {
         guard !deadline.isExpired,
             executableTrust.revalidate(candidate.executable),
             !deadline.isExpired,
-            let runtimeStillValid = await awaitBeforeDeadline(
-                deadline,
-                operation: {
-                    await runtimeRevalidator.validate(
-                        identity: candidate.process.identity,
-                        port: candidate.port
-                    )
-                }),
+            let runtimeStillValid = await validateRuntime(candidate, deadline: deadline),
             runtimeStillValid
         else {
             if deadline.isExpired || Task.isCancelled { return timedOut() }
@@ -261,6 +250,25 @@ package struct OpenClawAdapter: AgentAdapter {
     }
 
     private struct ReducedStatus: Sendable { let version: String? }
+
+    private func validateRuntime(
+        _ candidate: Candidate,
+        deadline: AdapterProbeDeadline
+    ) async -> Bool? {
+        await runtimeValidationGate.perform(before: deadline) {
+            if let bounded = runtimeRevalidator as? any DeadlineAwareHermesRuntimeRevalidating {
+                return await bounded.validate(
+                    identity: candidate.process.identity,
+                    port: candidate.port,
+                    deadline: deadline
+                )
+            }
+            return await runtimeRevalidator.validate(
+                identity: candidate.process.identity,
+                port: candidate.port
+            )
+        }
+    }
 
     private func candidate(in batch: ObservationBatch, deadline: AdapterProbeDeadline) -> Candidate? {
         guard !deadline.isExpired, batch.processes.count <= 1_024 else { return nil }

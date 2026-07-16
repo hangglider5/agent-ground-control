@@ -35,31 +35,63 @@ package struct AdapterProbeDeadline: Sendable {
     }
 }
 
-private enum DeadlineAwaitOutcome<Value: Sendable>: Sendable {
-    case value(Value)
-    case expired
+private final class DeadlineResolution: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool?, Never>?
+
+    init(_ continuation: CheckedContinuation<Bool?, Never>) {
+        self.continuation = continuation
+    }
+
+    func resolve(_ value: Bool?) {
+        let pending = lock.withLock { () -> CheckedContinuation<Bool?, Never>? in
+            guard let continuation else { return nil }
+            self.continuation = nil
+            return continuation
+        }
+        pending?.resume(returning: value)
+    }
 }
 
-func awaitBeforeDeadline<Value: Sendable>(
-    _ deadline: AdapterProbeDeadline,
-    operation: @escaping @Sendable () async -> Value
-) async -> Value? {
-    guard let remaining = deadline.remaining(), !Task.isCancelled else { return nil }
-    return await withTaskGroup(of: DeadlineAwaitOutcome<Value>.self) { group in
-        group.addTask { .value(await operation()) }
-        group.addTask {
-            do {
-                try await Task.sleep(for: remaining)
-                return .expired
-            } catch {
-                return .expired
+final class RuntimeValidationDeadlineGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var activeGeneration: UInt64?
+
+    func perform(
+        before deadline: AdapterProbeDeadline,
+        operation: @escaping @Sendable () async -> Bool
+    ) async -> Bool? {
+        guard !deadline.isExpired, !Task.isCancelled, let token = begin() else { return nil }
+        return await withCheckedContinuation { continuation in
+            let resolution = DeadlineResolution(continuation)
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: DispatchTime(uptimeNanoseconds: deadline.uptimeNanoseconds)
+            ) {
+                resolution.resolve(nil)
+            }
+            Task.detached {
+                let value = await operation()
+                self.finish(token)
+                resolution.resolve(deadline.isExpired ? nil : value)
             }
         }
-        let first = await group.next() ?? .expired
-        group.cancelAll()
-        guard !deadline.isExpired, !Task.isCancelled else { return nil }
-        if case .value(let value) = first { return value }
-        return nil
+    }
+
+    private func begin() -> UInt64? {
+        lock.withLock {
+            guard activeGeneration == nil else { return nil }
+            generation &+= 1
+            activeGeneration = generation
+            return generation
+        }
+    }
+
+    private func finish(_ token: UInt64) {
+        lock.withLock {
+            guard activeGeneration == token else { return }
+            activeGeneration = nil
+        }
     }
 }
 

@@ -7,6 +7,27 @@ import XCTest
 @testable import AgentAdapters
 
 final class HermesAdapterTests: XCTestCase {
+    func testTargetedDarwinProcessReaderReadsExactPIDAndRejectsExpiredDeadline() throws {
+        let reader = DarwinTargetedProcessIdentityReader()
+
+        let identity = try XCTUnwrap(
+            reader.readIdentity(
+                pid: getpid(),
+                deadline: AdapterProbeDeadline(after: .milliseconds(500))
+            )
+        )
+
+        XCTAssertEqual(identity.pid, getpid())
+        XCTAssertEqual(identity.uid, getuid())
+        XCTAssertTrue(identity.executablePath.hasPrefix("/"))
+        XCTAssertNil(
+            reader.readIdentity(
+                pid: getpid(),
+                deadline: AdapterProbeDeadline(after: .zero)
+            )
+        )
+    }
+
     func testEndpointPolicyAcceptsOnlyLiteralLoopbackHTTPWithExplicitPort() throws {
         let policy = LoopbackHTTPClient.EndpointPolicy()
         XCTAssertNoThrow(try policy.validate(URL(string: "http://127.0.0.1:8642/health")!))
@@ -340,6 +361,54 @@ final class HermesAdapterTests: XCTestCase {
         let requestCount = await http.requestCount
         XCTAssertEqual(requestCount, 0)
     }
+
+    func testBlockingRuntimeValidationHonorsDeadlineWithoutAccumulatingOrConnectingLate() async throws {
+        let http = RecordingHermesHTTP(
+            result: .success(
+                Data(#"{"status":"ok","platform":"hermes-agent","version":"1"}"#.utf8)
+            )
+        )
+        let revalidator = BlockingHermesRevalidator(delayMicroseconds: 800_000)
+        let adapter = HermesAdapter(
+            http: http,
+            currentUID: 501,
+            executableTrust: AlwaysTrustedHermesExecutable(),
+            revalidator: revalidator
+        )
+        let coordinator = try AdapterCoordinator(
+            validatingAdapters: [adapter],
+            deadline: .milliseconds(450)
+        )
+        let clock = ContinuousClock()
+        let firstStarted = clock.now
+
+        let first = await coordinator.probeAll(context: .hermes)
+
+        XCTAssertLessThanOrEqual(firstStarted.duration(to: clock.now), .milliseconds(500))
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(first.first?.identities, [])
+        let secondStarted = clock.now
+
+        let second = await coordinator.probeAll(context: .hermes)
+
+        XCTAssertLessThanOrEqual(secondStarted.duration(to: clock.now), .milliseconds(100))
+        XCTAssertEqual(second.count, 1)
+        XCTAssertEqual(second.first?.identities, [])
+        XCTAssertEqual(revalidator.callCount, 1)
+        try await Task.sleep(for: .milliseconds(450))
+        let requestCount = await http.requestCount
+        XCTAssertEqual(requestCount, 0)
+
+        let thirdStarted = clock.now
+        let third = await coordinator.probeAll(context: .hermes)
+
+        XCTAssertLessThanOrEqual(thirdStarted.duration(to: clock.now), .milliseconds(500))
+        XCTAssertEqual(third.first?.identities, [])
+        XCTAssertEqual(revalidator.callCount, 2)
+        try await Task.sleep(for: .milliseconds(400))
+        let finalRequestCount = await http.requestCount
+        XCTAssertEqual(finalRequestCount, 0)
+    }
 }
 
 private final class SequenceHermesExecutableTrust: ExecutableTrustChecking, @unchecked Sendable {
@@ -390,6 +459,22 @@ private actor DelayedSequenceHermesRevalidator: HermesRuntimeRevalidating {
         let delay = delays.isEmpty ? .zero : delays.removeFirst()
         try? await Task.sleep(for: delay)
         return values.isEmpty ? false : values.removeFirst()
+    }
+}
+
+private final class BlockingHermesRevalidator: HermesRuntimeRevalidating, @unchecked Sendable {
+    private let lock = NSLock()
+    private let delayMicroseconds: useconds_t
+    private var calls = 0
+
+    init(delayMicroseconds: useconds_t) { self.delayMicroseconds = delayMicroseconds }
+
+    var callCount: Int { lock.withLock { calls } }
+
+    func validate(identity _: ProcessIdentity, port _: PortObservation) async -> Bool {
+        lock.withLock { calls += 1 }
+        usleep(delayMicroseconds)
+        return true
     }
 }
 

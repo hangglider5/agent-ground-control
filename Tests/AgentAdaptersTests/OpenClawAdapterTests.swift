@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GroundControlModel
 import RuntimeObserver
@@ -246,6 +247,50 @@ final class OpenClawAdapterTests: XCTestCase {
         XCTAssertEqual(spawns.count, 0)
     }
 
+    func testBlockingRuntimeValidationHonorsDeadlineWithoutAccumulatingOrSpawningLate() async throws {
+        let runner = RecordingCommandRunner(stdout: Self.nestedStatus)
+        let revalidator = BlockingOpenClawRuntimeRevalidator(delayMicroseconds: 800_000)
+        let adapter = OpenClawAdapter(
+            runner: runner,
+            currentUID: 501,
+            executableTrust: AlwaysTrustedExecutable(),
+            runtimeRevalidator: revalidator
+        )
+        let coordinator = try AdapterCoordinator(
+            validatingAdapters: [adapter],
+            deadline: .milliseconds(450)
+        )
+        let clock = ContinuousClock()
+        let firstStarted = clock.now
+
+        let first = await coordinator.probeAll(context: .openClaw)
+
+        XCTAssertLessThanOrEqual(firstStarted.duration(to: clock.now), .milliseconds(500))
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(first.first?.identities, [])
+        let secondStarted = clock.now
+
+        let second = await coordinator.probeAll(context: .openClaw)
+
+        XCTAssertLessThanOrEqual(secondStarted.duration(to: clock.now), .milliseconds(100))
+        XCTAssertEqual(second.count, 1)
+        XCTAssertEqual(second.first?.identities, [])
+        XCTAssertEqual(revalidator.callCount, 1)
+        try await Task.sleep(for: .milliseconds(450))
+        let requestCount = await runner.requestCount
+        XCTAssertEqual(requestCount, 0)
+
+        let thirdStarted = clock.now
+        let third = await coordinator.probeAll(context: .openClaw)
+
+        XCTAssertLessThanOrEqual(thirdStarted.duration(to: clock.now), .milliseconds(500))
+        XCTAssertEqual(third.first?.identities, [])
+        XCTAssertEqual(revalidator.callCount, 2)
+        try await Task.sleep(for: .milliseconds(400))
+        let finalRequestCount = await runner.requestCount
+        XCTAssertEqual(finalRequestCount, 0)
+    }
+
     private static let nestedStatus =
         #"{"cli":{"version":"2026.7.16","entrypoint":"PRIVATE_PATH"},"service":{"label":"ai.openclaw.personal","loaded":true,"loadedText":"loaded","notLoadedText":"not loaded","runtime":{"status":"running","pid":42},"command":{"programArguments":["PRIVATE_TOKEN"],"environment":{"OPENCLAW_PROFILE":"personal","SECRET":"PRIVATE_TOKEN"},"sourcePath":"PRIVATE_PATH"}},"gateway":{"bindMode":"loopback","bindHost":"127.0.0.1","port":18789,"portSource":"service args","probeUrl":"ws://127.0.0.1:18789"},"port":{"port":18789,"status":"busy","listeners":[],"hints":[]},"rpc":{"ok":true},"extraServices":[],"lastError":"PRIVATE_PREVIEW","config":{"cli":{"path":"PRIVATE_PATH","exists":true,"valid":true}},"pluginVersionDrift":{"title":"PRIVATE_TITLE","model":"PRIVATE_MODEL"}}"#
 }
@@ -262,6 +307,22 @@ private struct DelayedOpenClawRuntimeRevalidator: HermesRuntimeRevalidating {
     let delay: Duration
     func validate(identity _: ProcessIdentity, port _: PortObservation) async -> Bool {
         try? await Task.sleep(for: delay)
+        return true
+    }
+}
+
+private final class BlockingOpenClawRuntimeRevalidator: HermesRuntimeRevalidating, @unchecked Sendable {
+    private let lock = NSLock()
+    private let delayMicroseconds: useconds_t
+    private var calls = 0
+
+    init(delayMicroseconds: useconds_t) { self.delayMicroseconds = delayMicroseconds }
+
+    var callCount: Int { lock.withLock { calls } }
+
+    func validate(identity _: ProcessIdentity, port _: PortObservation) async -> Bool {
+        lock.withLock { calls += 1 }
+        usleep(delayMicroseconds)
         return true
     }
 }

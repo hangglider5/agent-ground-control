@@ -15,10 +15,51 @@ protocol DeadlineAwareHermesRuntimeRevalidating: HermesRuntimeRevalidating {
     ) async -> Bool
 }
 
-struct DarwinHermesRuntimeRevalidator: HermesRuntimeRevalidating {
-    private let processReader: any LibProcReading
+protocol TargetedProcessIdentityReading: Sendable {
+    func readIdentity(pid: pid_t, deadline: AdapterProbeDeadline) -> ProcessIdentity?
+}
 
-    init(processReader: any LibProcReading = DarwinLibProcReader()) {
+struct DarwinTargetedProcessIdentityReader: TargetedProcessIdentityReading {
+    func readIdentity(pid: pid_t, deadline: AdapterProbeDeadline) -> ProcessIdentity? {
+        guard pid > 0, !deadline.isExpired else { return nil }
+        var bsdInfo = proc_bsdinfo()
+        let bytesRead = proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            &bsdInfo,
+            Int32(MemoryLayout<proc_bsdinfo>.size)
+        )
+        guard bytesRead == MemoryLayout<proc_bsdinfo>.size,
+            bsdInfo.pbi_pid == pid,
+            !deadline.isExpired
+        else { return nil }
+
+        var executableBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let pathLength = executableBuffer.withUnsafeMutableBytes { buffer in
+            proc_pidpath(pid, buffer.baseAddress, UInt32(buffer.count))
+        }
+        guard pathLength > 0, !deadline.isExpired else { return nil }
+        let executablePath = String(
+            decoding: executableBuffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) },
+            as: UTF8.self
+        )
+        return ProcessIdentity(
+            uid: bsdInfo.pbi_uid,
+            pid: Int32(bsdInfo.pbi_pid),
+            startedAt: Date(
+                timeIntervalSince1970: TimeInterval(bsdInfo.pbi_start_tvsec)
+                    + TimeInterval(bsdInfo.pbi_start_tvusec) / 1_000_000
+            ),
+            executablePath: executablePath
+        )
+    }
+}
+
+struct DarwinHermesRuntimeRevalidator: HermesRuntimeRevalidating {
+    private let processReader: any TargetedProcessIdentityReading
+
+    init(processReader: any TargetedProcessIdentityReading = DarwinTargetedProcessIdentityReader()) {
         self.processReader = processReader
     }
 
@@ -36,8 +77,7 @@ struct DarwinHermesRuntimeRevalidator: HermesRuntimeRevalidating {
         deadline: AdapterProbeDeadline
     ) async -> Bool {
         guard !deadline.isExpired else { return false }
-        guard let record = try? processReader.readAll().first(where: { $0.identity.pid == identity.pid }),
-            record.identity == identity,
+        guard processReader.readIdentity(pid: identity.pid, deadline: deadline) == identity,
             !deadline.isExpired
         else { return false }
         return port.transport == "tcp"
@@ -122,12 +162,14 @@ package struct HermesAdapter: AgentAdapter {
     private let currentUID: uid_t
     private let executableTrust: any ExecutableTrustChecking
     private let revalidator: any HermesRuntimeRevalidating
+    private let runtimeValidationGate: RuntimeValidationDeadlineGate
 
     package init() {
         http = LoopbackHTTPClient()
         currentUID = getuid()
         executableTrust = POSIXDirectExecutableTrust()
         revalidator = DarwinHermesRuntimeRevalidator()
+        runtimeValidationGate = RuntimeValidationDeadlineGate()
     }
 
     init(
@@ -140,6 +182,7 @@ package struct HermesAdapter: AgentAdapter {
         self.currentUID = currentUID
         self.executableTrust = executableTrust
         self.revalidator = revalidator
+        runtimeValidationGate = RuntimeValidationDeadlineGate()
     }
 
     package func probe(context: AdapterProbeContext) async throws -> AdapterProbeResult {
@@ -269,7 +312,7 @@ package struct HermesAdapter: AgentAdapter {
         _ candidate: Candidate,
         deadline: AdapterProbeDeadline
     ) async -> Bool? {
-        await awaitBeforeDeadline(deadline) {
+        await runtimeValidationGate.perform(before: deadline) {
             if let bounded = revalidator as? any DeadlineAwareHermesRuntimeRevalidating {
                 return await bounded.validate(
                     identity: candidate.process.identity,
