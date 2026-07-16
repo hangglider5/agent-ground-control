@@ -46,7 +46,7 @@ public struct LaunchctlExecutor: OperationExecuting, Sendable {
         }
 
         do {
-            _ = try await runner.run(
+            let result = try await runner.run(
                 CommandRequest(
                     executable: "/bin/launchctl",
                     arguments: arguments,
@@ -54,6 +54,7 @@ public struct LaunchctlExecutor: OperationExecuting, Sendable {
                     timeout: .seconds(2),
                     maximumOutputBytes: 1_024 * 1_024
                 ))
+            guard result.exitCode == 0 else { return failure(operation, .commandFailed) }
             return OperationResult(operation: operation, succeeded: true, errorCode: nil)
         } catch {
             return failure(operation, .commandFailed)

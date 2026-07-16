@@ -124,7 +124,8 @@ final class PlanningTests: XCTestCase {
                 .agentControl(
                     agent: .openClaw,
                     action: AgentControlAction.gatewayStop.rawValue,
-                    profile: "personal"
+                    profile: "personal",
+                    executableIdentity: PlannerFixtures.openClawIdentity
                 ),
                 .launchctl(
                     label: "com.example.fixture",
@@ -157,8 +158,50 @@ final class PlanningTests: XCTestCase {
         XCTAssertFalse(json.contains(try XCTUnwrap(first.confirmationToken)))
     }
 
+    func testPlanIDBindsAffectedRunClosure() async {
+        let originalSnapshot = PlannerFixtures.snapshot()
+        let replacement = PlannerFixtures.replacementOwnerSnapshot()
+        let replacementWithSameSnapshotID = RuntimeSnapshot(
+            id: originalSnapshot.id,
+            observedAt: replacement.observedAt,
+            runs: replacement.runs,
+            resources: replacement.resources,
+            edges: replacement.edges,
+            findings: replacement.findings,
+            capabilityErrors: replacement.capabilityErrors
+        )
+
+        let original = await PlannerFixtures.planner().plan(
+            findingID: PlannerFixtures.findingID,
+            snapshot: originalSnapshot
+        ).plan
+        let changed = await PlannerFixtures.planner().plan(
+            findingID: PlannerFixtures.findingID,
+            snapshot: replacementWithSameSnapshotID
+        ).plan
+
+        XCTAssertEqual(original.snapshotID, changed.snapshotID)
+        XCTAssertEqual(original.affectedResourceIDs, changed.affectedResourceIDs)
+        XCTAssertEqual(original.operations, changed.operations)
+        XCTAssertNotEqual(original.affectedRunIDs, changed.affectedRunIDs)
+        XCTAssertNotEqual(original.id, changed.id)
+    }
+
     func testPlannerNeverInventsOperationForUnsupportedResource() async throws {
         let snapshot = PlannerFixtures.worktreeOnlySnapshot()
+        let result = await PlannerFixtures.planner().plan(
+            findingID: PlannerFixtures.findingID,
+            snapshot: snapshot
+        )
+
+        XCTAssertTrue(result.plan.operations.isEmpty)
+        XCTAssertEqual(result.plan.blockers.map(\.code), [.capabilityUnavailable])
+        XCTAssertNil(result.confirmationToken)
+    }
+
+    func testOpenClawServiceWithoutObservedExecutableCannotAuthorizeControl() async {
+        let snapshot = PlannerFixtures.openClawServiceOnlySnapshot()
+
         let result = await PlannerFixtures.planner().plan(
             findingID: PlannerFixtures.findingID,
             snapshot: snapshot
@@ -186,6 +229,12 @@ enum PlannerFixtures {
         pid: 43,
         startedAt: Date(timeIntervalSince1970: 11),
         executablePath: "/usr/local/bin/node"
+    )
+    static let openClawIdentity = ProcessIdentity(
+        uid: 501,
+        pid: 44,
+        startedAt: Date(timeIntervalSince1970: 12),
+        executablePath: "/opt/homebrew/bin/openclaw"
     )
 
     static func planner(randomByte: UInt8 = 7) -> ActionPlanner {
@@ -274,6 +323,11 @@ enum PlannerFixtures {
     static func mixedOperationSnapshot() -> RuntimeSnapshot {
         let root = process(id: processID(for: rootIdentity), identity: rootIdentity, parentPID: 1)
         let child = process(id: processID(for: childIdentity), identity: childIdentity, parentPID: 42)
+        let openClawProcess = process(
+            id: processID(for: openClawIdentity),
+            identity: openClawIdentity,
+            parentPID: 1
+        )
         let genericService = ServiceResource(
             id: ResourceID("service:com.example.fixture"),
             label: "com.example.fixture",
@@ -296,22 +350,26 @@ enum PlannerFixtures {
             id: RunID("openclaw:personal"),
             kind: .openClaw,
             state: .orphaned,
-            resourceIDs: [openClawService.id],
+            resourceIDs: [openClawService.id, openClawProcess.id],
             capability: .available
         )
-        let resourceIDs = [root.id, child.id, genericService.id, openClawService.id]
+        let resourceIDs = [
+            root.id, child.id, genericService.id, openClawService.id, openClawProcess.id,
+        ]
         return RuntimeSnapshot(
             id: SnapshotID("snapshot:mixed"),
             observedAt: now,
             runs: [generic, openClaw],
             resources: [
-                .process(root), .process(child), .service(genericService), .service(openClawService),
+                .process(root), .process(child), .process(openClawProcess),
+                .service(genericService), .service(openClawService),
             ],
             edges: [
                 edge(runID: generic.id, resourceID: root.id),
                 edge(runID: generic.id, resourceID: child.id),
                 edge(runID: generic.id, resourceID: genericService.id),
                 edge(runID: openClaw.id, resourceID: openClawService.id),
+                edge(runID: openClaw.id, resourceID: openClawProcess.id),
             ],
             findings: [finding(runIDs: [generic.id, openClaw.id], resourceIDs: resourceIDs)],
             capabilityErrors: []
@@ -337,6 +395,31 @@ enum PlannerFixtures {
             resources: [.worktree(worktree)],
             edges: [edge(runID: run.id, resourceID: worktree.id)],
             findings: [finding(runIDs: [run.id], resourceIDs: [worktree.id])],
+            capabilityErrors: []
+        )
+    }
+
+    static func openClawServiceOnlySnapshot() -> RuntimeSnapshot {
+        let service = ServiceResource(
+            id: ResourceID("service:ai.openclaw.personal"),
+            label: "ai.openclaw.personal",
+            status: "running",
+            ownerPID: nil
+        )
+        let openClaw = run(
+            id: RunID("openclaw:personal"),
+            kind: .openClaw,
+            state: .orphaned,
+            resourceIDs: [service.id],
+            capability: .available
+        )
+        return RuntimeSnapshot(
+            id: SnapshotID("snapshot:openclaw-service-only"),
+            observedAt: now,
+            runs: [openClaw],
+            resources: [.service(service)],
+            edges: [edge(runID: openClaw.id, resourceID: service.id)],
+            findings: [finding(runIDs: [openClaw.id], resourceIDs: [service.id])],
             capabilityErrors: []
         )
     }

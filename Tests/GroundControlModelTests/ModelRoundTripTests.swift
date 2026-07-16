@@ -73,4 +73,27 @@ final class ModelRoundTripTests: XCTestCase {
         )
         XCTAssertNotEqual(first.stableKey, reused.stableKey)
     }
+
+    func testAgentControlWireContractBindsFullExecutableIdentity() throws {
+        let identity = ProcessIdentity(
+            uid: 501,
+            pid: 44,
+            startedAt: Date(timeIntervalSince1970: 12.25),
+            executablePath: "/opt/homebrew/bin/openclaw"
+        )
+        let operation = PlannedOperation.agentControl(
+            agent: .openClaw,
+            action: "gateway_stop",
+            profile: "personal",
+            executableIdentity: identity
+        )
+
+        let data = try JSONEncoder.groundControl.encode(operation)
+        let decoded = try JSONDecoder.groundControl.decode(PlannedOperation.self, from: data)
+        let json = String(decoding: data, as: UTF8.self)
+
+        XCTAssertEqual(decoded, operation)
+        XCTAssertTrue(json.contains("/opt/homebrew/bin/openclaw"))
+        XCTAssertTrue(json.contains("executableIdentity"))
+    }
 }

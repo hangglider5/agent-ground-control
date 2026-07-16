@@ -21,6 +21,7 @@ public struct ActionPlanner: ActionPlanning, Sendable {
     private struct PlanIdentityMaterial: Codable {
         let snapshotID: SnapshotID
         let findingID: FindingID
+        let affectedRunIDs: [RunID]
         let affectedResourceIDs: [ResourceID]
         let operations: [PlannedOperation]
         let blockers: [PlanBlocker]
@@ -37,8 +38,15 @@ public struct ActionPlanner: ActionPlanning, Sendable {
     private let vault: ConfirmationVault
     private let validator: any ActionValidating
 
-    public init(
-        clock: any Clock = SystemClock(),
+    public init() {
+        let clock = SystemClock()
+        self.clock = clock
+        vault = ConfirmationVault(clock: clock)
+        validator = ActionValidator()
+    }
+
+    init(
+        clock: any Clock,
         vault: ConfirmationVault? = nil,
         validator: any ActionValidating = ActionValidator()
     ) {
@@ -56,6 +64,7 @@ public struct ActionPlanner: ActionPlanning, Sendable {
                 snapshot: snapshot,
                 createdAt: createdAt,
                 expiresAt: expiresAt,
+                affectedRunIDs: [],
                 affectedResourceIDs: [],
                 operations: [],
                 blockers: [
@@ -69,7 +78,12 @@ public struct ActionPlanner: ActionPlanning, Sendable {
             )
         }
 
-        let affectedResourceIDs = affectedResources(for: finding, snapshot: snapshot)
+        let affectedResourceIDs = Self.affectedResources(for: finding, snapshot: snapshot)
+        let affectedRunIDs = Self.affectedRuns(
+            for: finding,
+            affectedResourceIDs: affectedResourceIDs,
+            snapshot: snapshot
+        )
         var blockers: [PlanBlocker] = []
         if finding.actionability != .eligible {
             blockers.append(
@@ -89,7 +103,7 @@ public struct ActionPlanner: ActionPlanning, Sendable {
                 ))
         }
 
-        let operations = plannedOperations(
+        let operations = Self.plannedOperations(
             finding: finding,
             affectedResourceIDs: affectedResourceIDs,
             snapshot: snapshot
@@ -111,6 +125,7 @@ public struct ActionPlanner: ActionPlanning, Sendable {
             expiresAt: expiresAt,
             operations: operations,
             blockers: normalizedBlockers,
+            affectedRunIDs: affectedRunIDs,
             affectedResourceIDs: affectedResourceIDs,
             ruleVersions: ruleVersions
         )
@@ -126,6 +141,7 @@ public struct ActionPlanner: ActionPlanning, Sendable {
         snapshot: RuntimeSnapshot,
         createdAt: Date,
         expiresAt: Date,
+        affectedRunIDs: [RunID],
         affectedResourceIDs: [ResourceID],
         operations: [PlannedOperation],
         blockers: [PlanBlocker],
@@ -139,6 +155,7 @@ public struct ActionPlanner: ActionPlanning, Sendable {
                 expiresAt: expiresAt,
                 operations: operations,
                 blockers: ActionValidator.normalized(blockers),
+                affectedRunIDs: affectedRunIDs,
                 affectedResourceIDs: affectedResourceIDs,
                 ruleVersions: ruleVersions
             ),
@@ -153,12 +170,14 @@ public struct ActionPlanner: ActionPlanning, Sendable {
         expiresAt: Date,
         operations: [PlannedOperation],
         blockers: [PlanBlocker],
+        affectedRunIDs: [RunID],
         affectedResourceIDs: [ResourceID],
         ruleVersions: [String]
     ) -> ActionPlan {
         let material = PlanIdentityMaterial(
             snapshotID: snapshotID,
             findingID: findingID,
+            affectedRunIDs: affectedRunIDs.sorted { $0.rawValue < $1.rawValue },
             affectedResourceIDs: affectedResourceIDs.sorted { $0.rawValue < $1.rawValue },
             operations: operations,
             blockers: blockers,
@@ -174,11 +193,12 @@ public struct ActionPlanner: ActionPlanning, Sendable {
             expiresAt: expiresAt,
             operations: operations,
             blockers: blockers,
+            affectedRunIDs: affectedRunIDs,
             affectedResourceIDs: affectedResourceIDs
         )
     }
 
-    private func affectedResources(
+    static func affectedResources(
         for finding: Finding,
         snapshot: RuntimeSnapshot
     ) -> [ResourceID] {
@@ -198,7 +218,20 @@ public struct ActionPlanner: ActionPlanning, Sendable {
         return ids.sorted { $0.rawValue < $1.rawValue }
     }
 
-    private func plannedOperations(
+    static func affectedRuns(
+        for finding: Finding,
+        affectedResourceIDs: [ResourceID],
+        snapshot: RuntimeSnapshot
+    ) -> [RunID] {
+        let resources = Set(affectedResourceIDs)
+        return Array(
+            Set(finding.runIDs).union(
+                snapshot.edges.filter { resources.contains($0.resourceID) }.map(\.runID)
+            )
+        ).sorted { $0.rawValue < $1.rawValue }
+    }
+
+    static func plannedOperations(
         finding: Finding,
         affectedResourceIDs: [ResourceID],
         snapshot: RuntimeSnapshot
@@ -247,13 +280,19 @@ public struct ActionPlanner: ActionPlanning, Sendable {
                         processDepth: processDepths[port.ownerProcessID] ?? 0
                     ))
             case .service(let service):
-                if let control = openClawControl(
-                    ownerRuns: ownerRuns,
-                    resources: resources,
-                    serviceLabel: service.label
-                ) {
-                    candidates.append(
-                        OperationCandidate(operation: control, resourceID: resourceID, processDepth: 0))
+                if ownerRuns.contains(where: { $0.agentKind == .openClaw }) {
+                    if let control = openClawControl(
+                        ownerRuns: ownerRuns,
+                        resources: resources,
+                        serviceLabel: service.label
+                    ) {
+                        candidates.append(
+                            OperationCandidate(
+                                operation: control,
+                                resourceID: resourceID,
+                                processDepth: 0
+                            ))
+                    }
                 } else {
                     candidates.append(
                         OperationCandidate(
@@ -278,7 +317,7 @@ public struct ActionPlanner: ActionPlanning, Sendable {
         }
     }
 
-    private func openClawControl(
+    private static func openClawControl(
         ownerRuns: [AgentRun],
         resources: [ResourceID: Resource],
         serviceLabel: String? = nil
@@ -288,12 +327,14 @@ public struct ActionPlanner: ActionPlanning, Sendable {
             run.agentKind == .openClaw,
             run.capability == .available
         else { return nil }
-        let hasDiscoveredExecutable = run.resourceIDs.contains { id in
-            guard case .process(let process) = resources[id] else { return false }
-            return URL(fileURLWithPath: process.identity.executablePath).lastPathComponent.lowercased()
-                == "openclaw"
+        let discoveredExecutables = run.resourceIDs.compactMap { id -> ProcessIdentity? in
+            guard case .process(let process) = resources[id],
+                URL(fileURLWithPath: process.identity.executablePath).lastPathComponent == "openclaw"
+            else { return nil }
+            return process.identity
         }
-        guard hasDiscoveredExecutable || serviceLabel != nil else { return nil }
+        guard discoveredExecutables.count == 1, let executableIdentity = discoveredExecutables.first
+        else { return nil }
         let profile: String?
         if let serviceLabel {
             profile = Self.profile(from: serviceLabel)
@@ -306,11 +347,12 @@ public struct ActionPlanner: ActionPlanning, Sendable {
         return .agentControl(
             agent: .openClaw,
             action: AgentControlAction.gatewayStop.rawValue,
-            profile: profile
+            profile: profile,
+            executableIdentity: executableIdentity
         )
     }
 
-    private func processDepths(resources: [ResourceID: Resource]) -> [ResourceID: Int] {
+    private static func processDepths(resources: [ResourceID: Resource]) -> [ResourceID: Int] {
         let processes = resources.compactMapValues { resource -> ProcessResource? in
             guard case .process(let process) = resource else { return nil }
             return process
@@ -332,7 +374,10 @@ public struct ActionPlanner: ActionPlanning, Sendable {
         return Dictionary(uniqueKeysWithValues: processes.keys.map { ($0, depth(of: $0)) })
     }
 
-    private func operationComesBefore(_ lhs: OperationCandidate, _ rhs: OperationCandidate) -> Bool {
+    private static func operationComesBefore(
+        _ lhs: OperationCandidate,
+        _ rhs: OperationCandidate
+    ) -> Bool {
         let lhsClass = operationClass(lhs.operation)
         let rhsClass = operationClass(rhs.operation)
         if lhsClass != rhsClass { return lhsClass < rhsClass }
@@ -343,7 +388,7 @@ public struct ActionPlanner: ActionPlanning, Sendable {
             < (rhs.resourceID.rawValue, operationKey(rhs.operation))
     }
 
-    private func operationClass(_ operation: PlannedOperation) -> Int {
+    private static func operationClass(_ operation: PlannedOperation) -> Int {
         switch operation {
         case .agentControl: 0
         case .launchctl: 1
@@ -351,10 +396,10 @@ public struct ActionPlanner: ActionPlanning, Sendable {
         }
     }
 
-    private func operationKey(_ operation: PlannedOperation) -> String {
+    private static func operationKey(_ operation: PlannedOperation) -> String {
         switch operation {
-        case .agentControl(let agent, let action, let profile):
-            "agent|\(agent.rawValue)|\(action)|\(profile ?? "")"
+        case .agentControl(let agent, let action, let profile, let executableIdentity):
+            "agent|\(agent.rawValue)|\(action)|\(profile ?? "")|\(executableIdentity.stableKey)"
         case .launchctl(let label, let action):
             "launchctl|\(label)|\(action)"
         case .terminate(let identity):

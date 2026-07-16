@@ -10,23 +10,22 @@ import XCTest
 final class ExecutorTests: XCTestCase {
     func testOpenClawControlUsesDiscoveredExecutableAndArgvOnly() async {
         let runner = RecordingCommandRunner()
-        let executor = AgentControlExecutor(
-            executablePath: "/opt/homebrew/bin/openclaw",
-            runner: runner
-        )
+        let executor = makeAgentExecutor(runner: runner)
 
         let stop = await executor.execute(
             .agentControl(
                 agent: .openClaw,
                 action: AgentControlAction.gatewayStop.rawValue,
-                profile: nil
+                profile: nil,
+                executableIdentity: ExecutorFixtures.openClawIdentity
             )
         )
         let restart = await executor.execute(
             .agentControl(
                 agent: .openClaw,
                 action: AgentControlAction.gatewayRestart.rawValue,
-                profile: "personal"
+                profile: "personal",
+                executableIdentity: ExecutorFixtures.openClawIdentity
             )
         )
 
@@ -49,42 +48,59 @@ final class ExecutorTests: XCTestCase {
     }
 
     func testAgentControlRejectsEveryNonAllowlistedCombinationWithoutRunningCommand() async {
-        let cases: [(String, String, PlannedOperation)] = [
+        let cases: [(String, PlannedOperation)] = [
             (
                 "executable",
-                "/bin/echo",
                 .agentControl(
                     agent: .openClaw,
                     action: AgentControlAction.gatewayStop.rawValue,
-                    profile: nil
+                    profile: nil,
+                    executableIdentity: ProcessIdentity(
+                        uid: 501,
+                        pid: 45,
+                        startedAt: Date(timeIntervalSince1970: 12),
+                        executablePath: "/bin/echo"
+                    )
                 )
             ),
             (
                 "agent",
-                "/usr/local/bin/openclaw",
-                .agentControl(agent: .codex, action: AgentControlAction.gatewayStop.rawValue, profile: nil)
+                .agentControl(
+                    agent: .codex,
+                    action: AgentControlAction.gatewayStop.rawValue,
+                    profile: nil,
+                    executableIdentity: ExecutorFixtures.openClawIdentity
+                )
             ),
             (
                 "action",
-                "/usr/local/bin/openclaw",
-                .agentControl(agent: .openClaw, action: "arbitrary", profile: nil)
+                .agentControl(
+                    agent: .openClaw,
+                    action: "arbitrary",
+                    profile: nil,
+                    executableIdentity: ExecutorFixtures.openClawIdentity
+                )
             ),
             (
                 "profile",
-                "/usr/local/bin/openclaw",
                 .agentControl(
                     agent: .openClaw,
                     action: AgentControlAction.gatewayStop.rawValue,
-                    profile: "../../other"
+                    profile: "../../other",
+                    executableIdentity: ExecutorFixtures.openClawIdentity
                 )
             ),
         ]
 
-        for (name, executable, operation) in cases {
+        for (name, operation) in cases {
             let runner = RecordingCommandRunner()
-            let result = await AgentControlExecutor(
-                executablePath: executable,
-                runner: runner
+            guard case .agentControl(_, _, _, let identity) = operation else {
+                XCTFail("fixture must be agent control")
+                continue
+            }
+            let result = await makeAgentExecutor(
+                runner: runner,
+                identity: identity
             ).execute(operation)
 
             XCTAssertFalse(result.succeeded, name)
@@ -147,6 +163,91 @@ final class ExecutorTests: XCTestCase {
         }
         let requests = await runner.requests()
         XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testAgentAndLaunchctlNonzeroExitAreFailures() async {
+        let agentRunner = RecordingCommandRunner(exitCode: 7)
+        let agent = await makeAgentExecutor(runner: agentRunner).execute(
+            .agentControl(
+                agent: .openClaw,
+                action: AgentControlAction.gatewayStop.rawValue,
+                profile: nil,
+                executableIdentity: ExecutorFixtures.openClawIdentity
+            )
+        )
+        let launchctl = await LaunchctlExecutor(
+            allowedLabels: ["com.example.fixture"],
+            runner: RecordingCommandRunner(exitCode: 9),
+            uid: 501
+        ).execute(
+            .launchctl(label: "com.example.fixture", action: LaunchctlAction.bootout.rawValue)
+        )
+
+        XCTAssertFalse(agent.succeeded)
+        XCTAssertEqual(agent.errorCode, NativeExecutionErrorCode.commandFailed.rawValue)
+        XCTAssertFalse(launchctl.succeeded)
+        XCTAssertEqual(launchctl.errorCode, NativeExecutionErrorCode.commandFailed.rawValue)
+    }
+
+    func testAgentControlRejectsCallerPathWhenBoundIdentityIsNotCurrent() async {
+        let runner = RecordingCommandRunner()
+        let claimed = ProcessIdentity(
+            uid: 501,
+            pid: 44,
+            startedAt: Date(timeIntervalSince1970: 12),
+            executablePath: "/tmp/openclaw"
+        )
+        let executor = AgentControlExecutor(
+            runner: runner,
+            reader: StubIdentityReader(identity: nil),
+            uid: claimed.uid
+        )
+
+        let result = await executor.execute(
+            .agentControl(
+                agent: .openClaw,
+                action: AgentControlAction.gatewayStop.rawValue,
+                profile: nil,
+                executableIdentity: claimed
+            )
+        )
+
+        XCTAssertFalse(result.succeeded)
+        XCTAssertEqual(result.errorCode, NativeExecutionErrorCode.processIdentityChanged.rawValue)
+        let requests = await runner.requests()
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testNativeExecutorStopsAfterNonzeroAgentCommand() async {
+        let agentRunner = RecordingCommandRunner(exitCode: 3)
+        let downstream = SerialRecordingExecutor()
+        let executor = NativeExecutor(
+            agentControlExecutor: makeAgentExecutor(runner: agentRunner),
+            launchctlExecutor: downstream,
+            signalExecutor: downstream
+        )
+
+        let results = await executor.execute(ExecutorFixtures.operations)
+
+        XCTAssertEqual(results.count, 1)
+        XCTAssertFalse(results[0].succeeded)
+        let downstreamOperations = await downstream.operations()
+        XCTAssertTrue(downstreamOperations.isEmpty)
+    }
+
+    func testSystemIdentityReaderRejectsTornBSDIdentity() async throws {
+        let syscalls = SequenceProcessIdentitySyscalls(
+            identities: [
+                .init(uid: 501, pid: 42, startSeconds: 10, startMicroseconds: 0),
+                .init(uid: 501, pid: 42, startSeconds: 20, startMicroseconds: 0),
+            ],
+            executablePath: "/usr/local/bin/openclaw"
+        )
+
+        let identity = try await SystemProcessIdentityReader(syscalls: syscalls).identity(for: 42)
+
+        XCTAssertNil(identity)
+        XCTAssertEqual(syscalls.calls(), [.bsd, .path, .bsd])
     }
 
     func testSignalExecutorRechecksFullIdentityAndSendsOnlyGracefulSignal() async {
@@ -247,26 +348,77 @@ private enum ExecutorFixtures {
         startedAt: Date(timeIntervalSince1970: 10),
         executablePath: "/usr/local/bin/node"
     )
+    static let openClawIdentity = ProcessIdentity(
+        uid: 501,
+        pid: 44,
+        startedAt: Date(timeIntervalSince1970: 12),
+        executablePath: "/opt/homebrew/bin/openclaw"
+    )
     static let operations: [PlannedOperation] = [
         .agentControl(
             agent: .openClaw,
             action: AgentControlAction.gatewayStop.rawValue,
-            profile: nil
+            profile: nil,
+            executableIdentity: openClawIdentity
         ),
         .launchctl(label: "com.example.fixture", action: LaunchctlAction.bootout.rawValue),
         .terminate(identity: identity),
     ]
 }
 
+private func makeAgentExecutor(
+    runner: any CommandRunning,
+    identity: ProcessIdentity = ExecutorFixtures.openClawIdentity
+) -> AgentControlExecutor {
+    AgentControlExecutor(
+        runner: runner,
+        reader: StubIdentityReader(identity: identity),
+        uid: identity.uid
+    )
+}
+
 private actor RecordingCommandRunner: CommandRunning {
     private var recorded: [CommandRequest] = []
+    private let exitCode: Int32
+
+    init(exitCode: Int32 = 0) {
+        self.exitCode = exitCode
+    }
 
     func run(_ request: CommandRequest) async throws -> CommandResult {
         recorded.append(request)
-        return CommandResult(exitCode: 0, stdout: Data(), stderr: Data())
+        return CommandResult(exitCode: exitCode, stdout: Data(), stderr: Data())
     }
 
     func requests() -> [CommandRequest] { recorded }
+}
+
+private final class SequenceProcessIdentitySyscalls: ProcessIdentitySystemCalling, @unchecked Sendable {
+    enum Call: Equatable { case bsd, path }
+
+    private let lock = NSLock()
+    private var identities: [ProcessBSDIdentity]
+    private let executablePath: String?
+    private var recorded: [Call] = []
+
+    init(identities: [ProcessBSDIdentity], executablePath: String?) {
+        self.identities = identities
+        self.executablePath = executablePath
+    }
+
+    func bsdIdentity(for _: Int32) throws -> ProcessBSDIdentity? {
+        lock.withLock {
+            recorded.append(.bsd)
+            return identities.isEmpty ? nil : identities.removeFirst()
+        }
+    }
+
+    func executablePath(for _: Int32) throws -> String? {
+        lock.withLock { recorded.append(.path) }
+        return executablePath
+    }
+
+    func calls() -> [Call] { lock.withLock { recorded } }
 }
 
 private extension CommandRequest {

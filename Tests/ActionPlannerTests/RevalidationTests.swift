@@ -145,6 +145,91 @@ final class RevalidationTests: XCTestCase {
             XCTAssertEqual(blockers.map(\.code), [.processIdentityChanged], name)
         }
     }
+
+    func testRevalidationRejectsSameFindingIDDowngradedFromEligible() {
+        let plan = PlannerFixtures.terminatePlan()
+        let snapshot = PlannerFixtures.snapshot(actionability: .blocked)
+
+        let blockers = ActionValidator(currentUID: PlannerFixtures.rootIdentity.uid).revalidate(
+            plan: plan,
+            against: snapshot,
+            now: PlannerFixtures.now
+        )
+
+        XCTAssertTrue(blockers.contains { $0.code == .capabilityUnavailable })
+    }
+
+    func testRevalidationRejectsExpandedAffectedClosure() {
+        let fixture = PlannerFixtures.expandedClosureSnapshot()
+
+        let blockers = ActionValidator(currentUID: PlannerFixtures.rootIdentity.uid).revalidate(
+            plan: PlannerFixtures.terminatePlan(),
+            against: fixture,
+            now: PlannerFixtures.now
+        )
+
+        XCTAssertTrue(blockers.contains { $0.code == .processIdentityChanged })
+    }
+
+    func testRevalidationChecksNewActiveSharedOwner() {
+        let snapshot = PlannerFixtures.activeSharedOwnerSnapshot()
+
+        let blockers = ActionValidator(currentUID: PlannerFixtures.rootIdentity.uid).revalidate(
+            plan: PlannerFixtures.terminatePlan(),
+            against: snapshot,
+            now: PlannerFixtures.now
+        )
+
+        XCTAssertTrue(blockers.contains { $0.code == .activeRun })
+        XCTAssertTrue(blockers.contains { $0.code == .sharedResource })
+    }
+
+    func testRevalidationRejectsChangedAffectedRunWithSameResourceAndOperation() {
+        let snapshot = PlannerFixtures.replacementOwnerSnapshot()
+
+        let blockers = ActionValidator(currentUID: PlannerFixtures.rootIdentity.uid).revalidate(
+            plan: PlannerFixtures.terminatePlan(),
+            against: snapshot,
+            now: PlannerFixtures.now
+        )
+
+        XCTAssertTrue(blockers.contains { $0.code == .processIdentityChanged })
+    }
+
+    func testRevalidationRejectsBrowserMovedWhileOldProcessRemainsAlive() {
+        let fixture = PlannerFixtures.browserPlanAndMovedSnapshot()
+
+        let blockers = ActionValidator(currentUID: PlannerFixtures.rootIdentity.uid).revalidate(
+            plan: fixture.plan,
+            against: fixture.snapshot,
+            now: PlannerFixtures.now
+        )
+
+        XCTAssertTrue(blockers.contains { $0.code == .processIdentityChanged })
+    }
+
+    func testRevalidationRejectsChangedBoundOpenClawExecutableIdentity() async throws {
+        let original = PlannerFixtures.openClawSnapshot(identity: PlannerFixtures.openClawIdentity)
+        let planned = await PlannerFixtures.planner().plan(
+            findingID: PlannerFixtures.findingID,
+            snapshot: original
+        ).plan
+        let changedIdentity = ProcessIdentity(
+            uid: PlannerFixtures.openClawIdentity.uid,
+            pid: PlannerFixtures.openClawIdentity.pid,
+            startedAt: PlannerFixtures.openClawIdentity.startedAt.addingTimeInterval(1),
+            executablePath: "/usr/local/bin/openclaw"
+        )
+        let changed = PlannerFixtures.openClawSnapshot(identity: changedIdentity)
+
+        let blockers = ActionValidator(currentUID: PlannerFixtures.rootIdentity.uid).revalidate(
+            plan: planned,
+            against: changed,
+            now: PlannerFixtures.now
+        )
+
+        XCTAssertTrue(blockers.contains { $0.code == .processIdentityChanged })
+    }
 }
 
 extension PlannerFixtures {
@@ -160,6 +245,7 @@ extension PlannerFixtures {
             expiresAt: expiresAt,
             operations: [.terminate(identity: rootIdentity)],
             blockers: [],
+            affectedRunIDs: [runID],
             affectedResourceIDs: [rootID]
         )
     }
@@ -203,6 +289,7 @@ extension PlannerFixtures {
             expiresAt: now.addingTimeInterval(30),
             operations: [.terminate(identity: oldProcess.identity)],
             blockers: [],
+            affectedRunIDs: [runID],
             affectedResourceIDs: [portID, oldProcess.id]
         )
         let snapshot = RuntimeSnapshot(
@@ -235,6 +322,7 @@ extension PlannerFixtures {
             expiresAt: now.addingTimeInterval(30),
             operations: [operation],
             blockers: [],
+            affectedRunIDs: [runID],
             affectedResourceIDs: [serviceID]
         )
         func snapshot(label: String, status: String) -> RuntimeSnapshot {
@@ -264,5 +352,147 @@ extension PlannerFixtures {
             ("label", plan, snapshot(label: "com.example.changed", status: "running")),
             ("status", plan, snapshot(label: "com.example.fixture", status: "loaded")),
         ]
+    }
+
+    static func expandedClosureSnapshot() -> RuntimeSnapshot {
+        let root = process(id: processID(for: rootIdentity), identity: rootIdentity, parentPID: 1)
+        let child = process(id: processID(for: childIdentity), identity: childIdentity, parentPID: 42)
+        let run = self.run(
+            id: runID,
+            state: .orphaned,
+            resourceIDs: [root.id, child.id],
+            capability: .available
+        )
+        return RuntimeSnapshot(
+            id: SnapshotID("snapshot:expanded"),
+            observedAt: now,
+            runs: [run],
+            resources: [.process(root), .process(child)],
+            edges: [
+                edge(runID: run.id, resourceID: root.id),
+                edge(runID: run.id, resourceID: child.id),
+            ],
+            findings: [finding(runIDs: [run.id], resourceIDs: [root.id])],
+            capabilityErrors: []
+        )
+    }
+
+    static func activeSharedOwnerSnapshot() -> RuntimeSnapshot {
+        let root = process(id: processID(for: rootIdentity), identity: rootIdentity, parentPID: 1)
+        let orphan = self.run(
+            id: runID,
+            state: .orphaned,
+            resourceIDs: [root.id],
+            capability: .available
+        )
+        let active = self.run(
+            id: otherRunID,
+            state: .active,
+            resourceIDs: [root.id],
+            capability: .available
+        )
+        return RuntimeSnapshot(
+            id: SnapshotID("snapshot:active-shared"),
+            observedAt: now,
+            runs: [orphan, active],
+            resources: [.process(root)],
+            edges: [
+                edge(runID: orphan.id, resourceID: root.id),
+                edge(runID: active.id, resourceID: root.id),
+            ],
+            findings: [finding(runIDs: [orphan.id], resourceIDs: [root.id])],
+            capabilityErrors: []
+        )
+    }
+
+    static func replacementOwnerSnapshot() -> RuntimeSnapshot {
+        let root = process(id: processID(for: rootIdentity), identity: rootIdentity, parentPID: 1)
+        let replacement = self.run(
+            id: otherRunID,
+            state: .orphaned,
+            resourceIDs: [root.id],
+            capability: .available
+        )
+        return RuntimeSnapshot(
+            id: SnapshotID("snapshot:replacement-owner"),
+            observedAt: now,
+            runs: [replacement],
+            resources: [.process(root)],
+            edges: [edge(runID: replacement.id, resourceID: root.id)],
+            findings: [finding(runIDs: [replacement.id], resourceIDs: [root.id])],
+            capabilityErrors: []
+        )
+    }
+
+    static func browserPlanAndMovedSnapshot() -> (plan: ActionPlan, snapshot: RuntimeSnapshot) {
+        let oldProcess = process(id: processID(for: rootIdentity), identity: rootIdentity, parentPID: 1)
+        let newProcess = process(id: processID(for: childIdentity), identity: childIdentity, parentPID: 1)
+        let browserID = ResourceID("browser:\(oldProcess.id.rawValue)")
+        let movedBrowser = BrowserResource(
+            id: browserID,
+            processID: newProcess.id,
+            family: "chromium",
+            externalSessionID: nil
+        )
+        let run = self.run(
+            id: runID,
+            state: .orphaned,
+            resourceIDs: [browserID, oldProcess.id, newProcess.id],
+            capability: .available
+        )
+        let plan = ActionPlan(
+            id: ActionPlanID("plan:browser"),
+            snapshotID: SnapshotID("snapshot:browser:old"),
+            findingID: findingID,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(30),
+            operations: [.terminate(identity: oldProcess.identity)],
+            blockers: [],
+            affectedRunIDs: [runID],
+            affectedResourceIDs: [browserID, oldProcess.id]
+        )
+        let snapshot = RuntimeSnapshot(
+            id: SnapshotID("snapshot:browser:moved"),
+            observedAt: now,
+            runs: [run],
+            resources: [.process(oldProcess), .process(newProcess), .browser(movedBrowser)],
+            edges: [
+                edge(runID: run.id, resourceID: browserID),
+                edge(runID: run.id, resourceID: oldProcess.id),
+                edge(runID: run.id, resourceID: newProcess.id),
+            ],
+            findings: [finding(runIDs: [run.id], resourceIDs: [browserID])],
+            capabilityErrors: []
+        )
+        return (plan, snapshot)
+    }
+
+    static func openClawSnapshot(identity: ProcessIdentity) -> RuntimeSnapshot {
+        let process = self.process(id: processID(for: identity), identity: identity, parentPID: 1)
+        let service = ServiceResource(
+            id: ResourceID("service:ai.openclaw.personal"),
+            label: "ai.openclaw.personal",
+            status: "running",
+            ownerPID: identity.pid
+        )
+        let run = self.run(
+            id: RunID("openclaw:personal"),
+            kind: .openClaw,
+            state: .orphaned,
+            resourceIDs: [process.id, service.id],
+            capability: .available
+        )
+        return RuntimeSnapshot(
+            id: SnapshotID("snapshot:openclaw"),
+            observedAt: now,
+            runs: [run],
+            resources: [.process(process), .service(service)],
+            edges: [
+                edge(runID: run.id, resourceID: process.id),
+                edge(runID: run.id, resourceID: service.id),
+            ],
+            findings: [finding(runIDs: [run.id], resourceIDs: [service.id])],
+            capabilityErrors: []
+        )
     }
 }

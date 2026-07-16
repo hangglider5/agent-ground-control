@@ -1,28 +1,56 @@
 import ActionPlanner
+import Darwin
 import Foundation
 import GroundControlModel
 import SystemSupport
 
 public struct AgentControlExecutor: OperationExecuting, Sendable {
-    private let executablePath: String
     private let runner: any CommandRunning
+    private let reader: any ProcessIdentityReading
+    private let uid: UInt32
 
-    public init(
-        executablePath: String,
-        runner: any CommandRunning = CommandRunner()
+    public init() {
+        runner = CommandRunner()
+        reader = SystemProcessIdentityReader()
+        uid = getuid()
+    }
+
+    init(
+        runner: any CommandRunning,
+        reader: any ProcessIdentityReading,
+        uid: UInt32
     ) {
-        self.executablePath = executablePath
         self.runner = runner
+        self.reader = reader
+        self.uid = uid
     }
 
     public func execute(_ operation: PlannedOperation) async -> OperationResult {
-        guard case .agentControl(let agent, let actionValue, let profile) = operation,
+        guard
+            case .agentControl(
+                let agent,
+                let actionValue,
+                let profile,
+                let executableIdentity
+            ) = operation,
             agent == .openClaw,
             let action = AgentControlAction(rawValue: actionValue),
-            Self.validExecutable(executablePath),
+            Self.validExecutable(executableIdentity.executablePath),
             profile.map(ActionValidator.validProfile) ?? true
         else {
             return failure(operation, .notAllowListed)
+        }
+        guard executableIdentity.uid == uid else {
+            return failure(operation, .processIdentityChanged)
+        }
+        let currentIdentity: ProcessIdentity?
+        do {
+            currentIdentity = try await reader.identity(for: executableIdentity.pid)
+        } catch {
+            return failure(operation, .processIdentityUnavailable)
+        }
+        guard currentIdentity == executableIdentity else {
+            return failure(operation, .processIdentityChanged)
         }
 
         let verb: String
@@ -39,14 +67,15 @@ public struct AgentControlExecutor: OperationExecuting, Sendable {
         arguments += ["gateway", verb]
 
         do {
-            _ = try await runner.run(
+            let result = try await runner.run(
                 CommandRequest(
-                    executable: executablePath,
+                    executable: executableIdentity.executablePath,
                     arguments: arguments,
                     environment: [:],
                     timeout: .seconds(2),
                     maximumOutputBytes: 1_024 * 1_024
                 ))
+            guard result.exitCode == 0 else { return failure(operation, .commandFailed) }
             return OperationResult(operation: operation, succeeded: true, errorCode: nil)
         } catch {
             return failure(operation, .commandFailed)

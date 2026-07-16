@@ -11,12 +11,23 @@ enum ProcessIdentityReaderError: Error {
     case unavailable(Int32)
 }
 
-public struct SystemProcessIdentityReader: ProcessIdentityReading, Sendable {
-    public init() {}
+struct ProcessBSDIdentity: Equatable, Sendable {
+    let uid: UInt32
+    let pid: Int32
+    let startSeconds: UInt64
+    let startMicroseconds: UInt64
+}
 
-    public func identity(for pid: Int32) async throws -> ProcessIdentity? {
+protocol ProcessIdentitySystemCalling: Sendable {
+    func bsdIdentity(for pid: Int32) throws -> ProcessBSDIdentity?
+    func executablePath(for pid: Int32) throws -> String?
+}
+
+private struct DarwinProcessIdentitySyscalls: ProcessIdentitySystemCalling {
+    func bsdIdentity(for pid: Int32) throws -> ProcessBSDIdentity? {
         var bsdInfo = proc_bsdinfo()
         let expectedSize = MemoryLayout<proc_bsdinfo>.size
+        errno = 0
         let bytesRead = withUnsafeMutablePointer(to: &bsdInfo) { pointer in
             proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, pointer, Int32(expectedSize))
         }
@@ -25,26 +36,55 @@ public struct SystemProcessIdentityReader: ProcessIdentityReading, Sendable {
             if errno == EPERM || errno == EACCES { throw ProcessIdentityReaderError.permissionDenied }
             throw ProcessIdentityReaderError.unavailable(errno)
         }
+        return ProcessBSDIdentity(
+            uid: bsdInfo.pbi_uid,
+            pid: Int32(bsdInfo.pbi_pid),
+            startSeconds: bsdInfo.pbi_start_tvsec,
+            startMicroseconds: bsdInfo.pbi_start_tvusec
+        )
+    }
 
+    func executablePath(for pid: Int32) throws -> String? {
         var executableBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        errno = 0
         let pathLength = executableBuffer.withUnsafeMutableBytes { buffer in
             proc_pidpath(pid, buffer.baseAddress, UInt32(buffer.count))
         }
         guard pathLength > 0 else {
-            if errno == ESRCH { return nil }
+            if errno == ESRCH || errno == 0 { return nil }
             if errno == EPERM || errno == EACCES { throw ProcessIdentityReaderError.permissionDenied }
             throw ProcessIdentityReaderError.unavailable(errno)
         }
-        let executablePath = String(
+        return String(
             decoding: executableBuffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) },
             as: UTF8.self
         )
+    }
+}
+
+public struct SystemProcessIdentityReader: ProcessIdentityReading, Sendable {
+    private let syscalls: any ProcessIdentitySystemCalling
+
+    public init() {
+        syscalls = DarwinProcessIdentitySyscalls()
+    }
+
+    init(syscalls: any ProcessIdentitySystemCalling) {
+        self.syscalls = syscalls
+    }
+
+    public func identity(for pid: Int32) async throws -> ProcessIdentity? {
+        guard let before = try syscalls.bsdIdentity(for: pid),
+            let executablePath = try syscalls.executablePath(for: pid),
+            let after = try syscalls.bsdIdentity(for: pid),
+            before == after
+        else { return nil }
         return ProcessIdentity(
-            uid: bsdInfo.pbi_uid,
-            pid: Int32(bsdInfo.pbi_pid),
+            uid: before.uid,
+            pid: before.pid,
             startedAt: Date(
-                timeIntervalSince1970: TimeInterval(bsdInfo.pbi_start_tvsec)
-                    + TimeInterval(bsdInfo.pbi_start_tvusec) / 1_000_000
+                timeIntervalSince1970: TimeInterval(before.startSeconds)
+                    + TimeInterval(before.startMicroseconds) / 1_000_000
             ),
             executablePath: executablePath
         )

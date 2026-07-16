@@ -86,9 +86,21 @@ public struct ActionValidator: ActionValidating, Sendable {
         let resources = resourcesByID(snapshot)
         let affectedIDs = Set(plan.affectedResourceIDs)
         let currentFinding = snapshot.findings.first { $0.id == plan.findingID }
-        let runIDs = Set(currentFinding?.runIDs ?? []).union(
-            snapshot.edges.filter { affectedIDs.contains($0.resourceID) }.map(\.runID)
-        )
+        let currentAffectedIDs =
+            currentFinding.map {
+                Set(ActionPlanner.affectedResources(for: $0, snapshot: snapshot))
+            } ?? []
+        let currentAffectedRunIDs =
+            currentFinding.map {
+                Set(
+                    ActionPlanner.affectedRuns(
+                        for: $0,
+                        affectedResourceIDs: Array(currentAffectedIDs),
+                        snapshot: snapshot
+                    ))
+            } ?? []
+        let safetyResourceIDs = affectedIDs.union(currentAffectedIDs)
+        let runIDs = Set(plan.affectedRunIDs).union(currentAffectedRunIDs)
         var blockers: [PlanBlocker] = []
 
         if isStale(snapshot, now: now) {
@@ -100,7 +112,7 @@ public struct ActionValidator: ActionValidating, Sendable {
         blockers.append(contentsOf: runStateBlockers(runIDs: runIDs, snapshot: snapshot))
 
         let relevantEdges = snapshot.edges.filter {
-            runIDs.contains($0.runID) || affectedIDs.contains($0.resourceID)
+            runIDs.contains($0.runID) || safetyResourceIDs.contains($0.resourceID)
         }
         if relevantEdges.contains(where: { $0.confidence <= .heuristic }) {
             blockers.append(
@@ -110,15 +122,27 @@ public struct ActionValidator: ActionValidating, Sendable {
                     evidence: relevantEdges.flatMap(\.evidence)
                 ))
         }
-        if affectedIDs.contains(where: { hasSharedOwnership(resourceID: $0, snapshot: snapshot) }) {
+        if safetyResourceIDs.contains(where: {
+            hasSharedOwnership(resourceID: $0, snapshot: snapshot)
+        }) {
             blockers.append(
                 blocker(.sharedResource, "An affected resource is claimed by more than one Run."))
         }
         if hasDirtyWorktree(runIDs: runIDs, resourceID: nil, snapshot: snapshot) {
             blockers.append(blocker(.dirtyWorktree, "An affected worktree has uncommitted changes."))
         }
+        let currentOperations = currentFinding.map {
+            ActionPlanner.plannedOperations(
+                finding: $0,
+                affectedResourceIDs: Array(currentAffectedIDs),
+                snapshot: snapshot
+            )
+        }
         if currentFinding == nil
-            || affectedIDs.contains(where: {
+            || currentAffectedIDs != affectedIDs
+            || currentAffectedRunIDs != Set(plan.affectedRunIDs)
+            || currentOperations != plan.operations
+            || safetyResourceIDs.contains(where: {
                 resourceIdentityChanged(resourceID: $0, resource: resources[$0], snapshot: snapshot)
             })
             || operationsChanged(
@@ -129,6 +153,13 @@ public struct ActionValidator: ActionValidating, Sendable {
         {
             blockers.append(
                 blocker(.processIdentityChanged, "A planned process, port, or service identity changed."))
+        }
+        if currentFinding?.actionability != .eligible {
+            blockers.append(
+                blocker(
+                    .capabilityUnavailable,
+                    "The refreshed Finding is no longer eligible for action."
+                ))
         }
         if hasUnavailableCapability(runIDs: runIDs, snapshot: snapshot) {
             blockers.append(
@@ -282,8 +313,18 @@ public struct ActionValidator: ActionValidating, Sendable {
                 case nil:
                     return true
                 }
-            case .agentControl(let agent, let action, let profile):
+            case .agentControl(let agent, let action, let profile, let executableIdentity):
                 guard agent == .openClaw, AgentControlAction(rawValue: action) != nil else { return true }
+                guard
+                    URL(fileURLWithPath: executableIdentity.executablePath).lastPathComponent
+                        == "openclaw",
+                    executableIdentity.uid == currentUID,
+                    resources.values.contains(where: { resource in
+                        guard case .process(let process) = resource else { return false }
+                        return process.identity == executableIdentity
+                            && ResourceIdentity.process(process.identity) == process.id
+                    })
+                else { return true }
                 return profile.map { !Self.validProfile($0) } ?? false
             }
         }

@@ -13,7 +13,12 @@ public enum PlanBlockerCode: String, Codable, Sendable {
 }
 
 public enum PlannedOperation: Codable, Equatable, Sendable {
-    case agentControl(agent: AgentKind, action: String, profile: String?)
+    case agentControl(
+        agent: AgentKind,
+        action: String,
+        profile: String?,
+        executableIdentity: ProcessIdentity
+    )
     case launchctl(label: String, action: String)
     case terminate(identity: ProcessIdentity)
 }
@@ -54,6 +59,7 @@ public struct ActionPlan: Codable, Equatable, Sendable, Identifiable {
     public let expiresAt: Date
     public let operations: [PlannedOperation]
     public let blockers: [PlanBlocker]
+    public let affectedRunIDs: [RunID]
     public let affectedResourceIDs: [ResourceID]
 
     public init(
@@ -64,6 +70,7 @@ public struct ActionPlan: Codable, Equatable, Sendable, Identifiable {
         expiresAt: Date,
         operations: [PlannedOperation],
         blockers: [PlanBlocker],
+        affectedRunIDs: [RunID],
         affectedResourceIDs: [ResourceID]
     ) {
         self.id = id
@@ -73,6 +80,7 @@ public struct ActionPlan: Codable, Equatable, Sendable, Identifiable {
         self.expiresAt = expiresAt
         self.operations = operations
         self.blockers = blockers
+        self.affectedRunIDs = affectedRunIDs.sorted { $0.rawValue < $1.rawValue }
         self.affectedResourceIDs = affectedResourceIDs.sorted { $0.rawValue < $1.rawValue }
     }
 }

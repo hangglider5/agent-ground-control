@@ -15,19 +15,17 @@ public actor ConfirmationVault {
     private let randomBytes: @Sendable () -> Data
     private var records: [Record] = []
 
-    public init(clock: any Clock = SystemClock()) {
-        self.clock = clock
-        randomBytes = {
-            var bytes = Data(repeating: 0, count: 32)
-            let status = bytes.withUnsafeMutableBytes { buffer in
-                SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
-            }
-            precondition(status == errSecSuccess, "secure random generation failed")
-            return bytes
-        }
+    public init() {
+        clock = SystemClock()
+        randomBytes = Self.secureRandomBytes
     }
 
-    public init(
+    init(clock: any Clock) {
+        self.clock = clock
+        randomBytes = Self.secureRandomBytes
+    }
+
+    init(
         clock: any Clock,
         randomBytes: @escaping @Sendable () -> Data
     ) {
@@ -74,6 +72,15 @@ public actor ConfirmationVault {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func secureRandomBytes() -> Data {
+        var bytes = Data(repeating: 0, count: 32)
+        let status = bytes.withUnsafeMutableBytes { buffer in
+            SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
+        }
+        precondition(status == errSecSuccess, "secure random generation failed")
+        return bytes
     }
 
     private static func timingSafeCompare(_ lhs: SHA256.Digest, _ rhs: SHA256.Digest) -> Bool {
