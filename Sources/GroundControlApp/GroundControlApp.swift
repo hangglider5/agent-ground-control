@@ -18,6 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.presentError(error)
         }
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        menuBarController?.stop()
+    }
 }
 
 @main

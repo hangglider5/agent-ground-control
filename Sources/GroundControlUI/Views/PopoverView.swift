@@ -171,7 +171,7 @@ public struct PopoverView: View {
 
     private var footer: some View {
         HStack {
-            Text("Updated \(ageText) ago")
+            Text(AppModel.updatedDescription(age: model.snapshotAge))
                 .font(.caption)
                 .foregroundStyle(model.isSnapshotStale ? .orange : .secondary)
             Spacer()
@@ -197,13 +197,6 @@ public struct PopoverView: View {
             return false
         }
         return "\(processCount) processes · \(serviceCount) services · \(portCount) ports"
-    }
-
-    private var ageText: String {
-        guard let age = model.snapshotAge else { return "never" }
-        if age < 1 { return "just now" }
-        if age < 60 { return "\(Int(age))s" }
-        return "\(Int(age / 60))m"
     }
 
     private func processes(for run: AgentRun) -> [ProcessResource] {

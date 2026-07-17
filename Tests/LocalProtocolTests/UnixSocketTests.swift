@@ -391,6 +391,25 @@ final class UnixSocketTests: XCTestCase {
         try await waitUntil { server.subscriberCount == 0 }
         await server.stop()
     }
+
+    func testReadyEventStreamCancellationClosesConnection() async throws {
+        let paths = try makePaths()
+        let server = try DaemonServer(socketURL: paths.socketURL)
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .subscribed)
+        }
+        let client = DaemonClient(socketURL: paths.socketURL)
+        let stream = try await client.subscribedEvents()
+        let eventTask = Task {
+            for try await _ in stream {}
+        }
+
+        try await waitUntil { server.subscriberCount == 1 }
+        eventTask.cancel()
+        _ = try await eventTask.value
+        try await waitUntil { server.subscriberCount == 0 }
+        await server.stop()
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

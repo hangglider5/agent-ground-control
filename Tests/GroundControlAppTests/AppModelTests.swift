@@ -135,7 +135,7 @@ struct AppModelTests {
             startsImmediately: false
         )
         await model.refresh()
-        model.presentedFindingID = finding.id
+        model.inspectFinding(finding)
 
         await model.dismissPresentedFinding()
 
@@ -207,6 +207,395 @@ struct AppModelTests {
         #expect(model.selectedRunID == RunID("run-2"))
         #expect(model.presentedFindingID == nil)
     }
+
+    @Test
+    func refreshRequestedDuringInflightReadRunsAgainWithLatestSnapshot() async {
+        let first = RuntimeSnapshot.fixture(
+            id: "snapshot-1",
+            runs: [.fixture(id: "run-1", displayName: "First")]
+        )
+        let second = RuntimeSnapshot.fixture(
+            id: "snapshot-2",
+            runs: [.fixture(id: "run-2", displayName: "Second")]
+        )
+        let client = ControlledRefreshClient(snapshot: first)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: first.observedAt),
+            startsImmediately: false
+        )
+
+        let initialRefresh = Task { await model.refresh() }
+        await client.waitForSnapshotRequests(1)
+        await client.replaceSnapshot(second)
+
+        await model.refresh()
+        await client.releaseFirstSnapshotRequest()
+        await initialRefresh.value
+
+        #expect(await client.snapshotRequests == 2)
+        #expect(model.snapshot?.id == second.id)
+        #expect(model.runs.map(\.id) == second.runs.map(\.id))
+    }
+
+    @Test
+    func startupWaitsForSubscriptionReadinessThenReadsSnapshotPublishedDuringHandshake() async {
+        let first = RuntimeSnapshot.fixture(
+            id: "snapshot-0",
+            runs: [.fixture(id: "run-0", displayName: "Before subscription")]
+        )
+        let second = RuntimeSnapshot.fixture(
+            id: "snapshot-1",
+            runs: [.fixture(id: "run-1", displayName: "During subscription")]
+        )
+        let client = SubscriptionReadyClient(snapshot: first)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: first.observedAt)
+        )
+
+        for _ in 0..<100 where await !client.subscriptionStarted {
+            await Task.yield()
+        }
+        #expect(await client.subscriptionStarted)
+        #expect(await client.snapshotRequests == 0)
+
+        await client.publishWithoutReplay(second)
+        await client.completeSubscription()
+
+        for _ in 0..<100 where model.snapshot?.id != second.id {
+            await Task.yield()
+        }
+        #expect(model.snapshot?.id == second.id)
+        #expect(model.runs.map(\.id) == second.runs.map(\.id))
+    }
+
+    @Test
+    func releasingModelTerminatesEventStreamWithoutExplicitStop() async {
+        let snapshot = RuntimeSnapshot.fixture(id: "lifecycle")
+        let client = LifecycleClient(snapshot: snapshot)
+        var model: AppModel? = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt)
+        )
+        weak let weakModel = model
+
+        for _ in 0..<100 where client.subscriptionCount == 0 {
+            await Task.yield()
+        }
+        #expect(client.subscriptionCount == 1)
+
+        model = nil
+        for _ in 0..<100 where weakModel != nil || client.terminationCount == 0 {
+            await Task.yield()
+        }
+
+        #expect(weakModel == nil)
+        #expect(client.terminationCount == 1)
+    }
+
+    @Test
+    func stopIsIdempotentAndTerminatesActiveEventStreamOnce() async {
+        let snapshot = RuntimeSnapshot.fixture(id: "stopped")
+        let client = LifecycleClient(snapshot: snapshot)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt)
+        )
+
+        for _ in 0..<100 where client.subscriptionCount == 0 {
+            await Task.yield()
+        }
+        model.stop()
+        model.stop()
+        for _ in 0..<100 where client.terminationCount == 0 {
+            await Task.yield()
+        }
+
+        #expect(client.subscriptionCount == 1)
+        #expect(client.terminationCount == 1)
+    }
+
+    @Test
+    func findingForCurrentRunAtomicallyLeavesAllFindingsForRunRoute() async {
+        let run = AgentRun.fixture(id: "run-1", displayName: "Run 1")
+        let finding = Finding.fixture(id: "finding-1", runIDs: [run.id])
+        let snapshot = RuntimeSnapshot.fixture(runs: [run], findings: [finding])
+        let model = AppModel(
+            client: FakeDaemonClient(snapshot: snapshot),
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.navigate(to: .run(run.id))
+        model.navigate(to: .findings)
+
+        model.inspectFinding(finding)
+
+        #expect(model.inspectorRoute == .run(run.id))
+        #expect(model.presentedFindingID == finding.id)
+    }
+
+    @Test
+    func findingWithoutRunRemainsOnFindingsRouteWithContext() async {
+        let finding = Finding.fixture(id: "finding-without-run")
+        let snapshot = RuntimeSnapshot.fixture(findings: [finding])
+        let model = AppModel(
+            client: FakeDaemonClient(snapshot: snapshot),
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+
+        model.inspectFinding(finding)
+
+        #expect(model.inspectorRoute == .findings)
+        #expect(model.presentedFindingID == finding.id)
+    }
+
+    @Test
+    func sidebarRunSwitchClearsFindingFromPreviousRouteContext() async {
+        let first = AgentRun.fixture(id: "run-1", displayName: "Run 1")
+        let second = AgentRun.fixture(id: "run-2", displayName: "Run 2")
+        let finding = Finding.fixture(id: "finding-1", runIDs: [first.id])
+        let snapshot = RuntimeSnapshot.fixture(
+            runs: [first, second],
+            findings: [finding]
+        )
+        let model = AppModel(
+            client: FakeDaemonClient(snapshot: snapshot),
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(finding)
+
+        model.navigate(to: .run(second.id))
+
+        #expect(model.inspectorRoute == .run(second.id))
+        #expect(model.presentedFindingID == nil)
+    }
+
+    @Test
+    func evidencePresentationUsesFriendlyFieldsAndAbbreviatesPaths() {
+        let observedAt = Date(timeIntervalSince1970: 100)
+        let worktree = AppModel.evidencePresentation(
+            for: EvidenceReference(
+                source: "worktree_path",
+                key: "/Users/example/CodexProjects/agent-ground-control/.worktrees/mvp",
+                confidence: .heuristic,
+                observedAt: observedAt
+            )
+        )
+        let process = AppModel.evidencePresentation(
+            for: EvidenceReference(
+                source: "process_identity",
+                key: "501:42:50000000:/usr/bin/example",
+                confidence: .verified,
+                observedAt: observedAt
+            )
+        )
+        let parent = AppModel.evidencePresentation(
+            for: EvidenceReference(
+                source: "process_parent",
+                key: "42->1",
+                confidence: .verified,
+                observedAt: observedAt
+            )
+        )
+
+        #expect(worktree.title == "Worktree path")
+        #expect(worktree.value == "…/agent-ground-control/.worktrees/mvp")
+        #expect(!worktree.value.hasPrefix("/"))
+        #expect(process.title == "Process identity")
+        #expect(process.value == "PID 42 · example")
+        #expect(parent.title == "Parent process")
+        #expect(parent.value == "PID 42 → parent PID 1")
+    }
+
+    @Test
+    func updatedDescriptionDoesNotAppendAgoToJustNow() {
+        #expect(AppModel.updatedDescription(age: nil) == "Never updated")
+        #expect(AppModel.updatedDescription(age: 0) == "Updated just now")
+        #expect(AppModel.updatedDescription(age: 12) == "Updated 12s ago")
+        #expect(AppModel.updatedDescription(age: 120) == "Updated 2m ago")
+    }
+
+    @Test
+    func actionBarStacksWhenLabelsDoNotFitAvailableWidth() {
+        #expect(
+            AdaptiveActionLayout.arrangement(
+                availableWidth: 640,
+                itemWidths: [210, 190, 165, 150],
+                spacing: 12
+            ) == .stacked
+        )
+        #expect(
+            AdaptiveActionLayout.arrangement(
+                availableWidth: 880,
+                itemWidths: [210, 190, 165, 150],
+                spacing: 12
+            ) == .horizontal
+        )
+    }
+}
+
+private actor ControlledRefreshClient: DaemonClientProtocol {
+    private var snapshot: RuntimeSnapshot
+    private var snapshotRequestCount = 0
+    private var firstSnapshotRelease: CheckedContinuation<Void, Never>?
+    private var requestWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    init(snapshot: RuntimeSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    var snapshotRequests: Int { snapshotRequestCount }
+
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        switch body {
+        case .snapshot:
+            snapshotRequestCount += 1
+            let responseSnapshot = snapshot
+            resumeSatisfiedWaiters()
+            if snapshotRequestCount == 1 {
+                await withCheckedContinuation { continuation in
+                    firstSnapshotRelease = continuation
+                }
+            }
+            return .success(requestID: "test", body: .snapshot(responseSnapshot))
+        case .listReceipts:
+            return .success(requestID: "test", body: .receipts([]))
+        default:
+            return .success(requestID: "test", body: .subscribed)
+        }
+    }
+
+    nonisolated func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.finish()
+        }
+    }
+
+    func waitForSnapshotRequests(_ count: Int) async {
+        guard snapshotRequestCount < count else { return }
+        await withCheckedContinuation { continuation in
+            requestWaiters.append((count, continuation))
+        }
+    }
+
+    func replaceSnapshot(_ snapshot: RuntimeSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    func releaseFirstSnapshotRequest() {
+        firstSnapshotRelease?.resume()
+        firstSnapshotRelease = nil
+    }
+
+    private func resumeSatisfiedWaiters() {
+        let ready = requestWaiters.filter { $0.count <= snapshotRequestCount }
+        requestWaiters.removeAll { $0.count <= snapshotRequestCount }
+        ready.forEach { $0.continuation.resume() }
+    }
+}
+
+private actor SubscriptionReadyClient: DaemonClientProtocol {
+    private var snapshot: RuntimeSnapshot
+    private var snapshotRequestCount = 0
+    private var hasStartedSubscription = false
+    private var isSubscriptionReady = false
+    private var readinessContinuation: CheckedContinuation<Void, Never>?
+    private var eventContinuation: AsyncThrowingStream<WireEvent, Error>.Continuation?
+
+    init(snapshot: RuntimeSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    var subscriptionStarted: Bool { hasStartedSubscription }
+    var snapshotRequests: Int { snapshotRequestCount }
+
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        switch body {
+        case .snapshot:
+            snapshotRequestCount += 1
+            return .success(requestID: "test", body: .snapshot(snapshot))
+        case .listReceipts:
+            return .success(requestID: "test", body: .receipts([]))
+        default:
+            return .success(requestID: "test", body: .subscribed)
+        }
+    }
+
+    nonisolated func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.finish()
+        }
+    }
+
+    func subscribedEvents() async throws -> AsyncThrowingStream<WireEvent, Error> {
+        hasStartedSubscription = true
+        if !isSubscriptionReady {
+            await withCheckedContinuation { continuation in
+                readinessContinuation = continuation
+            }
+        }
+        let pair = AsyncThrowingStream<WireEvent, Error>.makeStream()
+        eventContinuation = pair.continuation
+        return pair.stream
+    }
+
+    func publishWithoutReplay(_ snapshot: RuntimeSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    func completeSubscription() {
+        isSubscriptionReady = true
+        readinessContinuation?.resume()
+        readinessContinuation = nil
+    }
+}
+
+private final class LifecycleClient: DaemonClientProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let snapshot: RuntimeSnapshot
+    private var subscriptions = 0
+    private var terminations = 0
+
+    init(snapshot: RuntimeSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    var subscriptionCount: Int { lock.withLock { subscriptions } }
+    var terminationCount: Int { lock.withLock { terminations } }
+
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        switch body {
+        case .snapshot:
+            .success(requestID: "test", body: .snapshot(snapshot))
+        case .listReceipts:
+            .success(requestID: "test", body: .receipts([]))
+        default:
+            .success(requestID: "test", body: .subscribed)
+        }
+    }
+
+    func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.finish()
+        }
+    }
+
+    func subscribedEvents() async throws -> AsyncThrowingStream<WireEvent, Error> {
+        lock.withLock { subscriptions += 1 }
+        return AsyncThrowingStream { continuation in
+            continuation.onTermination = { [weak self] _ in
+                self?.lock.withLock {
+                    self?.terminations += 1
+                }
+            }
+        }
+    }
 }
 
 final class FakeDaemonClient: DaemonClientProtocol, @unchecked Sendable {
@@ -276,6 +665,7 @@ final class FakeDaemonClient: DaemonClientProtocol, @unchecked Sendable {
 
 extension RuntimeSnapshot {
     static func fixture(
+        id: String = "snapshot",
         observedAt: Date = Date(timeIntervalSince1970: 100),
         runs: [AgentRun] = [],
         resources: [Resource] = [],
@@ -283,7 +673,7 @@ extension RuntimeSnapshot {
         findings: [Finding] = []
     ) -> RuntimeSnapshot {
         RuntimeSnapshot(
-            id: SnapshotID("snapshot"),
+            id: SnapshotID(id),
             observedAt: observedAt,
             runs: runs,
             resources: resources,

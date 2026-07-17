@@ -2,9 +2,102 @@ import AppKit
 import GroundControlModel
 import SwiftUI
 
+enum ActionBarArrangement: Equatable {
+    case horizontal
+    case stacked
+}
+
+struct AdaptiveActionLayout: Layout {
+    let spacing: CGFloat
+
+    init(spacing: CGFloat = 12) {
+        self.spacing = spacing
+    }
+
+    static func arrangement(
+        availableWidth: CGFloat,
+        itemWidths: [CGFloat],
+        spacing: CGFloat
+    ) -> ActionBarArrangement {
+        let requiredWidth =
+            itemWidths.reduce(0, +)
+            + spacing * CGFloat(max(0, itemWidths.count - 1))
+        return requiredWidth <= availableWidth ? .horizontal : .stacked
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let availableWidth = proposal.width ?? sizes.map(\.width).reduce(0, +)
+        switch Self.arrangement(
+            availableWidth: availableWidth,
+            itemWidths: sizes.map(\.width),
+            spacing: spacing
+        ) {
+        case .horizontal:
+            return CGSize(
+                width: availableWidth,
+                height: sizes.map(\.height).max() ?? 0
+            )
+        case .stacked:
+            return CGSize(
+                width: min(availableWidth, sizes.map(\.width).max() ?? 0),
+                height: sizes.map(\.height).reduce(0, +)
+                    + spacing * CGFloat(max(0, sizes.count - 1))
+            )
+        }
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        switch Self.arrangement(
+            availableWidth: bounds.width,
+            itemWidths: sizes.map(\.width),
+            spacing: spacing
+        ) {
+        case .horizontal:
+            guard let first = subviews.first, let firstSize = sizes.first else { return }
+            first.place(
+                at: CGPoint(x: bounds.minX, y: bounds.midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(firstSize)
+            )
+            let trailingWidth =
+                sizes.dropFirst().map(\.width).reduce(0, +)
+                + spacing * CGFloat(max(0, sizes.count - 2))
+            var x = bounds.maxX - trailingWidth
+            for (subview, size) in zip(subviews.dropFirst(), sizes.dropFirst()) {
+                subview.place(
+                    at: CGPoint(x: x, y: bounds.midY),
+                    anchor: .leading,
+                    proposal: ProposedViewSize(size)
+                )
+                x += size.width + spacing
+            }
+        case .stacked:
+            var y = bounds.minY
+            for (subview, size) in zip(subviews, sizes) {
+                subview.place(
+                    at: CGPoint(x: bounds.minX, y: y),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(size)
+                )
+                y += size.height + spacing
+            }
+        }
+    }
+}
+
 public struct InspectorView: View {
     @ObservedObject private var model: AppModel
-    @State private var selection: InspectorSelection = .overview
 
     public init(model: AppModel) {
         self.model = model
@@ -12,22 +105,27 @@ public struct InspectorView: View {
 
     public var body: some View {
         NavigationSplitView {
-            List(selection: $selection) {
+            List(
+                selection: Binding(
+                    get: { model.inspectorRoute },
+                    set: { model.navigate(to: $0) }
+                )
+            ) {
                 Label("Overview", systemImage: "square.grid.2x2")
-                    .tag(InspectorSelection.overview)
+                    .tag(InspectorRoute.overview)
 
                 Section("Agent Runs") {
                     ForEach(model.runs) { run in
                         Label(run.displayName, systemImage: "bolt.horizontal.circle")
-                            .tag(InspectorSelection.run(run.id))
+                            .tag(InspectorRoute.run(run.id))
                     }
                 }
 
                 Section {
                     Label("All Findings", systemImage: "exclamationmark.triangle")
-                        .tag(InspectorSelection.findings)
+                        .tag(InspectorRoute.findings)
                     Label("Action Receipts", systemImage: "checkmark.seal")
-                        .tag(InspectorSelection.receipts)
+                        .tag(InspectorRoute.receipts)
                 }
             }
             .listStyle(.sidebar)
@@ -36,26 +134,11 @@ public struct InspectorView: View {
             detail
         }
         .frame(minWidth: 880, minHeight: 600)
-        .onAppear {
-            if let selectedRunID = model.selectedRunID {
-                selection = .run(selectedRunID)
-            }
-        }
-        .onChange(of: model.selectedRunID) { _, selectedRunID in
-            if let selectedRunID {
-                selection = .run(selectedRunID)
-            }
-        }
-        .onChange(of: selection) { _, selection in
-            if case .run(let id) = selection {
-                model.selectedRunID = id
-            }
-        }
     }
 
     @ViewBuilder
     private var detail: some View {
-        switch selection {
+        switch model.inspectorRoute {
         case .overview:
             OverviewDetail(model: model)
         case .run(let id):
@@ -70,13 +153,6 @@ public struct InspectorView: View {
             ReceiptsDetail(model: model)
         }
     }
-}
-
-private enum InspectorSelection: Hashable {
-    case overview
-    case run(RunID)
-    case findings
-    case receipts
 }
 
 private struct OverviewDetail: View {
@@ -189,11 +265,17 @@ private struct RunDetail: View {
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(references.enumerated()), id: \.offset) { _, item in
+                    let presentation = AppModel.evidencePresentation(for: item)
                     HStack(alignment: .top, spacing: 8) {
                         Text("·")
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(item.source): \(item.key)")
-                            Text(confidenceLabel(item.confidence))
+                            Text(presentation.title)
+                                .font(.callout.weight(.medium))
+                            Text(presentation.value)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Text(presentation.confidenceLabel)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -204,17 +286,18 @@ private struct RunDetail: View {
     }
 
     private var actions: some View {
-        HStack {
+        AdaptiveActionLayout {
             Text("Actions always begin with a fresh preview.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Spacer()
 
             if contextFinding != nil {
                 Button("Dismiss until evidence changes") {
                     Task { await model.dismissPresentedFinding() }
                 }
                 .buttonStyle(.borderless)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .disabled(model.isSnapshotStale)
             }
 
@@ -222,12 +305,16 @@ private struct RunDetail: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(command, forType: .string)
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
 
             if contextFinding != nil {
                 Button("Preview cleanup…") {
                     Task { await model.previewCleanup() }
                 }
                 .buttonStyle(.borderedProminent)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .disabled(!model.canPreviewCleanup)
             }
         }
@@ -275,7 +362,10 @@ private struct RunDetail: View {
 
     private var runContext: String {
         let id = run.externalID ?? run.id.rawValue
-        return "Run \(id) · \(run.workingDirectory ?? "working directory unavailable")"
+        let directory =
+            run.workingDirectory.map(AppModel.abbreviatedPath)
+            ?? "working directory unavailable"
+        return "Run \(id) · \(directory)"
     }
 
     private var command: String {
@@ -285,14 +375,6 @@ private struct RunDetail: View {
         return AppModel.inspectCommand(for: run.id)
     }
 
-    private func confidenceLabel(_ confidence: ConfidenceTier) -> String {
-        switch confidence {
-        case .unknown: "Unknown confidence"
-        case .heuristic: "Heuristic confidence"
-        case .corroborated: "Corroborated confidence"
-        case .verified: "Verified confidence"
-        }
-    }
 }
 
 private struct FindingsDetail: View {
@@ -301,11 +383,7 @@ private struct FindingsDetail: View {
     var body: some View {
         List(model.findings) { finding in
             Button {
-                if let runID = finding.runIDs.first {
-                    model.selectRun(runID, presenting: finding.id)
-                } else {
-                    model.presentedFindingID = finding.id
-                }
+                model.inspectFinding(finding)
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(finding.kind.rawValue.replacingOccurrences(of: "_", with: " ").capitalized)

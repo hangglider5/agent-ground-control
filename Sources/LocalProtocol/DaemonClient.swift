@@ -4,6 +4,13 @@ import GroundControlModel
 public protocol DaemonClientProtocol: Sendable {
     func send(_ body: RequestBody) async throws -> WireResponse
     func events() -> AsyncThrowingStream<WireEvent, Error>
+    func subscribedEvents() async throws -> AsyncThrowingStream<WireEvent, Error>
+}
+
+extension DaemonClientProtocol {
+    public func subscribedEvents() async throws -> AsyncThrowingStream<WireEvent, Error> {
+        events()
+    }
 }
 
 public final class DaemonClient: DaemonClientProtocol, @unchecked Sendable {
@@ -34,33 +41,70 @@ public final class DaemonClient: DaemonClientProtocol, @unchecked Sendable {
     }
 
     public func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(64)) { continuation in
+            let task = Task {
+                do {
+                    let stream = try await self.subscribedEvents()
+                    for try await event in stream {
+                        switch continuation.yield(event) {
+                        case .enqueued:
+                            break
+                        case .dropped:
+                            throw DaemonClientError.eventBufferOverflow
+                        case .terminated:
+                            return
+                        @unknown default:
+                            throw DaemonClientError.eventBufferOverflow
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    if Task.isCancelled {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    public func subscribedEvents() async throws -> AsyncThrowingStream<WireEvent, Error> {
         let socketURL = self.socketURL
+        let connection = try await Task.detached {
+            let opened = try UnixSocketConnection.connect(to: socketURL)
+            do {
+                let requestID = UUID().uuidString.lowercased()
+                try opened.writeAll(
+                    FrameCodec().encode(WireRequest(requestID: requestID, body: .subscribe))
+                )
+                let acknowledgment = try FrameCodec().decode(
+                    WireResponse.self,
+                    from: opened.readFrame()
+                )
+                guard acknowledgment.requestID == requestID,
+                    acknowledgment.protocolVersion == WireResponse.currentProtocolVersion,
+                    acknowledgment.body == .subscribed
+                else {
+                    throw DaemonClientError.invalidSubscriptionAcknowledgment
+                }
+                return opened
+            } catch {
+                opened.close()
+                throw error
+            }
+        }.value
+
         let holder = EventTaskHolder()
         return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(64)) { continuation in
             let task = Task.detached {
-                var connection: UnixSocketConnection?
                 do {
-                    let opened = try UnixSocketConnection.connect(to: socketURL)
-                    connection = opened
-                    holder.setConnection(opened)
-                    let requestID = UUID().uuidString.lowercased()
-                    try opened.writeAll(
-                        FrameCodec().encode(WireRequest(requestID: requestID, body: .subscribe))
-                    )
-                    let acknowledgment = try FrameCodec().decode(
-                        WireResponse.self,
-                        from: opened.readFrame()
-                    )
-                    guard acknowledgment.requestID == requestID,
-                        acknowledgment.protocolVersion == WireResponse.currentProtocolVersion,
-                        acknowledgment.body == .subscribed
-                    else {
-                        throw DaemonClientError.invalidSubscriptionAcknowledgment
-                    }
+                    holder.setConnection(connection)
                     while !Task.isCancelled {
                         let event = try FrameCodec().decode(
                             WireEvent.self,
-                            from: opened.readFrame()
+                            from: connection.readFrame()
                         )
                         switch continuation.yield(event) {
                         case .enqueued:
@@ -81,7 +125,7 @@ public final class DaemonClient: DaemonClientProtocol, @unchecked Sendable {
                         continuation.finish(throwing: error)
                     }
                 }
-                connection?.close()
+                connection.close()
                 holder.clearConnection()
             }
             holder.setTask(task)

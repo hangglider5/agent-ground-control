@@ -24,7 +24,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
 
     public func showInspector(runID: RunID? = nil) {
         if let runID {
-            model.selectedRunID = runID
+            model.selectRun(runID)
         }
         popover.performClose(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -33,6 +33,11 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
         inspectorController = controller
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    public func stop() {
+        subscriptions.removeAll()
+        model.stop()
     }
 
     var inspectorWindowIdentity: ObjectIdentifier? {
@@ -78,13 +83,8 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
                 },
                 onInspectFinding: { [weak self] finding in
                     guard let self else { return }
-                    let runID = finding.runIDs.first
-                    if let runID {
-                        self.model.selectRun(runID, presenting: finding.id)
-                    } else {
-                        self.model.presentedFindingID = finding.id
-                    }
-                    self.showInspector(runID: runID)
+                    self.model.inspectFinding(finding)
+                    self.showInspector()
                 }
             )
         )

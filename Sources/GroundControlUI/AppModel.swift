@@ -17,19 +17,45 @@ public enum ActionViewState: Equatable, Sendable {
     case failed(String)
 }
 
+public enum InspectorRoute: Hashable, Sendable {
+    case overview
+    case run(RunID)
+    case findings
+    case receipts
+}
+
+public struct EvidencePresentation: Equatable, Sendable {
+    public let title: String
+    public let value: String
+    public let confidenceLabel: String
+
+    public init(title: String, value: String, confidenceLabel: String) {
+        self.title = title
+        self.value = value
+        self.confidenceLabel = confidenceLabel
+    }
+}
+
+private enum ConnectionLoopAction: Sendable {
+    case refresh
+    case setConnectionState(ConnectionState)
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     @Published public private(set) var connectionState: ConnectionState = .connecting
     @Published public private(set) var snapshot: RuntimeSnapshot?
-    @Published public var selectedRunID: RunID?
-    @Published public var presentedFindingID: FindingID?
+    @Published public private(set) var inspectorRoute: InspectorRoute = .overview
+    @Published public private(set) var presentedFindingID: FindingID?
     @Published public private(set) var actionState: ActionViewState = .idle
     @Published public private(set) var receipts: [ActionReceipt] = []
 
     private let client: any DaemonClientProtocol
     private let clock: any Clock
     private var subscriptionTask: Task<Void, Never>?
+    private var staleDeadlineTask: Task<Void, Never>?
     private var isRefreshing = false
+    private var refreshRequested = false
 
     public init(
         client: any DaemonClientProtocol,
@@ -39,14 +65,21 @@ public final class AppModel: ObservableObject {
         self.client = client
         self.clock = clock
         if startsImmediately {
-            subscriptionTask = Task { [weak self] in
-                await self?.runConnectionLoop()
-            }
+            startSubscription()
         }
     }
 
     deinit {
         subscriptionTask?.cancel()
+        staleDeadlineTask?.cancel()
+    }
+
+    public func stop() {
+        subscriptionTask?.cancel()
+        subscriptionTask = nil
+        staleDeadlineTask?.cancel()
+        staleDeadlineTask = nil
+        refreshRequested = false
     }
 
     public var runs: [AgentRun] { snapshot?.runs ?? [] }
@@ -71,6 +104,11 @@ public final class AppModel: ObservableObject {
         return snapshotAge > 5
     }
 
+    public var selectedRunID: RunID? {
+        guard case .run(let runID) = inspectorRoute else { return nil }
+        return runID
+    }
+
     public var selectedRun: AgentRun? {
         guard let selectedRunID else { return nil }
         return runs.first { $0.id == selectedRunID }
@@ -87,16 +125,20 @@ public final class AppModel: ObservableObject {
     }
 
     public func refresh() async {
+        refreshRequested = true
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
 
-        do {
-            try await refreshFromWireSnapshot()
-            connectionState = .connected
-            ensureStableSelection()
-        } catch {
-            connectionState = .disconnected(reason: Self.errorDescription(error))
+        while refreshRequested {
+            refreshRequested = false
+            do {
+                try await refreshFromWireSnapshot()
+                setConnectionState(.connected)
+                ensureStableSelection()
+            } catch {
+                setConnectionState(.disconnected(reason: Self.errorDescription(error)))
+            }
         }
     }
 
@@ -114,8 +156,25 @@ public final class AppModel: ObservableObject {
     }
 
     public func selectRun(_ runID: RunID, presenting findingID: FindingID? = nil) {
-        selectedRunID = runID
+        inspectorRoute = .run(runID)
         presentedFindingID = findingID
+        actionState = .idle
+    }
+
+    public func navigate(to route: InspectorRoute) {
+        inspectorRoute = route
+        presentedFindingID = nil
+        actionState = .idle
+    }
+
+    public func inspectFinding(_ finding: Finding) {
+        if let runID = finding.runIDs.first {
+            inspectorRoute = .run(runID)
+        } else {
+            inspectorRoute = .findings
+        }
+        presentedFindingID = finding.id
+        actionState = .idle
     }
 
     public func previewCleanup() async {
@@ -159,8 +218,54 @@ public final class AppModel: ObservableObject {
         "agentctl cleanup \(shellQuoted(findingID.rawValue)) --dry-run"
     }
 
-    private func runConnectionLoop() async {
-        await refresh()
+    public static func evidencePresentation(
+        for reference: EvidenceReference
+    ) -> EvidencePresentation {
+        EvidencePresentation(
+            title: evidenceSourceTitle(reference.source),
+            value: evidenceValue(source: reference.source, key: reference.key),
+            confidenceLabel: confidenceTitle(reference.confidence)
+        )
+    }
+
+    public static func abbreviatedPath(_ path: String) -> String {
+        let components = URL(fileURLWithPath: path).standardized.pathComponents
+            .filter { $0 != "/" }
+        guard components.count > 3 else {
+            return "…/" + components.joined(separator: "/")
+        }
+        return "…/" + components.suffix(3).joined(separator: "/")
+    }
+
+    public static func updatedDescription(age: TimeInterval?) -> String {
+        guard let age else { return "Never updated" }
+        if age < 1 { return "Updated just now" }
+        if age < 60 { return "Updated \(Int(age))s ago" }
+        return "Updated \(Int(age / 60))m ago"
+    }
+
+    private func startSubscription() {
+        let client = self.client
+        let clock = self.clock
+        subscriptionTask = Task { [weak self, client, clock] in
+            await Self.runConnectionLoop(client: client, clock: clock) { [weak self] action in
+                guard let self else { return false }
+                switch action {
+                case .refresh:
+                    await self.refresh()
+                case .setConnectionState(let state):
+                    self.setConnectionState(state)
+                }
+                return true
+            }
+        }
+    }
+
+    private static func runConnectionLoop(
+        client: any DaemonClientProtocol,
+        clock: any Clock,
+        apply: @escaping (ConnectionLoopAction) async -> Bool
+    ) async {
         let retryDelays: [Duration] = [
             .milliseconds(250),
             .milliseconds(500),
@@ -172,28 +277,45 @@ public final class AppModel: ObservableObject {
 
         while !Task.isCancelled {
             do {
-                for try await event in client.events() {
+                let events = try await client.subscribedEvents()
+                guard await apply(.refresh) else { return }
+                for try await event in events {
                     guard !Task.isCancelled else { return }
                     retryIndex = 0
                     switch event {
                     case .snapshotChanged, .receiptCreated:
-                        await refresh()
+                        guard await apply(.refresh) else { return }
                     case .daemonStatusChanged(let status):
                         if status.connected {
-                            await refresh()
+                            guard await apply(.refresh) else { return }
                         } else {
-                            connectionState = .disconnected(
-                                reason: status.readOnlyReason ?? "Daemon unavailable"
-                            )
+                            guard
+                                await apply(
+                                    .setConnectionState(
+                                        .disconnected(
+                                            reason: status.readOnlyReason ?? "Daemon unavailable"
+                                        )
+                                    ))
+                            else { return }
                         }
                     }
                 }
                 if !Task.isCancelled {
-                    connectionState = .disconnected(reason: "Event stream ended")
+                    guard
+                        await apply(
+                            .setConnectionState(.disconnected(reason: "Event stream ended"))
+                        )
+                    else { return }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                connectionState = .disconnected(reason: Self.errorDescription(error))
+                guard
+                    await apply(
+                        .setConnectionState(
+                            .disconnected(reason: Self.errorDescription(error))
+                        )
+                    )
+                else { return }
             }
 
             guard !Task.isCancelled else { return }
@@ -204,8 +326,30 @@ public final class AppModel: ObservableObject {
             } catch {
                 return
             }
-            connectionState = .connecting
-            await refresh()
+            guard await apply(.setConnectionState(.connecting)) else { return }
+        }
+    }
+
+    private func setConnectionState(_ state: ConnectionState) {
+        connectionState = state
+        resetStaleDeadline()
+    }
+
+    private func resetStaleDeadline() {
+        staleDeadlineTask?.cancel()
+        staleDeadlineTask = nil
+
+        guard connectionState == .connected, let snapshotAge, snapshotAge <= 5 else { return }
+        let millisecondsUntilStale = Int64(ceil((5 - snapshotAge) * 1_000)) + 1
+        let clock = self.clock
+        staleDeadlineTask = Task { [weak self, clock] in
+            do {
+                try await clock.sleep(for: .milliseconds(millisecondsUntilStale))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.objectWillChange.send()
         }
     }
 
@@ -227,8 +371,11 @@ public final class AppModel: ObservableObject {
     }
 
     private func ensureStableSelection() {
-        if selectedRunID == nil || !runs.contains(where: { $0.id == selectedRunID }) {
-            selectedRunID = runs.first?.id
+        if case .run(let runID) = inspectorRoute,
+            !runs.contains(where: { $0.id == runID })
+        {
+            inspectorRoute = .overview
+            presentedFindingID = nil
         }
         if let presentedFindingID,
             !findings.contains(where: { $0.id == presentedFindingID })
@@ -251,6 +398,75 @@ public final class AppModel: ObservableObject {
         case .unhealthy: "Unhealthy"
         case .orphaned: "Orphaned"
         case .unknown: "Unknown"
+        }
+    }
+
+    private static func evidenceSourceTitle(_ source: String) -> String {
+        switch source {
+        case "demo_runtime": "Demo runtime"
+        case "process_identity": "Process identity"
+        case "process_parent": "Parent process"
+        case "snapshot_continuity": "Snapshot continuity"
+        case "port_owner": "Port owner"
+        case "service_owner": "Service owner"
+        case "service_label": "Service label"
+        case "worktree_process": "Worktree process"
+        case "worktree_path": "Worktree path"
+        case "run_working_directory": "Working directory"
+        case "observation_contradiction": "Conflicting observation"
+        case "hermes_process_runtime": "Hermes process"
+        case "hermes_health": "Hermes health"
+        case "openclaw_status": "OpenClaw status"
+        default:
+            source.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    private static func evidenceValue(source: String, key: String) -> String {
+        switch source {
+        case "worktree_process", "worktree_path", "run_working_directory":
+            return abbreviatedPath(key)
+        case "process_identity":
+            let fields = key.split(separator: ":", maxSplits: 3).map(String.init)
+            if fields.count == 4 {
+                return "PID \(fields[1]) · \(URL(fileURLWithPath: fields[3]).lastPathComponent)"
+            }
+        case "process_parent":
+            let fields = key.components(separatedBy: "->")
+            if fields.count == 2 {
+                return "PID \(fields[0]) → parent PID \(fields[1])"
+            }
+        case "demo_runtime":
+            let count = max(1, key.split(separator: ",").count)
+            return "\(count) verified \(count == 1 ? "process" : "processes")"
+        case "snapshot_continuity":
+            return "Seen in the previous snapshot"
+        case "port_owner":
+            return "Observed owner process"
+        case "observation_contradiction":
+            return "Ownership signals disagree"
+        default:
+            break
+        }
+
+        if key.hasPrefix("/") {
+            return abbreviatedPath(key)
+        }
+        if key.hasPrefix("pid:") {
+            return "PID " + key.dropFirst("pid:".count)
+        }
+        if key.hasPrefix("port:") {
+            return "Port " + key.dropFirst("port:".count)
+        }
+        return key.replacingOccurrences(of: "_", with: " ")
+    }
+
+    private static func confidenceTitle(_ confidence: ConfidenceTier) -> String {
+        switch confidence {
+        case .unknown: "Unknown confidence"
+        case .heuristic: "Heuristic confidence"
+        case .corroborated: "Corroborated confidence"
+        case .verified: "Verified confidence"
         }
     }
 
