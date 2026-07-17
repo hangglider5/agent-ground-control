@@ -54,17 +54,61 @@ esac
     exit 66
 }
 
-APP_PARENT="$(cd "$(dirname "$APP")" && pwd -P)"
-APP="$APP_PARENT/$(basename "$APP")"
-/bin/mkdir -p "$OUTPUT"
-OUTPUT="$(cd "$OUTPUT" && pwd -P)"
+APP="$(cd "$APP" && pwd -P)"
 
-STAGE_BASE="$OUTPUT"
-case "$OUTPUT/" in
-    "$APP/"*)
-        STAGE_BASE="$APP_PARENT"
+case "$OUTPUT" in
+    *"/../"* | *"/./"* | */.. | */.)
+        echo "Output directory must not contain dot path components: $OUTPUT" >&2
+        exit 65
         ;;
 esac
+
+canonicalize_future_directory() {
+    local path="$1"
+    local suffix=""
+    local component
+    local parent
+
+    while [ ! -e "$path" ] && [ ! -L "$path" ]; do
+        component="$(basename "$path")"
+        parent="$(dirname "$path")"
+        [ "$parent" != "$path" ] || {
+            echo "Could not resolve output directory: $1" >&2
+            return 1
+        }
+        suffix="/$component$suffix"
+        path="$parent"
+    done
+    [ -d "$path" ] || {
+        echo "Output ancestor is not a directory: $path" >&2
+        return 1
+    }
+    path="$(cd "$path" && pwd -P)"
+    echo "$path$suffix"
+}
+
+OUTPUT="$(canonicalize_future_directory "$OUTPUT")"
+case "$OUTPUT" in
+    "$APP" | "$APP/"*)
+        echo "Output directory must be outside app bundle: $OUTPUT" >&2
+        exit 65
+        ;;
+esac
+
+/bin/mkdir -p "$OUTPUT"
+OUTPUT="$(cd "$OUTPUT" && pwd -P)"
+case "$OUTPUT" in
+    "$APP" | "$APP/"*)
+        echo "Output directory must be outside app bundle: $OUTPUT" >&2
+        exit 65
+        ;;
+esac
+
+STAGE_BASE="$(dirname "$OUTPUT")"
+[ "$STAGE_BASE" != "$OUTPUT" ] || {
+    echo "Output directory must have an external staging parent: $OUTPUT" >&2
+    exit 65
+}
 
 STAGE="$(/usr/bin/mktemp -d "$STAGE_BASE/.agc-dmg-stage.XXXXXX")"
 TRANSACTION="$(/usr/bin/mktemp -d "$STAGE_BASE/.agc-dmg-output.XXXXXX")"

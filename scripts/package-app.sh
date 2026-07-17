@@ -57,6 +57,13 @@ OUTPUT_PARENT="$(dirname "$OUTPUT")"
 OUTPUT_NAME="$(basename "$OUTPUT")"
 SIGN_IDENTITY="${AGC_SIGN_IDENTITY:--}"
 
+case "$OUTPUT_NAME" in
+    "" | "." | ".." | "/")
+        echo "Invalid output directory name: $OUTPUT_ARGUMENT" >&2
+        exit 64
+        ;;
+esac
+
 cd "$REPOSITORY_ROOT"
 
 /usr/bin/plutil -lint \
@@ -65,23 +72,128 @@ cd "$REPOSITORY_ROOT"
     Packaging/AgentGroundControl.entitlements >/dev/null
 
 /bin/mkdir -p "$OUTPUT_PARENT"
+OUTPUT_PARENT="$(cd "$OUTPUT_PARENT" && pwd -P)"
+OUTPUT="$OUTPUT_PARENT/$OUTPUT_NAME"
+
+if [ -L "$OUTPUT" ]; then
+    echo "Output must not be a symbolic link: $OUTPUT" >&2
+    exit 65
+fi
+if [ -e "$OUTPUT" ] && [ ! -d "$OUTPUT" ]; then
+    echo "Output must be a directory: $OUTPUT" >&2
+    exit 65
+fi
+
 TRANSACTION_DIRECTORY="$(/usr/bin/mktemp -d "$OUTPUT_PARENT/.${OUTPUT_NAME}.stage.XXXXXX")"
 STAGING_DIRECTORY="$TRANSACTION_DIRECTORY/output"
 SCRATCH_DIRECTORY="$TRANSACTION_DIRECTORY/swift-build"
-BACKUP_DIRECTORY=""
+ATOMIC_REPLACE_SOURCE="$TRANSACTION_DIRECTORY/atomic-replace.c"
+ATOMIC_REPLACE_HELPER="$TRANSACTION_DIRECTORY/atomic-replace"
 
 cleanup() {
     if [ -n "${TRANSACTION_DIRECTORY:-}" ] && [ -d "$TRANSACTION_DIRECTORY" ]; then
         /bin/chmod -R u+w "$TRANSACTION_DIRECTORY" 2>/dev/null || true
         /bin/rm -rf "$TRANSACTION_DIRECTORY"
     fi
-    if [ -n "${BACKUP_DIRECTORY:-}" ] && [ -e "$BACKUP_DIRECTORY" ]; then
-        if [ ! -e "$OUTPUT" ]; then
-            /bin/mv "$BACKUP_DIRECTORY" "$OUTPUT" || true
-        fi
-    fi
 }
 trap cleanup EXIT HUP INT TERM
+
+/bin/cat >"$ATOMIC_REPLACE_SOURCE" <<'AGC_ATOMIC_REPLACE_C'
+#define _DARWIN_C_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int fail(const char *message, const char *path) {
+    fprintf(stderr, "%s: %s: %s\n", message, path, strerror(errno));
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    struct stat source;
+    struct stat destination;
+    struct stat destination_parent;
+    const char *source_path;
+    const char *destination_path;
+    const char *destination_parent_path;
+    int destination_exists;
+    int exit_after_commit;
+    unsigned int operation;
+
+    if (argc < 4 || argc > 5) {
+        fprintf(
+            stderr,
+            "usage: atomic-replace <source> <destination> <destination-parent> "
+            "[--exit-after-commit]\n"
+        );
+        return 64;
+    }
+
+    source_path = argv[1];
+    destination_path = argv[2];
+    destination_parent_path = argv[3];
+    exit_after_commit = argc == 5 && strcmp(argv[4], "--exit-after-commit") == 0;
+    if (argc == 5 && !exit_after_commit) {
+        fprintf(stderr, "unknown atomic-replace option: %s\n", argv[4]);
+        return 64;
+    }
+
+    if (lstat(source_path, &source) != 0) {
+        return fail("Could not inspect staged output", source_path);
+    }
+    if (!S_ISDIR(source.st_mode) || S_ISLNK(source.st_mode)) {
+        errno = EINVAL;
+        return fail("Staged output is not a real directory", source_path);
+    }
+    if (stat(destination_parent_path, &destination_parent) != 0) {
+        return fail("Could not inspect output parent", destination_parent_path);
+    }
+    if (source.st_dev != destination_parent.st_dev) {
+        errno = EXDEV;
+        return fail("Staged output is not on the output filesystem", source_path);
+    }
+
+    destination_exists = lstat(destination_path, &destination) == 0;
+    if (!destination_exists && errno != ENOENT) {
+        return fail("Could not inspect existing output", destination_path);
+    }
+    if (destination_exists) {
+        if (!S_ISDIR(destination.st_mode) || S_ISLNK(destination.st_mode)) {
+            errno = EINVAL;
+            return fail("Existing output is not a real directory", destination_path);
+        }
+        if (source.st_dev != destination.st_dev) {
+            errno = EXDEV;
+            return fail("Existing output is not on the staging filesystem", destination_path);
+        }
+        operation = RENAME_SWAP;
+    } else {
+        operation = RENAME_EXCL;
+    }
+
+    if (renameatx_np(
+            AT_FDCWD,
+            source_path,
+            AT_FDCWD,
+            destination_path,
+            operation
+        ) != 0) {
+        return fail("Atomic output commit failed", destination_path);
+    }
+
+    if (exit_after_commit) {
+        _exit(86);
+    }
+    return 0;
+}
+AGC_ATOMIC_REPLACE_C
+
+/usr/bin/xcrun clang -std=c11 -Wall -Wextra -Werror -O2 \
+    "$ATOMIC_REPLACE_SOURCE" -o "$ATOMIC_REPLACE_HELPER"
 
 swift build -c "$CONFIGURATION" --product GroundControlApp \
     --scratch-path "$SCRATCH_DIRECTORY"
@@ -155,26 +267,11 @@ fi
 /usr/bin/codesign --verify --deep --strict "$APP"
 /usr/bin/codesign --verify --strict "$STAGING_DIRECTORY/bin/agentctl"
 
-if [ -e "$OUTPUT" ] || [ -L "$OUTPUT" ]; then
-    BACKUP_DIRECTORY="$(/usr/bin/mktemp -d "$OUTPUT_PARENT/.${OUTPUT_NAME}.backup.XXXXXX")"
-    /bin/rmdir "$BACKUP_DIRECTORY"
-    /bin/mv "$OUTPUT" "$BACKUP_DIRECTORY"
-fi
-
-if ! /bin/mv "$STAGING_DIRECTORY" "$OUTPUT"; then
-    if [ -n "$BACKUP_DIRECTORY" ]; then
-        /bin/mv "$BACKUP_DIRECTORY" "$OUTPUT"
-        BACKUP_DIRECTORY=""
-    fi
-    echo "Could not replace output directory: $OUTPUT" >&2
-    exit 1
-fi
-
-if [ -n "$BACKUP_DIRECTORY" ]; then
-    if ! /bin/rm -rf "$BACKUP_DIRECTORY"; then
-        echo "Warning: old output backup remains at $BACKUP_DIRECTORY" >&2
-    fi
-    BACKUP_DIRECTORY=""
+if [ "${AGC_PACKAGE_TEST_EXIT_AFTER_COMMIT:-0}" = "1" ]; then
+    "$ATOMIC_REPLACE_HELPER" \
+        "$STAGING_DIRECTORY" "$OUTPUT" "$OUTPUT_PARENT" --exit-after-commit
+else
+    "$ATOMIC_REPLACE_HELPER" "$STAGING_DIRECTORY" "$OUTPUT" "$OUTPUT_PARENT"
 fi
 
 if ! /bin/rm -rf "$TRANSACTION_DIRECTORY"; then
