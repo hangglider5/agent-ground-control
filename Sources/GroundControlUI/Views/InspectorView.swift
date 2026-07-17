@@ -127,6 +127,13 @@ public struct InspectorView: View {
                     Label("Action Receipts", systemImage: "checkmark.seal")
                         .tag(InspectorRoute.receipts)
                 }
+
+                Section("Tools") {
+                    Label("Demo Lab", systemImage: "testtube.2")
+                        .tag(InspectorRoute.demoLab)
+                    Label("Settings", systemImage: "gearshape")
+                        .tag(InspectorRoute.settings)
+                }
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
@@ -159,7 +166,12 @@ public struct InspectorView: View {
                 )
             }
         case .receipts:
-            ReceiptsDetail(model: model)
+            ReceiptsView(receipts: model.receipts)
+                .navigationTitle("Action Receipts")
+        case .demoLab:
+            DemoLabView(model: model)
+        case .settings:
+            SettingsView(model: model)
         }
     }
 }
@@ -217,6 +229,9 @@ private struct RunDetail: View {
                     Text("Why this is classified")
                         .font(.title3.bold())
                     evidence
+                    if model.actionState != .idle {
+                        CleanupPreviewView(model: model)
+                    }
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -441,6 +456,16 @@ private struct FindingDetail: View {
                             }
                         }
                     }
+
+                    Divider()
+                    Button("Preview cleanup…") {
+                        Task { await model.previewCleanup(findingID: finding.id) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.canPreviewCleanup)
+                    if model.actionState != .idle {
+                        CleanupPreviewView(model: model)
+                    }
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -452,21 +477,5 @@ private struct FindingDetail: View {
                 systemImage: "exclamationmark.triangle"
             )
         }
-    }
-}
-
-private struct ReceiptsDetail: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        List(model.receipts) { receipt in
-            VStack(alignment: .leading, spacing: 4) {
-                Text(receipt.outcome.rawValue.capitalized)
-                Text("Finding \(receipt.findingID.rawValue) · \(receipt.createdAt.formatted())")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .navigationTitle("Action Receipts")
     }
 }

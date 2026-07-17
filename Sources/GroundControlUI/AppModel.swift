@@ -12,9 +12,40 @@ public enum ConnectionState: Equatable, Sendable {
 
 public enum ActionViewState: Equatable, Sendable {
     case idle
-    case working
-    case preview(PlanEnvelope)
-    case failed(String)
+    case loadingPreview(FindingID)
+    case preview(PlanEnvelope, secondsRemaining: Int)
+    case confirming(ActionPlanID)
+    case completed(ActionReceipt)
+    case failed(WireFailure)
+
+    public var blockers: [PlanBlocker] {
+        guard case .preview(let envelope, _) = self else { return [] }
+        return envelope.plan.blockers
+    }
+
+    public var confirmationToken: String? {
+        guard case .preview(let envelope, let secondsRemaining) = self,
+            secondsRemaining > 0,
+            envelope.plan.blockers.isEmpty
+        else { return nil }
+        return envelope.confirmationToken
+    }
+
+    public var canConfirm: Bool { confirmationToken != nil }
+
+    fileprivate var isInFlight: Bool {
+        switch self {
+        case .loadingPreview, .confirming: true
+        case .idle, .preview, .completed, .failed: false
+        }
+    }
+
+    public func canonicalPlanData() throws -> Data {
+        guard case .preview(let envelope, _) = self else {
+            throw AppModelError.noPreview
+        }
+        return try JSONEncoder.groundControl.encode(envelope.plan)
+    }
 }
 
 public enum InspectorRoute: Hashable, Sendable {
@@ -23,6 +54,24 @@ public enum InspectorRoute: Hashable, Sendable {
     case findings
     case finding(FindingID)
     case receipts
+    case demoLab
+    case settings
+}
+
+public enum DemoActivityState: Equatable, Sendable {
+    case idle
+    case working(DemoCommand)
+    case loaded([DemoRunPresentation])
+    case failed(WireFailure)
+}
+
+public struct DemoRunPresentation: Codable, Equatable, Identifiable, Sendable {
+    public let runID: RunID
+    public let fixtureProcessIdentities: [ProcessIdentity]
+    public let ports: [UInt16]
+    public let worktreePaths: [String]
+
+    public var id: RunID { runID }
 }
 
 public struct EvidencePresentation: Equatable, Sendable {
@@ -55,12 +104,20 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var inspectorRoute: InspectorRoute = .overview
     @Published public private(set) var presentedFindingID: FindingID?
     @Published public private(set) var actionState: ActionViewState = .idle
+    @Published public private(set) var actionPlanEvidence: ActionPlan?
     @Published public private(set) var receipts: [ActionReceipt] = []
+    @Published public private(set) var demoState: DemoActivityState = .idle
+    @Published public private(set) var isResettingLocalData = false
+    @Published public private(set) var settingsFailure: WireFailure?
+    @Published public private(set) var launchAgentStatus: LaunchAgentStatus
+    public let databaseURL: URL?
 
     private let client: any DaemonClientProtocol
     private let clock: any Clock
+    private let launchAgentManager: LaunchAgentManager
     private var subscriptionTask: Task<Void, Never>?
     private var ageDeadlineTask: Task<Void, Never>?
+    private var countdownTask: Task<Void, Never>?
     private var isRefreshing = false
     private var refreshRequested = false
     private var lifecycleGeneration: UInt = 0
@@ -69,10 +126,15 @@ public final class AppModel: ObservableObject {
     public init(
         client: any DaemonClientProtocol,
         clock: any Clock = SystemClock(),
+        databaseURL: URL? = nil,
+        launchAgentManager: LaunchAgentManager = LaunchAgentManager(),
         startsImmediately: Bool = true
     ) {
         self.client = client
         self.clock = clock
+        self.launchAgentManager = launchAgentManager
+        launchAgentStatus = launchAgentManager.status
+        self.databaseURL = databaseURL
         if startsImmediately {
             startSubscription()
         }
@@ -81,6 +143,7 @@ public final class AppModel: ObservableObject {
     deinit {
         subscriptionTask?.cancel()
         ageDeadlineTask?.cancel()
+        countdownTask?.cancel()
     }
 
     public func stop() {
@@ -91,6 +154,10 @@ public final class AppModel: ObservableObject {
         subscriptionTask = nil
         ageDeadlineTask?.cancel()
         ageDeadlineTask = nil
+        countdownTask?.cancel()
+        countdownTask = nil
+        actionState = .idle
+        actionPlanEvidence = nil
         refreshRequested = false
     }
 
@@ -136,6 +203,14 @@ public final class AppModel: ObservableObject {
         return !finding.dismissed && finding.actionability == .eligible
     }
 
+    public var canConfirmCleanup: Bool {
+        guard connectionState == .connected, !isSnapshotStale,
+            case .preview(let envelope, _) = actionState,
+            envelope.plan.snapshotID == snapshot?.id
+        else { return false }
+        return actionState.canConfirm
+    }
+
     public func refresh() async {
         guard !isStopped else { return }
         refreshRequested = true
@@ -149,6 +224,7 @@ public final class AppModel: ObservableObject {
             do {
                 let update = try await readWireSnapshot()
                 guard acceptsUpdates(from: generation) else { return }
+                invalidatePreviewIfSnapshotChanged(to: update.snapshot.id)
                 snapshot = update.snapshot
                 receipts = update.receipts
                 setConnectionState(.connected)
@@ -161,31 +237,42 @@ public final class AppModel: ObservableObject {
     }
 
     public func dismissPresentedFinding() async {
-        guard !isSnapshotStale, let finding = presentedFinding else { return }
-        actionState = .working
+        guard !isStopped, !isSnapshotStale, let finding = presentedFinding else { return }
+        let generation = lifecycleGeneration
+        cancelActionPreview()
+        actionPlanEvidence = nil
+        actionState = .idle
         do {
             let response = try await client.send(.dismissFinding(finding.id))
+            guard acceptsUpdates(from: generation) else { return }
             try Self.requireSuccess(response)
             actionState = .idle
             await refresh()
         } catch {
-            actionState = .failed(Self.errorDescription(error))
+            guard acceptsUpdates(from: generation) else { return }
+            actionState = .failed(Self.wireFailure(from: error))
         }
     }
 
     public func selectRun(_ runID: RunID, presenting findingID: FindingID? = nil) {
+        cancelActionPreview()
+        actionPlanEvidence = nil
         inspectorRoute = .run(runID)
         presentedFindingID = findingID
         actionState = .idle
     }
 
     public func navigate(to route: InspectorRoute) {
+        cancelActionPreview()
+        actionPlanEvidence = nil
         inspectorRoute = route
         presentedFindingID = nil
         actionState = .idle
     }
 
     public func inspectFinding(_ finding: Finding) {
+        cancelActionPreview()
+        actionPlanEvidence = nil
         if let runID = finding.runIDs.first {
             inspectorRoute = .run(runID)
         } else {
@@ -196,18 +283,171 @@ public final class AppModel: ObservableObject {
     }
 
     public func previewCleanup() async {
-        guard canPreviewCleanup, let findingID = presentedFindingID else { return }
-        actionState = .working
+        guard let findingID = presentedFindingID else { return }
+        await previewCleanup(findingID: findingID)
+    }
+
+    public func previewCleanup(findingID: FindingID) async {
+        guard !isStopped, connectionState == .connected, !isSnapshotStale,
+            !actionState.isInFlight
+        else { return }
+        let generation = lifecycleGeneration
+        countdownTask?.cancel()
+        countdownTask = nil
+        actionPlanEvidence = nil
+        actionState = .loadingPreview(findingID)
         do {
             let response = try await client.send(.planCleanup(findingID))
+            guard acceptsUpdates(from: generation) else { return }
             try Self.requireSuccess(response)
             guard case .plan(let envelope)? = response.body else {
                 throw AppModelError.unexpectedResponse
             }
-            actionState = .preview(envelope)
+            let remaining = Self.secondsRemaining(until: envelope.plan.expiresAt, now: clock.now)
+            let retainsToken = remaining > 0 && envelope.plan.snapshotID == snapshot?.id
+            actionState = .preview(
+                Self.envelope(envelope, retainingToken: retainsToken),
+                secondsRemaining: remaining
+            )
+            actionPlanEvidence = envelope.plan
+            startCountdownIfNeeded()
         } catch {
-            actionState = .failed(Self.errorDescription(error))
+            guard acceptsUpdates(from: generation) else { return }
+            actionState = .failed(Self.wireFailure(from: error))
         }
+    }
+
+    public func tick() async {
+        guard !isStopped, case .preview(let envelope, _) = actionState else { return }
+        let remaining = Self.secondsRemaining(until: envelope.plan.expiresAt, now: clock.now)
+        actionState = .preview(
+            Self.envelope(envelope, retainingToken: remaining > 0),
+            secondsRemaining: remaining
+        )
+        if remaining == 0 {
+            countdownTask?.cancel()
+            countdownTask = nil
+        }
+    }
+
+    public func confirmCleanup() async {
+        guard !isStopped, canConfirmCleanup,
+            case .preview(let envelope, _) = actionState,
+            let token = envelope.confirmationToken
+        else { return }
+        let generation = lifecycleGeneration
+
+        countdownTask?.cancel()
+        countdownTask = nil
+        actionState = .confirming(envelope.plan.id)
+        do {
+            let response = try await client.send(
+                .confirmCleanup(
+                    findingID: envelope.plan.findingID,
+                    confirmationToken: token
+                )
+            )
+            guard acceptsUpdates(from: generation) else { return }
+            try Self.requireSuccess(response)
+            guard case .receipt(let receipt)? = response.body else {
+                throw AppModelError.unexpectedResponse
+            }
+            actionState = .completed(receipt)
+            await refresh()
+        } catch {
+            guard acceptsUpdates(from: generation) else { return }
+            actionState = .failed(Self.wireFailure(from: error))
+        }
+    }
+
+    public func runDemo(_ command: DemoCommand) async {
+        guard !isStopped else { return }
+        let generation = lifecycleGeneration
+        demoState = .working(command)
+        do {
+            let response = try await client.send(.demo(command))
+            guard acceptsUpdates(from: generation) else { return }
+            try Self.requireSuccess(response)
+            guard case .demoStatus(let value)? = response.body else {
+                throw AppModelError.unexpectedResponse
+            }
+            if command == .stop {
+                demoState = .loaded([])
+            } else {
+                demoState = .loaded(try Self.decodeDemoRuns(value))
+            }
+            await refresh()
+        } catch {
+            guard acceptsUpdates(from: generation) else { return }
+            demoState = .failed(Self.wireFailure(from: error))
+        }
+    }
+
+    public func canResetLocalData(typedPhrase: String) -> Bool {
+        typedPhrase == "RESET LOCAL DATA"
+    }
+
+    public func resetLocalData(typedPhrase: String) async {
+        guard !isStopped, canResetLocalData(typedPhrase: typedPhrase), !isResettingLocalData else {
+            return
+        }
+        let generation = lifecycleGeneration
+        isResettingLocalData = true
+        settingsFailure = nil
+        defer { isResettingLocalData = false }
+        do {
+            let response = try await client.send(.resetLocalData)
+            guard acceptsUpdates(from: generation) else { return }
+            try Self.requireSuccess(response)
+            guard response.body == .resetAcknowledged else {
+                throw AppModelError.unexpectedResponse
+            }
+            snapshot = nil
+            receipts = []
+            presentedFindingID = nil
+            inspectorRoute = .settings
+            actionState = .idle
+            actionPlanEvidence = nil
+            cancelActionPreview()
+            await refresh()
+        } catch {
+            guard acceptsUpdates(from: generation) else { return }
+            settingsFailure = Self.wireFailure(from: error)
+        }
+    }
+
+    public func refreshLaunchAgentStatus() {
+        launchAgentStatus = launchAgentManager.status
+    }
+
+    public func registerLaunchAgent() {
+        settingsFailure = nil
+        do {
+            try launchAgentManager.register()
+            refreshLaunchAgentStatus()
+        } catch {
+            settingsFailure = Self.wireFailure(from: error)
+            refreshLaunchAgentStatus()
+        }
+    }
+
+    public func unregisterLaunchAgent() async {
+        guard !isStopped else { return }
+        let generation = lifecycleGeneration
+        settingsFailure = nil
+        do {
+            try await launchAgentManager.unregister()
+            guard acceptsUpdates(from: generation) else { return }
+            refreshLaunchAgentStatus()
+        } catch {
+            guard acceptsUpdates(from: generation) else { return }
+            settingsFailure = Self.wireFailure(from: error)
+            refreshLaunchAgentStatus()
+        }
+    }
+
+    public func openLaunchAgentApprovalSettings() {
+        launchAgentManager.openApprovalSettings()
     }
 
     public func accessibilitySummary(for run: AgentRun) -> String {
@@ -365,6 +605,40 @@ public final class AppModel: ObservableObject {
     private func setConnectionState(_ state: ConnectionState) {
         connectionState = state
         resetAgeDeadline()
+    }
+
+    private func startCountdownIfNeeded() {
+        guard actionState.canConfirm else { return }
+        let clock = self.clock
+        let generation = lifecycleGeneration
+        countdownTask = Task { [weak self, clock] in
+            while !Task.isCancelled {
+                do {
+                    try await clock.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard let self, self.acceptsUpdates(from: generation) else { return }
+                await self.tick()
+                guard self.actionState.confirmationToken != nil else { return }
+            }
+        }
+    }
+
+    private func cancelActionPreview() {
+        countdownTask?.cancel()
+        countdownTask = nil
+    }
+
+    private func invalidatePreviewIfSnapshotChanged(to snapshotID: SnapshotID) {
+        guard case .preview(let envelope, let remaining) = actionState,
+            envelope.plan.snapshotID != snapshotID
+        else { return }
+        cancelActionPreview()
+        actionState = .preview(
+            Self.envelope(envelope, retainingToken: false),
+            secondsRemaining: remaining
+        )
     }
 
     private func acceptsUpdates(from generation: UInt) -> Bool {
@@ -534,6 +808,37 @@ public final class AppModel: ObservableObject {
         "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 
+    private static func secondsRemaining(until expiry: Date, now: Date) -> Int {
+        max(0, Int(ceil(expiry.timeIntervalSince(now))))
+    }
+
+    private static func envelope(
+        _ envelope: PlanEnvelope,
+        retainingToken: Bool
+    ) -> PlanEnvelope {
+        PlanEnvelope(
+            plan: envelope.plan,
+            confirmationToken: retainingToken ? envelope.confirmationToken : nil
+        )
+    }
+
+    private static func decodeDemoRuns(_ value: String) throws -> [DemoRunPresentation] {
+        let registry = try JSONDecoder.groundControl.decode(
+            DemoRegistryPayload.self,
+            from: Data(value.utf8)
+        )
+        return registry.runs.sorted { $0.runID.rawValue < $1.runID.rawValue }
+    }
+
+    private static func wireFailure(from error: any Error) -> WireFailure {
+        if let failure = error as? WireFailure { return failure }
+        return WireFailure(
+            code: .internalError,
+            message: errorDescription(error),
+            retryable: false
+        )
+    }
+
     private static func errorDescription(_ error: any Error) -> String {
         if let failure = error as? WireFailure {
             return failure.message
@@ -545,7 +850,12 @@ public final class AppModel: ObservableObject {
     }
 }
 
-private enum AppModelError: Error {
+private struct DemoRegistryPayload: Codable {
+    let runs: [DemoRunPresentation]
+}
+
+public enum AppModelError: Error, Equatable, Sendable {
     case unexpectedResponse
     case disconnected(String)
+    case noPreview
 }

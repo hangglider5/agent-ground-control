@@ -11,8 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         do {
-            let client = DaemonClient(socketURL: try GroundControlPaths.live().socketURL)
-            let model = AppModel(client: client)
+            let paths = try GroundControlPaths.live()
+            let client = DaemonClient(socketURL: paths.socketURL)
+            let model = AppModel(client: client, databaseURL: paths.databaseURL)
             menuBarController = MenuBarController(model: model)
         } catch {
             NSApp.presentError(error)

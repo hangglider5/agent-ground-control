@@ -121,7 +121,10 @@ let package = Package(
         ),
         .testTarget(
             name: "GroundControlAppTests",
-            dependencies: ["GroundControlUI", "GroundControlModel", "LocalProtocol", "SystemSupport"]
+            dependencies: [
+                "GroundControlUI", "GroundControlModel", "LocalProtocol", "SystemSupport",
+                "AgentCtlCore",
+            ]
         ),
         .testTarget(
             name: "IntegrationTests",
