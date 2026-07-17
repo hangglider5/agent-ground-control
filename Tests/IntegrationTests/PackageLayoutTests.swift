@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 
@@ -22,6 +23,20 @@ final class PackageLayoutTests: XCTestCase {
 
         XCTAssertTrue(script.contains("Invalid output directory name"))
         XCTAssertTrue(script.contains("\".\" | \"..\" | \"/\""))
+    }
+
+    func testPackagingScriptsExposeDefaultInertSignalCheckpoints() throws {
+        let packageScript = try String(
+            contentsOf: repositoryRoot.appendingPathComponent("scripts/package-app.sh"),
+            encoding: .utf8
+        )
+        let dmgScript = try String(
+            contentsOf: repositoryRoot.appendingPathComponent("scripts/make-dmg.sh"),
+            encoding: .utf8
+        )
+
+        XCTAssertTrue(packageScript.contains("AGC_PACKAGE_TEST_SIGNAL_READY_FILE"))
+        XCTAssertTrue(dmgScript.contains("AGC_DMG_TEST_SIGNAL_READY_FILE"))
     }
 
     func testPackagePreflightRejectsRepositoryRootBeforePlistOrTransaction() throws {
@@ -55,6 +70,30 @@ final class PackageLayoutTests: XCTestCase {
             try parentAlias.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
         )
         XCTAssertEqual(try fixture.transactionResidue(), [])
+    }
+
+    func testPackagePreflightRejectsFinalSymlinkToRepositoryBeforePlistOrTransaction() throws {
+        let fixture = try PackagePreflightFixture.make()
+        defer { fixture.remove() }
+
+        let alias = fixture.root.appendingPathComponent("repository alias")
+        try FileManager.default.createSymbolicLink(
+            at: alias,
+            withDestinationURL: fixture.repository
+        )
+        let result = try fixture.run(output: alias)
+
+        XCTAssertEqual(result.status, 65, result.error)
+        XCTAssertTrue(result.error.contains("Output must not contain repository root"))
+        try fixture.assertMarkersUnchanged()
+        XCTAssertTrue(
+            try alias.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
+        )
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: alias.path),
+            fixture.repository.path
+        )
+        XCTAssertEqual(try fixture.transactionResidue(outputName: alias.lastPathComponent), [])
     }
 
     func testPackagePreflightAllowsOrdinaryRepositoryDescendant() throws {
@@ -124,6 +163,34 @@ final class PackageLayoutTests: XCTestCase {
         XCTAssertTrue(result.error.contains("retrying transaction cleanup at exit"))
         XCTAssertTrue(result.app.exists("Contents/MacOS/GroundControlApp"))
         XCTAssertEqual(try result.app.transactionResidue(), [])
+    }
+
+    func testPackageSignalsExitConventionallyAndPreserveExistingOutput() throws {
+        for signal in ScriptSignal.all {
+            try {
+                let fixture = try PackageSignalFixture.make(signalName: signal.name)
+                defer { fixture.remove() }
+
+                let result = try fixture.run(signal: signal)
+
+                XCTAssertTrue(result.readyObserved, signal.name)
+                XCTAssertTrue(result.exitedPromptly, signal.name)
+                XCTAssertEqual(result.command.status, signal.expectedStatus, result.command.error)
+                XCTAssertEqual(result.terminationReason, .exit)
+                XCTAssertEqual(
+                    try Data(contentsOf: fixture.output.appendingPathComponent("old-output-marker")),
+                    Data("old output".utf8)
+                )
+                XCTAssertFalse(
+                    FileManager.default.fileExists(
+                        atPath: fixture.output.appendingPathComponent(
+                            "Agent Ground Control.app"
+                        ).path
+                    )
+                )
+                XCTAssertEqual(try fixture.residue(), [])
+            }()
+        }
     }
 
     func testSigningFailurePreservesExistingOutput() throws {
@@ -350,6 +417,35 @@ final class PackageLayoutTests: XCTestCase {
         XCTAssertTrue(script.contains("/bin/mv -f \"$CANDIDATE\" \"$FINAL_DMG\""))
     }
 
+    func testDiskImageSignalsExitConventionallyAndPreserveExistingImage() throws {
+        for signal in ScriptSignal.all {
+            try {
+                let fixture = try DMGSignalFixture.make(signalName: signal.name)
+                defer { fixture.remove() }
+
+                let result = try fixture.run(signal: signal)
+
+                XCTAssertTrue(result.readyObserved)
+                XCTAssertTrue(result.exitedPromptly)
+                XCTAssertEqual(result.command.status, signal.expectedStatus, result.command.error)
+                XCTAssertEqual(result.terminationReason, .exit)
+                XCTAssertEqual(
+                    try Data(contentsOf: fixture.image),
+                    Data("existing image".utf8)
+                )
+                XCTAssertEqual(try fixture.residue(), [])
+                let mounts = try ScriptRunner.run(
+                    executable: URL(fileURLWithPath: "/sbin/mount"),
+                    arguments: [],
+                    currentDirectory: fixture.root,
+                    environment: PackageEnvironment.sanitized()
+                )
+                XCTAssertEqual(mounts.status, 0, mounts.error)
+                XCTAssertFalse(mounts.output.contains(fixture.root.lastPathComponent))
+            }()
+        }
+    }
+
     private func dmgTransactionResidue(in output: URL) throws -> [String] {
         guard FileManager.default.fileExists(atPath: output.path) else {
             return []
@@ -473,6 +569,62 @@ private enum PackageFixture {
     }
 }
 
+private struct PackageSignalFixture {
+    let root: URL
+    let output: URL
+    let readyFile: URL
+
+    static func make(signalName: String) throws -> PackageSignalFixture {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "agc package signal \(signalName) \(UUID().uuidString)",
+            isDirectory: true
+        )
+        let output = root.appendingPathComponent("dist", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        try Data("old output".utf8).write(
+            to: output.appendingPathComponent("old-output-marker")
+        )
+        return PackageSignalFixture(
+            root: root,
+            output: output,
+            readyFile: root.appendingPathComponent("ready")
+        )
+    }
+
+    func run(signal: ScriptSignal) throws -> SignalCommandResult {
+        let repository = URL(
+            fileURLWithPath: FileManager.default.currentDirectoryPath,
+            isDirectory: true
+        )
+        var environment = PackageEnvironment.sanitized()
+        environment["AGC_PACKAGE_TEST_SIGNAL_READY_FILE"] = readyFile.path
+        return try SignalScriptRunner.run(
+            executable: URL(fileURLWithPath: "/bin/bash"),
+            arguments: [
+                repository.appendingPathComponent("scripts/package-app.sh").path,
+                "--configuration", "debug",
+                "--output", output.path,
+            ],
+            currentDirectory: repository,
+            environment: environment,
+            readyFile: readyFile,
+            signal: signal.value
+        )
+    }
+
+    func residue() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: root.path)
+            .filter {
+                $0.hasPrefix(".dist.stage.") || $0.hasPrefix(".agc-package-")
+            }
+            .sorted()
+    }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: root)
+    }
+}
+
 private enum PackagePreflightFixture {
     static func make() throws -> PreflightFixture {
         let sourceRepository = URL(
@@ -558,12 +710,15 @@ private struct PreflightFixture {
         )
     }
 
-    func transactionResidue() throws -> [String] {
+    func transactionResidue(outputName: String? = nil) throws -> [String] {
         let parent = root.deletingLastPathComponent()
-        let prefixes = [
+        var prefixes = [
             ".\(root.lastPathComponent).stage.",
             ".\(repository.lastPathComponent).stage.",
         ]
+        if let outputName {
+            prefixes.append(".\(outputName).stage.")
+        }
         let candidates =
             try FileManager.default.contentsOfDirectory(atPath: root.path)
             + FileManager.default.contentsOfDirectory(atPath: parent.path)
@@ -641,6 +796,66 @@ private struct SignedAppFixture {
 
     func remove() {
         try? FileManager.default.removeItem(at: root)
+    }
+}
+
+private struct DMGSignalFixture {
+    let signedApp: SignedAppFixture
+    let output: URL
+    let image: URL
+    let readyFile: URL
+
+    var root: URL {
+        signedApp.root
+    }
+
+    static func make(signalName: String) throws -> DMGSignalFixture {
+        let signedApp = try DMGFixture.makeSignedApp()
+        let output = signedApp.root.appendingPathComponent("dmg output", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let image = output.appendingPathComponent("Agent-Ground-Control.dmg")
+        try Data("existing image".utf8).write(to: image)
+        return DMGSignalFixture(
+            signedApp: signedApp,
+            output: output,
+            image: image,
+            readyFile: signedApp.root.appendingPathComponent("ready \(signalName)")
+        )
+    }
+
+    func run(signal: ScriptSignal) throws -> SignalCommandResult {
+        let repository = URL(
+            fileURLWithPath: FileManager.default.currentDirectoryPath,
+            isDirectory: true
+        )
+        var environment = PackageEnvironment.sanitized()
+        environment["AGC_DMG_TEST_SIGNAL_READY_FILE"] = readyFile.path
+        return try SignalScriptRunner.run(
+            executable: URL(fileURLWithPath: "/bin/bash"),
+            arguments: [
+                repository.appendingPathComponent("scripts/make-dmg.sh").path,
+                "--app", signedApp.app.path,
+                "--output", output.path,
+            ],
+            currentDirectory: repository,
+            environment: environment,
+            readyFile: readyFile,
+            signal: signal.value
+        )
+    }
+
+    func residue() throws -> [String] {
+        let rootEntries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        let outputEntries = try FileManager.default.contentsOfDirectory(atPath: output.path)
+        return (rootEntries + outputEntries)
+            .filter {
+                $0.hasPrefix(".agc-dmg-stage.") || $0.hasPrefix(".agc-dmg-output.")
+            }
+            .sorted()
+    }
+
+    func remove() {
+        signedApp.remove()
     }
 }
 
@@ -756,8 +971,123 @@ private enum PackageEnvironment {
         environment.removeValue(forKey: "AGC_NOTARY_TEAM_ID")
         environment.removeValue(forKey: "AGC_PACKAGE_TEST_EXIT_AFTER_COMMIT")
         environment.removeValue(forKey: "AGC_PACKAGE_TEST_FAIL_IMMEDIATE_CLEANUP")
+        environment.removeValue(forKey: "AGC_PACKAGE_TEST_SIGNAL_READY_FILE")
         environment.removeValue(forKey: "AGC_DMG_TEST_DEVICE_RECORD")
+        environment.removeValue(forKey: "AGC_DMG_TEST_SIGNAL_READY_FILE")
         return environment
+    }
+}
+
+private enum SignalScriptRunner {
+    static func run(
+        executable: URL,
+        arguments: [String],
+        currentDirectory: URL,
+        environment: [String: String],
+        readyFile: URL,
+        signal: Int32
+    ) throws -> SignalCommandResult {
+        let captureDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agc signal capture \(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: captureDirectory,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: captureDirectory) }
+
+        let standardOutputURL = captureDirectory.appendingPathComponent("stdout")
+        let standardErrorURL = captureDirectory.appendingPathComponent("stderr")
+        try Data().write(to: standardOutputURL)
+        try Data().write(to: standardErrorURL)
+        let standardOutput = try FileHandle(forWritingTo: standardOutputURL)
+        let standardError = try FileHandle(forWritingTo: standardErrorURL)
+        let standardInput = Pipe()
+
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.currentDirectoryURL = currentDirectory
+        process.environment = environment
+        process.standardInput = standardInput
+        process.standardOutput = standardOutput
+        process.standardError = standardError
+        let terminated = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            terminated.signal()
+        }
+
+        try process.run()
+        let initialReady = waitForFile(readyFile, timeout: 5)
+        if initialReady {
+            try Data().write(to: URL(fileURLWithPath: readyFile.path + ".continue"))
+            try standardInput.fileHandleForWriting.write(contentsOf: Data("\n".utf8))
+        }
+        let readyObserved =
+            initialReady
+            && waitForFile(URL(fileURLWithPath: readyFile.path + ".armed"), timeout: 5)
+        if readyObserved {
+            _ = Darwin.kill(process.processIdentifier, signal)
+        } else {
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+        }
+        let exitedPromptly = terminated.wait(timeout: .now() + 5) == .success
+        if !exitedPromptly {
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+            _ = terminated.wait(timeout: .now() + 5)
+        }
+        try? standardInput.fileHandleForWriting.close()
+        process.waitUntilExit()
+        try standardOutput.close()
+        try standardError.close()
+
+        return SignalCommandResult(
+            command: ScriptCommandResult(
+                status: process.terminationStatus,
+                output: String(
+                    data: try Data(contentsOf: standardOutputURL),
+                    encoding: .utf8
+                ) ?? "",
+                error: String(
+                    data: try Data(contentsOf: standardErrorURL),
+                    encoding: .utf8
+                ) ?? ""
+            ),
+            terminationReason: process.terminationReason,
+            readyObserved: readyObserved,
+            exitedPromptly: exitedPromptly
+        )
+    }
+
+    private static func waitForFile(_ file: URL, timeout: TimeInterval) -> Bool {
+        if FileManager.default.fileExists(atPath: file.path) {
+            return true
+        }
+        let descriptor = Darwin.open(file.deletingLastPathComponent().path, O_EVTONLY)
+        guard descriptor >= 0 else {
+            return false
+        }
+        let ready = DispatchSemaphore(value: 0)
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor,
+            eventMask: [.write, .extend, .attrib, .rename],
+            queue: DispatchQueue.global()
+        )
+        source.setEventHandler {
+            if FileManager.default.fileExists(atPath: file.path) {
+                ready.signal()
+            }
+        }
+        source.setCancelHandler {
+            Darwin.close(descriptor)
+        }
+        source.resume()
+        if FileManager.default.fileExists(atPath: file.path) {
+            ready.signal()
+        }
+        let observed = ready.wait(timeout: .now() + timeout) == .success
+        source.cancel()
+        return observed
     }
 }
 
@@ -809,6 +1139,25 @@ private enum ScriptRunner {
             error: String(data: try Data(contentsOf: standardErrorURL), encoding: .utf8) ?? ""
         )
     }
+}
+
+private struct ScriptSignal {
+    let name: String
+    let value: Int32
+    let expectedStatus: Int32
+
+    static let all = [
+        ScriptSignal(name: "HUP", value: SIGHUP, expectedStatus: 129),
+        ScriptSignal(name: "INT", value: SIGINT, expectedStatus: 130),
+        ScriptSignal(name: "TERM", value: SIGTERM, expectedStatus: 143),
+    ]
+}
+
+private struct SignalCommandResult {
+    let command: ScriptCommandResult
+    let terminationReason: Process.TerminationReason
+    let readyObserved: Bool
+    let exitedPromptly: Bool
 }
 
 private struct ScriptCommandResult {

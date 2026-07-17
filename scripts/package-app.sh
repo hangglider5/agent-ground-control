@@ -89,17 +89,33 @@ canonicalize_future_directory() {
 }
 
 reject_repository_container() {
+    local candidate="${1:-$OUTPUT}"
+
     case "$REPOSITORY_ROOT" in
-        "$OUTPUT" | "$OUTPUT/"*)
-            echo "Output must not contain repository root: $OUTPUT" >&2
+        "$candidate" | "$candidate/"*)
+            echo "Output must not contain repository root: $candidate" >&2
             exit 65
             ;;
     esac
 }
 
+preflight_output() {
+    local resolved_output
+
+    if [ -L "$OUTPUT" ]; then
+        if [ -d "$OUTPUT" ]; then
+            resolved_output="$(cd "$OUTPUT" && pwd -P)"
+            reject_repository_container "$resolved_output"
+        fi
+        echo "Output must not be a symbolic link: $OUTPUT" >&2
+        exit 65
+    fi
+    reject_repository_container
+}
+
 OUTPUT_PARENT="$(canonicalize_future_directory "$OUTPUT_PARENT")"
 OUTPUT="$OUTPUT_PARENT/$OUTPUT_NAME"
-reject_repository_container
+preflight_output
 
 cd "$REPOSITORY_ROOT"
 
@@ -111,7 +127,7 @@ cd "$REPOSITORY_ROOT"
 /bin/mkdir -p "$OUTPUT_PARENT"
 OUTPUT_PARENT="$(cd "$OUTPUT_PARENT" && pwd -P)"
 OUTPUT="$OUTPUT_PARENT/$OUTPUT_NAME"
-reject_repository_container
+preflight_output
 
 if [ -L "$OUTPUT" ]; then
     echo "Output must not be a symbolic link: $OUTPUT" >&2
@@ -150,17 +166,56 @@ cleanup_transaction() {
     return 1
 }
 
+SIGNAL_EXIT_STATUS=""
+
 cleanup() {
     local status=$?
+    local cleanup_failed=0
 
     trap - EXIT HUP INT TERM
     if ! cleanup_transaction retry; then
         echo "Failed to remove packaging transaction: $TRANSACTION_DIRECTORY" >&2
+        cleanup_failed=1
+    fi
+    if [ -n "$SIGNAL_EXIT_STATUS" ]; then
+        status="$SIGNAL_EXIT_STATUS"
+    elif [ "$cleanup_failed" -ne 0 ]; then
         status=1
     fi
     exit "$status"
 }
-trap cleanup EXIT HUP INT TERM
+
+on_signal() {
+    local status="$1"
+
+    trap - HUP INT TERM
+    SIGNAL_EXIT_STATUS="$status"
+    if ! cleanup_transaction retry; then
+        echo "Warning: retrying packaging cleanup at exit: $TRANSACTION_DIRECTORY" >&2
+    fi
+    exit "$status"
+}
+
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+wait_at_signal_checkpoint() {
+    local ready_file="${AGC_PACKAGE_TEST_SIGNAL_READY_FILE:-}"
+
+    [ -n "$ready_file" ] || return 0
+    : >"$ready_file"
+    while [ ! -e "$ready_file.continue" ]; do
+        IFS= read -r _ || true
+    done
+    : >"$ready_file.armed"
+    while :; do
+        IFS= read -r _ || true
+    done
+}
+
+wait_at_signal_checkpoint
 
 /bin/cat >"$ATOMIC_REPLACE_SOURCE" <<'AGC_ATOMIC_REPLACE_C'
 #define _DARWIN_C_SOURCE

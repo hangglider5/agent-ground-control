@@ -122,17 +122,87 @@ validate_final_destination() {
     fi
 }
 
-cleanup() {
-    if [ -n "${STAGE:-}" ] && [ -d "$STAGE" ]; then
-        /bin/rm -rf "$STAGE"
+cleanup_paths() {
+    local failed=0
+
+    if [ -n "${STAGE:-}" ]; then
+        if [ -e "$STAGE" ] || [ -L "$STAGE" ]; then
+            if /bin/rm -rf "$STAGE" && [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ]; then
+                STAGE=""
+            else
+                failed=1
+            fi
+        else
+            STAGE=""
+        fi
     fi
-    if [ -n "${TRANSACTION:-}" ] && [ -d "$TRANSACTION" ]; then
-        /bin/rm -rf "$TRANSACTION"
+    if [ -n "${TRANSACTION:-}" ]; then
+        if [ -e "$TRANSACTION" ] || [ -L "$TRANSACTION" ]; then
+            if /bin/rm -rf "$TRANSACTION" \
+                && [ ! -e "$TRANSACTION" ] \
+                && [ ! -L "$TRANSACTION" ]; then
+                TRANSACTION=""
+            else
+                failed=1
+            fi
+        else
+            TRANSACTION=""
+        fi
     fi
+    return "$failed"
 }
-trap cleanup EXIT HUP INT TERM
+
+SIGNAL_EXIT_STATUS=""
+
+cleanup() {
+    local status=$?
+    local cleanup_failed=0
+
+    trap - EXIT HUP INT TERM
+    if ! cleanup_paths; then
+        echo "Failed to remove DMG staging transaction." >&2
+        cleanup_failed=1
+    fi
+    if [ -n "$SIGNAL_EXIT_STATUS" ]; then
+        status="$SIGNAL_EXIT_STATUS"
+    elif [ "$cleanup_failed" -ne 0 ]; then
+        status=1
+    fi
+    exit "$status"
+}
+
+on_signal() {
+    local status="$1"
+
+    trap - HUP INT TERM
+    SIGNAL_EXIT_STATUS="$status"
+    if ! cleanup_paths; then
+        echo "Warning: retrying DMG cleanup at exit." >&2
+    fi
+    exit "$status"
+}
+
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+wait_at_signal_checkpoint() {
+    local ready_file="${AGC_DMG_TEST_SIGNAL_READY_FILE:-}"
+
+    [ -n "$ready_file" ] || return 0
+    : >"$ready_file"
+    while [ ! -e "$ready_file.continue" ]; do
+        IFS= read -r _ || true
+    done
+    : >"$ready_file.armed"
+    while :; do
+        IFS= read -r _ || true
+    done
+}
 
 validate_final_destination
+wait_at_signal_checkpoint
 
 /usr/bin/ditto "$APP" "$STAGE/Agent Ground Control.app"
 /bin/ln -s /Applications "$STAGE/Applications"
