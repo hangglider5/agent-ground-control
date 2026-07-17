@@ -2,10 +2,10 @@ import AppKit
 import Foundation
 import GroundControlModel
 import LocalProtocol
-import SystemSupport
 import Testing
 
 @testable import GroundControlUI
+@testable import SystemSupport
 
 @MainActor
 struct AppModelTests {
@@ -317,6 +317,32 @@ struct AppModelTests {
     }
 
     @Test
+    func stopRejectsSnapshotResultThatWasBlockedBeforeStop() async {
+        let snapshot = RuntimeSnapshot.fixture(
+            id: "blocked-before-stop",
+            runs: [.fixture(id: "run-1", displayName: "Must not publish")]
+        )
+        let clock = TestClock(now: snapshot.observedAt)
+        let client = ControlledRefreshClient(snapshot: snapshot)
+        let model = AppModel(
+            client: client,
+            clock: clock,
+            startsImmediately: false
+        )
+        let refresh = Task { await model.refresh() }
+        await client.waitForSnapshotRequests(1)
+
+        model.stop()
+        await client.releaseFirstSnapshotRequest()
+        await refresh.value
+
+        #expect(model.snapshot == nil)
+        #expect(model.receipts.isEmpty)
+        #expect(model.connectionState == .connecting)
+        #expect(clock.pendingSleeperCount == 0)
+    }
+
+    @Test
     func findingForCurrentRunAtomicallyLeavesAllFindingsForRunRoute() async {
         let run = AgentRun.fixture(id: "run-1", displayName: "Run 1")
         let finding = Finding.fixture(id: "finding-1", runIDs: [run.id])
@@ -337,8 +363,17 @@ struct AppModelTests {
     }
 
     @Test
-    func findingWithoutRunRemainsOnFindingsRouteWithContext() async {
-        let finding = Finding.fixture(id: "finding-without-run")
+    func findingWithoutRunOpensVisibleDetailRouteWithCanonicalEvidence() async {
+        let evidence = EvidenceReference(
+            source: "worktree_path",
+            key: "/Users/example/project/.worktrees/no-run",
+            confidence: .verified,
+            observedAt: Date(timeIntervalSince1970: 100)
+        )
+        let finding = Finding.fixture(
+            id: "finding-without-run",
+            evidence: [evidence]
+        )
         let snapshot = RuntimeSnapshot.fixture(findings: [finding])
         let model = AppModel(
             client: FakeDaemonClient(snapshot: snapshot),
@@ -349,8 +384,19 @@ struct AppModelTests {
 
         model.inspectFinding(finding)
 
-        #expect(model.inspectorRoute == .findings)
+        #expect(model.inspectorRoute == .finding(finding.id))
         #expect(model.presentedFindingID == finding.id)
+        let detail = model.findingDetailPresentation(for: finding.id)
+        #expect(detail?.title == "Orphan Process Tree")
+        #expect(
+            detail?.evidence == [
+                EvidencePresentation(
+                    title: "Worktree path",
+                    value: "…/project/.worktrees/no-run",
+                    confidenceLabel: "Verified confidence"
+                )
+            ]
+        )
     }
 
     @Test
@@ -714,7 +760,8 @@ extension Finding {
         id: String,
         actionability: FindingActionability = .eligible,
         dismissed: Bool = false,
-        runIDs: [RunID] = []
+        runIDs: [RunID] = [],
+        evidence: [EvidenceReference] = []
     ) -> Finding {
         Finding(
             id: FindingID(id),
@@ -724,7 +771,7 @@ extension Finding {
             runIDs: runIDs,
             resourceIDs: [],
             ruleVersion: "1",
-            evidence: [],
+            evidence: evidence,
             firstObservedAt: Date(timeIntervalSince1970: 90),
             lastObservedAt: Date(timeIntervalSince1970: 100),
             dismissed: dismissed

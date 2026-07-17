@@ -13,11 +13,26 @@ extension DaemonClientProtocol {
     }
 }
 
+struct DaemonClientHooks: Sendable {
+    let beforeSubscriptionConnect: @Sendable () -> Void
+
+    init(beforeSubscriptionConnect: @escaping @Sendable () -> Void = {}) {
+        self.beforeSubscriptionConnect = beforeSubscriptionConnect
+    }
+}
+
 public final class DaemonClient: DaemonClientProtocol, @unchecked Sendable {
     private let socketURL: URL
+    private let hooks: DaemonClientHooks
 
     public init(socketURL: URL) {
         self.socketURL = socketURL
+        hooks = DaemonClientHooks()
+    }
+
+    init(socketURL: URL, hooks: DaemonClientHooks) {
+        self.socketURL = socketURL
+        self.hooks = hooks
     }
 
     public func send(_ body: RequestBody) async throws -> WireResponse {
@@ -72,9 +87,16 @@ public final class DaemonClient: DaemonClientProtocol, @unchecked Sendable {
 
     public func subscribedEvents() async throws -> AsyncThrowingStream<WireEvent, Error> {
         let socketURL = self.socketURL
-        let connection = try await Task.detached {
+        let hooks = self.hooks
+        let holder = EventTaskHolder()
+        let handshakeTask = Task.detached {
+            hooks.beforeSubscriptionConnect()
             let opened = try UnixSocketConnection.connect(to: socketURL)
+            guard holder.setConnection(opened) else {
+                throw CancellationError()
+            }
             do {
+                try Task.checkCancellation()
                 let requestID = UUID().uuidString.lowercased()
                 try opened.writeAll(
                     FrameCodec().encode(WireRequest(requestID: requestID, body: .subscribe))
@@ -92,15 +114,22 @@ public final class DaemonClient: DaemonClientProtocol, @unchecked Sendable {
                 return opened
             } catch {
                 opened.close()
+                holder.clearConnection()
                 throw error
             }
-        }.value
+        }
+        let connection = try await withTaskCancellationHandler {
+            let connection = try await handshakeTask.value
+            try Task.checkCancellation()
+            return connection
+        } onCancel: {
+            handshakeTask.cancel()
+            holder.cancel()
+        }
 
-        let holder = EventTaskHolder()
         return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(64)) { continuation in
             let task = Task.detached {
                 do {
-                    holder.setConnection(connection)
                     while !Task.isCancelled {
                         let event = try FrameCodec().decode(
                             WireEvent.self,
@@ -145,14 +174,34 @@ private final class EventTaskHolder: @unchecked Sendable {
     private let lock = NSLock()
     private var task: Task<Void, Never>?
     private var connection: UnixSocketConnection?
+    private var isCancelled = false
 
-    func setTask(_ task: Task<Void, Never>) { lock.withLock { self.task = task } }
-    func setConnection(_ connection: UnixSocketConnection) {
-        lock.withLock { self.connection = connection }
+    func setTask(_ task: Task<Void, Never>) {
+        let cancelNow = lock.withLock { () -> Bool in
+            guard !isCancelled else { return true }
+            self.task = task
+            return false
+        }
+        if cancelNow { task.cancel() }
     }
+
+    func setConnection(_ connection: UnixSocketConnection) -> Bool {
+        let closeNow = lock.withLock { () -> Bool in
+            guard !isCancelled else { return true }
+            self.connection = connection
+            return false
+        }
+        if closeNow { connection.close() }
+        return !closeNow
+    }
+
     func clearConnection() { lock.withLock { connection = nil } }
+
     func cancel() {
-        let state = lock.withLock { (task, connection) }
+        let state = lock.withLock { () -> (Task<Void, Never>?, UnixSocketConnection?) in
+            isCancelled = true
+            return (task, connection)
+        }
         state.0?.cancel()
         state.1?.close()
     }

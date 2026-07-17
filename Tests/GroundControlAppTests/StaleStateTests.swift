@@ -80,4 +80,48 @@ struct StaleStateTests {
         #expect(publicationCount == 1)
         withExtendedLifetime(publication) {}
     }
+
+    @Test
+    func agePublicationContinuesFromSixToSixtySixSecondsWithoutBusyLoop() async {
+        let snapshot = RuntimeSnapshot.fixture(
+            observedAt: Date(timeIntervalSince1970: 100)
+        )
+        let clock = TestClock(now: snapshot.observedAt)
+        let model = AppModel(
+            client: FakeDaemonClient(snapshot: snapshot),
+            clock: clock,
+            startsImmediately: false
+        )
+        await model.refresh()
+
+        var renderedAges: [String] = []
+        let publication = model.objectWillChange.sink {
+            renderedAges.append(AppModel.updatedDescription(age: model.snapshotAge))
+        }
+        for _ in 0..<100 where clock.pendingSleeperCount == 0 {
+            await Task.yield()
+        }
+
+        clock.advance(by: .seconds(6))
+        for _ in 0..<100 where renderedAges.count < 1 {
+            await Task.yield()
+        }
+        #expect(renderedAges == ["Updated 6s ago"])
+        for _ in 0..<100 where clock.pendingSleeperCount == 0 {
+            await Task.yield()
+        }
+        #expect(clock.pendingSleeperCount == 1)
+
+        clock.advance(by: .seconds(60))
+        for _ in 0..<100 where renderedAges.count < 2 {
+            await Task.yield()
+        }
+        for _ in 0..<100 where clock.pendingSleeperCount == 0 {
+            await Task.yield()
+        }
+
+        #expect(renderedAges == ["Updated 6s ago", "Updated 1m ago"])
+        #expect(clock.pendingSleeperCount == 1)
+        withExtendedLifetime(publication) {}
+    }
 }

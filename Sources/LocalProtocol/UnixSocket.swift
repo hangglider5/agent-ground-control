@@ -16,13 +16,16 @@ private let socketCreationLock = NSLock()
 struct UnixSocketHooks: Sendable {
     let beforeStaleQuarantine: @Sendable (URL) throws -> Void
     let beforeOwnedSocketCleanup: @Sendable (URL) throws -> Void
+    let afterSubscriptionCommittedBeforeWriter: @Sendable () -> Void
 
     init(
         beforeStaleQuarantine: @escaping @Sendable (URL) throws -> Void = { _ in },
-        beforeOwnedSocketCleanup: @escaping @Sendable (URL) throws -> Void = { _ in }
+        beforeOwnedSocketCleanup: @escaping @Sendable (URL) throws -> Void = { _ in },
+        afterSubscriptionCommittedBeforeWriter: @escaping @Sendable () -> Void = {}
     ) {
         self.beforeStaleQuarantine = beforeStaleQuarantine
         self.beforeOwnedSocketCleanup = beforeOwnedSocketCleanup
+        self.afterSubscriptionCommittedBeforeWriter = afterSubscriptionCommittedBeforeWriter
     }
 }
 

@@ -410,6 +410,135 @@ final class UnixSocketTests: XCTestCase {
         try await waitUntil { server.subscriberCount == 0 }
         await server.stop()
     }
+
+    func testSubscriptionCommitMakesImmediatePublishFollowAcknowledgment() async throws {
+        let paths = try makePaths()
+        let transitionReached = DispatchSemaphore(value: 0)
+        let publishCompleted = DispatchSemaphore(value: 0)
+        let server = try DaemonServer(
+            socketURL: paths.socketURL,
+            hooks: UnixSocketHooks(
+                afterSubscriptionCommittedBeforeWriter: {
+                    transitionReached.signal()
+                    _ = publishCompleted.wait(timeout: .now() + 2)
+                }
+            )
+        )
+        try await server.start { request in
+            .success(requestID: request.requestID, body: .subscribed)
+        }
+        let client = DaemonClient(socketURL: paths.socketURL)
+        let subscription = Task { try await client.subscribedEvents() }
+
+        XCTAssertEqual(transitionReached.wait(timeout: .now() + 2), .success)
+        let expected = WireEvent.snapshotChanged(SnapshotID("snapshot:immediate"))
+        await server.publish(expected)
+        publishCompleted.signal()
+
+        let stream = try await subscription.value
+        let received = expectation(description: "immediate event delivered after acknowledgment")
+        let eventTask = Task {
+            for try await event in stream {
+                XCTAssertEqual(event, expected)
+                received.fulfill()
+                return
+            }
+        }
+        await fulfillment(of: [received], timeout: 2)
+        eventTask.cancel()
+        await server.stop()
+    }
+
+    func testCancellingNeverAcknowledgedSubscriptionClosesHandshakeConnection() async throws {
+        let paths = try makePaths()
+        let listener = try createListeningSocket(at: paths.socketURL)
+        let accepted = DispatchSemaphore(value: 0)
+        let peerClosed = DispatchSemaphore(value: 0)
+        let acceptedDescriptor = LockedDescriptor()
+        let serverTask = Task.detached {
+            let peer = Darwin.accept(listener, nil, nil)
+            guard peer >= 0 else { return }
+            acceptedDescriptor.set(peer)
+            var bytes = [UInt8](repeating: 0, count: 16_384)
+            _ = Darwin.read(peer, &bytes, bytes.count)
+            accepted.signal()
+            if Darwin.read(peer, &bytes, bytes.count) <= 0 {
+                peerClosed.signal()
+            }
+            acceptedDescriptor.close()
+        }
+        let subscription = Task {
+            try await DaemonClient(socketURL: paths.socketURL).subscribedEvents()
+        }
+
+        let acceptResult = await waitForSemaphore(accepted, timeout: .now() + 2)
+        XCTAssertEqual(acceptResult, .success)
+        subscription.cancel()
+        let closeResult = await waitForSemaphore(peerClosed, timeout: .now() + 0.5)
+        if closeResult != .success {
+            acceptedDescriptor.close()
+        }
+
+        XCTAssertEqual(closeResult, .success)
+        do {
+            _ = try await subscription.value
+            XCTFail("Expected the cancelled handshake to terminate")
+        } catch {
+            // Cancellation closes the blocking socket; the exact transport error is not public API.
+        }
+        await serverTask.value
+        _ = Darwin.close(listener)
+        _ = unlink(paths.socketURL.path)
+    }
+
+    func testCancellationBeforeConnectionRegistrationClosesLaterConnection() async throws {
+        let paths = try makePaths()
+        let listener = try createListeningSocket(at: paths.socketURL)
+        let hookReached = DispatchSemaphore(value: 0)
+        let releaseConnect = DispatchSemaphore(value: 0)
+        let peerClosed = DispatchSemaphore(value: 0)
+        let acceptedDescriptor = LockedDescriptor()
+        let serverTask = Task.detached {
+            let peer = Darwin.accept(listener, nil, nil)
+            guard peer >= 0 else { return }
+            acceptedDescriptor.set(peer)
+            var byte: UInt8 = 0
+            if Darwin.read(peer, &byte, 1) <= 0 {
+                peerClosed.signal()
+            }
+            acceptedDescriptor.close()
+        }
+        let client = DaemonClient(
+            socketURL: paths.socketURL,
+            hooks: DaemonClientHooks(
+                beforeSubscriptionConnect: {
+                    hookReached.signal()
+                    _ = releaseConnect.wait(timeout: .now() + 2)
+                }
+            )
+        )
+        let subscription = Task { try await client.subscribedEvents() }
+
+        let hookResult = await waitForSemaphore(hookReached, timeout: .now() + 2)
+        XCTAssertEqual(hookResult, .success)
+        subscription.cancel()
+        releaseConnect.signal()
+        let closeResult = await waitForSemaphore(peerClosed, timeout: .now() + 2)
+        if closeResult != .success {
+            acceptedDescriptor.close()
+        }
+
+        XCTAssertEqual(closeResult, .success)
+        do {
+            _ = try await subscription.value
+            XCTFail("Expected cancellation before registration to terminate")
+        } catch {
+            // Cancellation is the contract; the exact transport error is intentionally private.
+        }
+        await serverTask.value
+        _ = Darwin.close(listener)
+        _ = unlink(paths.socketURL.path)
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {
@@ -417,6 +546,33 @@ private final class LockedCounter: @unchecked Sendable {
     private var storage = 0
     var value: Int { lock.withLock { storage } }
     func increment() { lock.withLock { storage += 1 } }
+}
+
+private final class LockedDescriptor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var descriptor: Int32 = -1
+
+    func set(_ descriptor: Int32) {
+        let shouldClose = lock.withLock { () -> Bool in
+            guard self.descriptor == -1 else { return true }
+            self.descriptor = descriptor
+            return false
+        }
+        if shouldClose {
+            _ = Darwin.close(descriptor)
+        }
+    }
+
+    func close() {
+        let descriptor = lock.withLock { () -> Int32 in
+            let result = self.descriptor
+            self.descriptor = -2
+            return result
+        }
+        guard descriptor >= 0 else { return }
+        _ = shutdown(descriptor, SHUT_RDWR)
+        _ = Darwin.close(descriptor)
+    }
 }
 
 private func makePaths() throws -> GroundControlPaths {
@@ -515,6 +671,17 @@ private func waitUntil(
         try await clock.sleep(for: .milliseconds(10))
     }
     XCTFail("Timed out waiting for condition")
+}
+
+private func waitForSemaphore(
+    _ semaphore: DispatchSemaphore,
+    timeout: DispatchTime
+) async -> DispatchTimeoutResult {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().async {
+            continuation.resume(returning: semaphore.wait(timeout: timeout))
+        }
+    }
 }
 
 private func XCTAssertThrowsErrorAsync<T>(

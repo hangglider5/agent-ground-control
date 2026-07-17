@@ -152,9 +152,14 @@ public final class DaemonServer: @unchecked Sendable {
                 continue
             }
             do {
-                peer.enqueue(try FrameCodec().encode(response))
+                let frame = try FrameCodec().encode(response)
                 if request.body == .subscribe, response.body == .subscribed {
-                    peer.isSubscribed = true
+                    peer.commitSubscription(
+                        acknowledgment: frame,
+                        afterCommitBeforeWriter: hooks.afterSubscriptionCommittedBeforeWriter
+                    )
+                } else {
+                    peer.enqueue(frame)
                 }
             } catch {
                 peer.enqueue(
@@ -196,8 +201,30 @@ private final class Peer: @unchecked Sendable {
     }
 
     var isSubscribed: Bool {
-        get { lock.withLock { subscribed } }
-        set { lock.withLock { subscribed = newValue } }
+        lock.withLock { subscribed }
+    }
+
+    func commitSubscription(
+        acknowledgment: Data,
+        afterCommitBeforeWriter: @Sendable () -> Void
+    ) {
+        let action = lock.withLock { () -> Int in
+            guard !closed else { return 0 }
+            guard queue.count < 64 else { return -1 }
+            subscribed = true
+            queue.append(acknowledgment)
+            guard !writerRunning else { return 0 }
+            writerRunning = true
+            return 1
+        }
+        if action < 0 {
+            close()
+        } else {
+            afterCommitBeforeWriter()
+            if action > 0 {
+                Task.detached { [weak self] in self?.writeLoop() }
+            }
+        }
     }
 
     func enqueue(_ frame: Data) {

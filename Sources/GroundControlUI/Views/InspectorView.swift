@@ -149,6 +149,15 @@ public struct InspectorView: View {
             }
         case .findings:
             FindingsDetail(model: model)
+        case .finding(let id):
+            if let finding = model.findings.first(where: { $0.id == id }) {
+                FindingDetail(model: model, finding: finding)
+            } else {
+                ContentUnavailableView(
+                    "Finding unavailable",
+                    systemImage: "exclamationmark.triangle"
+                )
+            }
         case .receipts:
             ReceiptsDetail(model: model)
         }
@@ -395,6 +404,54 @@ private struct FindingsDetail: View {
             .buttonStyle(.plain)
         }
         .navigationTitle("All Findings")
+    }
+}
+
+private struct FindingDetail: View {
+    @ObservedObject var model: AppModel
+    let finding: Finding
+
+    var body: some View {
+        if let presentation = model.findingDetailPresentation(for: finding.id) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(presentation.title)
+                        .font(.largeTitle.bold())
+                    Text(presentation.status)
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+
+                    Divider()
+                    Text("Why this is classified")
+                        .font(.headline)
+                    if presentation.evidence.isEmpty {
+                        Text("No canonical evidence is available.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(presentation.evidence.enumerated()), id: \.offset) {
+                            _, evidence in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(evidence.title)
+                                    .font(.headline)
+                                Text(evidence.value)
+                                    .foregroundStyle(.secondary)
+                                Text(evidence.confidenceLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .navigationTitle("Finding")
+        } else {
+            ContentUnavailableView(
+                "Finding unavailable",
+                systemImage: "exclamationmark.triangle"
+            )
+        }
     }
 }
 

@@ -21,6 +21,7 @@ public enum InspectorRoute: Hashable, Sendable {
     case overview
     case run(RunID)
     case findings
+    case finding(FindingID)
     case receipts
 }
 
@@ -34,6 +35,12 @@ public struct EvidencePresentation: Equatable, Sendable {
         self.value = value
         self.confidenceLabel = confidenceLabel
     }
+}
+
+struct FindingDetailPresentation: Equatable, Sendable {
+    let title: String
+    let status: String
+    let evidence: [EvidencePresentation]
 }
 
 private enum ConnectionLoopAction: Sendable {
@@ -53,9 +60,11 @@ public final class AppModel: ObservableObject {
     private let client: any DaemonClientProtocol
     private let clock: any Clock
     private var subscriptionTask: Task<Void, Never>?
-    private var staleDeadlineTask: Task<Void, Never>?
+    private var ageDeadlineTask: Task<Void, Never>?
     private var isRefreshing = false
     private var refreshRequested = false
+    private var lifecycleGeneration: UInt = 0
+    private var isStopped = false
 
     public init(
         client: any DaemonClientProtocol,
@@ -71,14 +80,17 @@ public final class AppModel: ObservableObject {
 
     deinit {
         subscriptionTask?.cancel()
-        staleDeadlineTask?.cancel()
+        ageDeadlineTask?.cancel()
     }
 
     public func stop() {
+        guard !isStopped else { return }
+        isStopped = true
+        lifecycleGeneration &+= 1
         subscriptionTask?.cancel()
         subscriptionTask = nil
-        staleDeadlineTask?.cancel()
-        staleDeadlineTask = nil
+        ageDeadlineTask?.cancel()
+        ageDeadlineTask = nil
         refreshRequested = false
     }
 
@@ -125,6 +137,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func refresh() async {
+        guard !isStopped else { return }
         refreshRequested = true
         guard !isRefreshing else { return }
         isRefreshing = true
@@ -132,11 +145,16 @@ public final class AppModel: ObservableObject {
 
         while refreshRequested {
             refreshRequested = false
+            let generation = lifecycleGeneration
             do {
-                try await refreshFromWireSnapshot()
+                let update = try await readWireSnapshot()
+                guard acceptsUpdates(from: generation) else { return }
+                snapshot = update.snapshot
+                receipts = update.receipts
                 setConnectionState(.connected)
                 ensureStableSelection()
             } catch {
+                guard acceptsUpdates(from: generation) else { return }
                 setConnectionState(.disconnected(reason: Self.errorDescription(error)))
             }
         }
@@ -171,7 +189,7 @@ public final class AppModel: ObservableObject {
         if let runID = finding.runIDs.first {
             inspectorRoute = .run(runID)
         } else {
-            inspectorRoute = .findings
+            inspectorRoute = .finding(finding.id)
         }
         presentedFindingID = finding.id
         actionState = .idle
@@ -228,6 +246,19 @@ public final class AppModel: ObservableObject {
         )
     }
 
+    func findingDetailPresentation(for id: FindingID) -> FindingDetailPresentation? {
+        guard let finding = findings.first(where: { $0.id == id }) else { return nil }
+        return FindingDetailPresentation(
+            title: finding.kind.rawValue
+                .replacingOccurrences(of: "_", with: " ")
+                .capitalized,
+            status:
+                "\(finding.actionability.rawValue.capitalized) · "
+                + finding.severity.rawValue.capitalized,
+            evidence: finding.evidence.map(Self.evidencePresentation)
+        )
+    }
+
     public static func abbreviatedPath(_ path: String) -> String {
         let components = URL(fileURLWithPath: path).standardized.pathComponents
             .filter { $0 != "/" }
@@ -247,9 +278,10 @@ public final class AppModel: ObservableObject {
     private func startSubscription() {
         let client = self.client
         let clock = self.clock
+        let generation = lifecycleGeneration
         subscriptionTask = Task { [weak self, client, clock] in
             await Self.runConnectionLoop(client: client, clock: clock) { [weak self] action in
-                guard let self else { return false }
+                guard let self, self.acceptsUpdates(from: generation) else { return false }
                 switch action {
                 case .refresh:
                     await self.refresh()
@@ -332,28 +364,51 @@ public final class AppModel: ObservableObject {
 
     private func setConnectionState(_ state: ConnectionState) {
         connectionState = state
-        resetStaleDeadline()
+        resetAgeDeadline()
     }
 
-    private func resetStaleDeadline() {
-        staleDeadlineTask?.cancel()
-        staleDeadlineTask = nil
+    private func acceptsUpdates(from generation: UInt) -> Bool {
+        !isStopped && lifecycleGeneration == generation
+    }
 
-        guard connectionState == .connected, let snapshotAge, snapshotAge <= 5 else { return }
-        let millisecondsUntilStale = Int64(ceil((5 - snapshotAge) * 1_000)) + 1
+    private func resetAgeDeadline() {
+        ageDeadlineTask?.cancel()
+        ageDeadlineTask = nil
+
+        guard connectionState == .connected, let snapshotAge else { return }
+        let millisecondsUntilUpdate = Self.millisecondsUntilNextAgeUpdate(snapshotAge)
         let clock = self.clock
-        staleDeadlineTask = Task { [weak self, clock] in
+        let generation = lifecycleGeneration
+        ageDeadlineTask = Task { [weak self, clock] in
             do {
-                try await clock.sleep(for: .milliseconds(millisecondsUntilStale))
+                try await clock.sleep(for: .milliseconds(millisecondsUntilUpdate))
             } catch {
                 return
             }
-            guard !Task.isCancelled else { return }
-            self?.objectWillChange.send()
+            guard !Task.isCancelled, let self, self.acceptsUpdates(from: generation) else {
+                return
+            }
+            objectWillChange.send()
+            resetAgeDeadline()
         }
     }
 
-    private func refreshFromWireSnapshot() async throws {
+    private static func millisecondsUntilNextAgeUpdate(_ age: TimeInterval) -> Int64 {
+        let nextBoundary: TimeInterval
+        if age <= 5 {
+            nextBoundary = min(floor(age) + 1, 5.001)
+        } else if age < 60 {
+            nextBoundary = floor(age) + 1
+        } else {
+            nextBoundary = (floor(age / 60) + 1) * 60
+        }
+        return max(1, Int64(ceil((nextBoundary - age) * 1_000)) + 1)
+    }
+
+    private func readWireSnapshot() async throws -> (
+        snapshot: RuntimeSnapshot,
+        receipts: [ActionReceipt]
+    ) {
         async let snapshotResponse = client.send(.snapshot)
         async let receiptsResponse = client.send(.listReceipts(limit: 100))
 
@@ -366,8 +421,7 @@ public final class AppModel: ObservableObject {
         else {
             throw AppModelError.unexpectedResponse
         }
-        self.snapshot = snapshot
-        self.receipts = receipts
+        return (snapshot, receipts)
     }
 
     private func ensureStableSelection() {
@@ -375,6 +429,12 @@ public final class AppModel: ObservableObject {
             !runs.contains(where: { $0.id == runID })
         {
             inspectorRoute = .overview
+            presentedFindingID = nil
+        }
+        if case .finding(let findingID) = inspectorRoute,
+            !findings.contains(where: { $0.id == findingID })
+        {
+            inspectorRoute = .findings
             presentedFindingID = nil
         }
         if let presentedFindingID,
