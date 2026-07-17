@@ -167,6 +167,36 @@ final class ActionCommandTests: XCTestCase {
         XCTAssertTrue(output.contains("operation.3\tskipped"))
         XCTAssertFalse(output.contains("must-not-render"))
     }
+
+    func testHumanReceiptListEnumeratesPersistedOperationStatuses() throws {
+        let plan = actionPlan()
+        let receipt = ActionReceipt(
+            id: ActionReceiptID("receipt:persisted-statuses"),
+            planID: plan.id,
+            findingID: plan.findingID,
+            createdAt: plan.createdAt,
+            outcome: .partiallySucceeded,
+            preconditionResults: [],
+            operationResults: [
+                OperationResult(operation: plan.operations[0], status: .completed, errorCode: nil),
+                OperationResult(
+                    operation: plan.operations[0],
+                    status: .skipped,
+                    errorCode: "prior_operation_failed"
+                ),
+            ],
+            postActionSnapshotID: SnapshotID("snapshot:after")
+        )
+
+        let output = try Renderer.render(
+            command: .receiptsList(json: false),
+            response: .success(requestID: "receipt-list-statuses", body: .receipts([receipt]))
+        )
+
+        XCTAssertTrue(output.contains("receipt:persisted-statuses\tpartiallySucceeded"))
+        XCTAssertTrue(output.contains("operation.1\treceipt:persisted-statuses\tcompleted"))
+        XCTAssertTrue(output.contains("operation.2\treceipt:persisted-statuses\tskipped"))
+    }
 }
 
 private func actionPlan() -> ActionPlan {

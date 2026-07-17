@@ -206,6 +206,120 @@ struct ActionStateTests {
     }
 
     @Test
+    func previewResultCannotPublishAfterAutomaticSelectionFallback() async {
+        let finding = Finding.fixture(id: "f1")
+        let snapshot = RuntimeSnapshot.fixture(findings: [finding])
+        let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
+        let client = SuspendedPreviewClient(snapshot: snapshot, plan: envelope)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(finding)
+
+        let preview = Task { await model.previewCleanup(findingID: finding.id) }
+        await client.waitForPreview()
+        await client.setSnapshot(
+            .fixture(
+                id: "snapshot-without-selection",
+                observedAt: snapshot.observedAt
+            )
+        )
+        await model.refresh()
+        await client.releasePreview()
+        await preview.value
+
+        #expect(model.presentedFindingID == nil)
+        #expect(model.actionState == .idle)
+        #expect(model.actionPlanEvidence == nil)
+    }
+
+    @Test
+    func previewResultCannotPublishAfterDismissalInvalidatesContext() async {
+        let finding = Finding.fixture(id: "f1")
+        let snapshot = RuntimeSnapshot.fixture(findings: [finding])
+        let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
+        let client = SuspendedPreviewClient(snapshot: snapshot, plan: envelope)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(finding)
+
+        let preview = Task { await model.previewCleanup(findingID: finding.id) }
+        await client.waitForPreview()
+        await model.dismissPresentedFinding()
+        await client.releasePreview()
+        await preview.value
+
+        #expect(model.actionState == .idle)
+        #expect(model.actionPlanEvidence == nil)
+    }
+
+    @Test
+    func previewRejectsPlanForDifferentFinding() async {
+        let finding = Finding.fixture(id: "f2")
+        let snapshot = RuntimeSnapshot.fixture(findings: [finding])
+        let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
+        let model = AppModel(
+            client: ActionClient(snapshot: snapshot, plan: envelope),
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(finding)
+
+        await model.previewCleanup(findingID: finding.id)
+
+        guard case .failed = model.actionState else {
+            Issue.record("A plan for a different Finding must fail closed")
+            return
+        }
+        #expect(model.actionPlanEvidence == nil)
+    }
+
+    @Test
+    func suspendedDismissCannotOverwriteNewFindingPreviewAfterNavigation() async {
+        let firstFinding = Finding.fixture(id: "f1")
+        let secondFinding = Finding.fixture(id: "f2")
+        let snapshot = RuntimeSnapshot.fixture(findings: [firstFinding, secondFinding])
+        let secondPlan = Self.envelope(
+            snapshotID: snapshot.id,
+            findingID: secondFinding.id,
+            token: "second-token"
+        )
+        let client = SuspendedDismissClient(
+            snapshot: snapshot,
+            plans: [secondFinding.id: secondPlan]
+        )
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(firstFinding)
+
+        let dismissal = Task { await model.dismissPresentedFinding() }
+        await client.waitForDismiss()
+        model.inspectFinding(secondFinding)
+        await model.previewCleanup(findingID: secondFinding.id)
+        await client.releaseDismiss()
+        await dismissal.value
+
+        guard case .preview(let envelope, _) = model.actionState else {
+            Issue.record("Late dismissal must not replace the new Finding preview")
+            return
+        }
+        #expect(envelope.plan.findingID == secondFinding.id)
+        #expect(model.presentedFindingID == secondFinding.id)
+    }
+
+    @Test
     func confirmationRequiresPlanToMatchPresentedFindingContext() async {
         let snapshot = RuntimeSnapshot.fixture(findings: [.fixture(id: "f1")])
         let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
@@ -246,6 +360,37 @@ struct ActionStateTests {
     }
 
     @Test
+    func countdownPublishesAtFractionalAbsoluteExpiryWithoutWaitingForNextSecond() async {
+        let now = Date(timeIntervalSince1970: 100)
+        let snapshot = RuntimeSnapshot.fixture(observedAt: now, findings: [.fixture(id: "f1")])
+        let clock = TestClock(now: now)
+        let envelope = Self.envelope(
+            snapshotID: snapshot.id,
+            expiresAt: now.addingTimeInterval(5.5),
+            token: "single-use"
+        )
+        let model = AppModel(
+            client: ActionClient(snapshot: snapshot, plan: envelope),
+            clock: clock,
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(snapshot.findings[0])
+        await model.previewCleanup(findingID: FindingID("f1"))
+        for _ in 0..<20 { await Task.yield() }
+
+        clock.advance(by: .seconds(5))
+        for _ in 0..<20 { await Task.yield() }
+        #expect(model.actionState.confirmationToken != nil)
+
+        clock.advance(by: .milliseconds(500))
+        for _ in 0..<20 { await Task.yield() }
+
+        #expect(model.actionState.confirmationToken == nil)
+        #expect(!model.canConfirmCleanup)
+    }
+
+    @Test
     func receiptStatusLabelsAreExplicitAndNeverAmbiguous() {
         #expect(ReceiptsView.operationStatusLabel(.completed) == "Completed")
         #expect(ReceiptsView.operationStatusLabel(.failed) == "Failed")
@@ -254,6 +399,7 @@ struct ActionStateTests {
 
     private static func envelope(
         snapshotID: SnapshotID,
+        findingID: FindingID = FindingID("f1"),
         expiresAt: Date = Date(timeIntervalSince1970: 130),
         blockers: [PlanBlocker] = [],
         token: String?
@@ -262,7 +408,7 @@ struct ActionStateTests {
             plan: ActionPlan(
                 id: ActionPlanID("plan-1"),
                 snapshotID: snapshotID,
-                findingID: FindingID("f1"),
+                findingID: findingID,
                 createdAt: Date(timeIntervalSince1970: 100),
                 expiresAt: expiresAt,
                 operations: [],
@@ -275,8 +421,65 @@ struct ActionStateTests {
     }
 }
 
-private actor SuspendedPreviewClient: DaemonClientProtocol {
+private actor SuspendedDismissClient: DaemonClientProtocol {
     private let snapshot: RuntimeSnapshot
+    private let plans: [FindingID: PlanEnvelope]
+    private var dismissStarted = false
+    private var dismissWaiters: [CheckedContinuation<Void, Never>] = []
+    private var dismissRelease: CheckedContinuation<Void, Never>?
+
+    init(snapshot: RuntimeSnapshot, plans: [FindingID: PlanEnvelope]) {
+        self.snapshot = snapshot
+        self.plans = plans
+    }
+
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        switch body {
+        case .snapshot:
+            return .success(requestID: "test", body: .snapshot(snapshot))
+        case .listReceipts:
+            return .success(requestID: "test", body: .receipts([]))
+        case .planCleanup(let findingID):
+            guard let plan = plans[findingID] else {
+                throw WireFailure(
+                    code: .planBlocked,
+                    message: "No fixture plan",
+                    retryable: false
+                )
+            }
+            return .success(requestID: "test", body: .plan(plan))
+        case .dismissFinding:
+            dismissStarted = true
+            dismissWaiters.forEach { $0.resume() }
+            dismissWaiters.removeAll()
+            await withCheckedContinuation { dismissRelease = $0 }
+            throw WireFailure(
+                code: .internalError,
+                message: "Late dismissal failure",
+                retryable: false
+            )
+        default:
+            return .success(requestID: "test", body: .subscribed)
+        }
+    }
+
+    func waitForDismiss() async {
+        guard !dismissStarted else { return }
+        await withCheckedContinuation { dismissWaiters.append($0) }
+    }
+
+    func releaseDismiss() {
+        dismissRelease?.resume()
+        dismissRelease = nil
+    }
+
+    nonisolated func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
+private actor SuspendedPreviewClient: DaemonClientProtocol {
+    private var snapshot: RuntimeSnapshot
     private let plan: PlanEnvelope
     private var previewStarted = false
     private var previewWaiters: [CheckedContinuation<Void, Never>] = []
@@ -299,9 +502,18 @@ private actor SuspendedPreviewClient: DaemonClientProtocol {
             previewWaiters.removeAll()
             await withCheckedContinuation { previewRelease = $0 }
             return .success(requestID: "test", body: .plan(plan))
+        case .dismissFinding(let findingID):
+            return .success(requestID: "test", body: .findingDismissed(findingID))
+        case .resetLocalData:
+            snapshot = .fixture(id: "snapshot-after-reset", observedAt: snapshot.observedAt)
+            return .success(requestID: "test", body: .resetAcknowledged)
         default:
             return .success(requestID: "test", body: .subscribed)
         }
+    }
+
+    func setSnapshot(_ snapshot: RuntimeSnapshot) {
+        self.snapshot = snapshot
     }
 
     func waitForPreview() async {

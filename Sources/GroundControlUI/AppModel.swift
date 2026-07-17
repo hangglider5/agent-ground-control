@@ -120,6 +120,8 @@ public final class AppModel: ObservableObject {
     private var countdownTask: Task<Void, Never>?
     private var isRefreshing = false
     private var refreshRequested = false
+    private var refreshCompletionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var snapshotContextGeneration: UInt = 0
     private var lifecycleGeneration: UInt = 0
     private var actionContextGeneration: UInt = 0
     private var isStopped = false
@@ -223,21 +225,29 @@ public final class AppModel: ObservableObject {
         refreshRequested = true
         guard !isRefreshing else { return }
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            isRefreshing = false
+            let waiters = refreshCompletionWaiters
+            refreshCompletionWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
 
         while refreshRequested {
             refreshRequested = false
-            let generation = lifecycleGeneration
+            let lifecycleGeneration = self.lifecycleGeneration
+            let snapshotGeneration = snapshotContextGeneration
             do {
                 let update = try await readWireSnapshot()
-                guard acceptsUpdates(from: generation) else { return }
+                guard acceptsUpdates(from: lifecycleGeneration) else { return }
+                guard snapshotContextGeneration == snapshotGeneration else { continue }
                 invalidatePreviewIfSnapshotChanged(to: update.snapshot.id)
                 snapshot = update.snapshot
                 receipts = update.receipts
                 setConnectionState(.connected)
                 ensureStableSelection()
             } catch {
-                guard acceptsUpdates(from: generation) else { return }
+                guard acceptsUpdates(from: lifecycleGeneration) else { return }
+                guard snapshotContextGeneration == snapshotGeneration else { continue }
                 setConnectionState(.disconnected(reason: Self.errorDescription(error)))
             }
         }
@@ -245,18 +255,30 @@ public final class AppModel: ObservableObject {
 
     public func dismissPresentedFinding() async {
         guard !isStopped, !isSnapshotStale, let finding = presentedFinding else { return }
-        let generation = lifecycleGeneration
-        cancelActionPreview()
-        actionPlanEvidence = nil
-        actionState = .idle
+        invalidateActionContext()
+        let lifecycleGeneration = self.lifecycleGeneration
+        let actionGeneration = actionContextGeneration
         do {
             let response = try await client.send(.dismissFinding(finding.id))
-            guard acceptsUpdates(from: generation) else { return }
+            guard
+                acceptsActionUpdates(
+                    lifecycleGeneration: lifecycleGeneration,
+                    actionContextGeneration: actionGeneration
+                )
+            else { return }
             try Self.requireSuccess(response)
+            guard response.body == .findingDismissed(finding.id) else {
+                throw AppModelError.unexpectedResponse
+            }
             actionState = .idle
             await refresh()
         } catch {
-            guard acceptsUpdates(from: generation) else { return }
+            guard
+                acceptsActionUpdates(
+                    lifecycleGeneration: lifecycleGeneration,
+                    actionContextGeneration: actionGeneration
+                )
+            else { return }
             actionState = .failed(Self.wireFailure(from: error))
         }
     }
@@ -308,6 +330,9 @@ public final class AppModel: ObservableObject {
             else { return }
             try Self.requireSuccess(response)
             guard case .plan(let envelope)? = response.body else {
+                throw AppModelError.unexpectedResponse
+            }
+            guard envelope.plan.findingID == findingID else {
                 throw AppModelError.unexpectedResponse
             }
             let remaining = Self.secondsRemaining(until: envelope.plan.expiresAt, now: clock.now)
@@ -368,6 +393,11 @@ public final class AppModel: ObservableObject {
             else { return }
             try Self.requireSuccess(response)
             guard case .receipt(let receipt)? = response.body else {
+                throw AppModelError.unexpectedResponse
+            }
+            guard receipt.planID == envelope.plan.id,
+                receipt.findingID == envelope.plan.findingID
+            else {
                 throw AppModelError.unexpectedResponse
             }
             actionState = .completed(receipt)
@@ -451,6 +481,8 @@ public final class AppModel: ObservableObject {
         guard !isStopped, canResetLocalData(typedPhrase: typedPhrase), !isResettingLocalData else {
             return
         }
+        snapshotContextGeneration &+= 1
+        invalidateActionContext()
         let generation = lifecycleGeneration
         isResettingLocalData = true
         settingsFailure = nil
@@ -461,14 +493,12 @@ public final class AppModel: ObservableObject {
             guard response.body == .resetAcknowledged else {
                 throw AppModelError.unexpectedResponse
             }
+            invalidateActionContext()
             snapshot = nil
             receipts = []
             presentedFindingID = nil
             inspectorRoute = .settings
-            actionState = .idle
-            actionPlanEvidence = nil
-            cancelActionPreview()
-            await refresh()
+            await refreshAfterReset()
             guard acceptsUpdates(from: generation) else { return }
             isResettingLocalData = false
         } catch {
@@ -670,17 +700,44 @@ public final class AppModel: ObservableObject {
     }
 
     private func startCountdownIfNeeded() {
-        guard actionState.canConfirm else { return }
+        guard actionState.canConfirm,
+            case .preview(let envelope, _) = actionState
+        else { return }
         let clock = self.clock
-        let generation = lifecycleGeneration
+        let expiry = envelope.plan.expiresAt
+        let lifecycleGeneration = self.lifecycleGeneration
+        let actionGeneration = actionContextGeneration
         countdownTask = Task { [weak self, clock] in
             while !Task.isCancelled {
+                let interval = expiry.timeIntervalSince(clock.now)
+                if interval <= 0 {
+                    guard
+                        let self,
+                        self.acceptsActionUpdates(
+                            lifecycleGeneration: lifecycleGeneration,
+                            actionContextGeneration: actionGeneration
+                        )
+                    else { return }
+                    await self.tick()
+                    return
+                }
+                let nanoseconds = max(
+                    1,
+                    Int64(ceil(min(1, interval) * 1_000_000_000))
+                )
                 do {
-                    try await clock.sleep(for: .seconds(1))
+                    try await clock.sleep(for: .nanoseconds(nanoseconds))
                 } catch {
                     return
                 }
-                guard let self, self.acceptsUpdates(from: generation) else { return }
+                guard
+                    !Task.isCancelled,
+                    let self,
+                    self.acceptsActionUpdates(
+                        lifecycleGeneration: lifecycleGeneration,
+                        actionContextGeneration: actionGeneration
+                    )
+                else { return }
                 await self.tick()
                 guard self.actionState.confirmationToken != nil else { return }
             }
@@ -775,24 +832,42 @@ public final class AppModel: ObservableObject {
         return (snapshot, receipts)
     }
 
+    private func refreshAfterReset() async {
+        guard !isStopped else { return }
+        refreshRequested = true
+        if isRefreshing {
+            await withCheckedContinuation { refreshCompletionWaiters.append($0) }
+        } else {
+            await refresh()
+        }
+    }
+
     private func ensureStableSelection() {
-        if case .run(let runID) = inspectorRoute,
+        var stableRoute = inspectorRoute
+        var stableFindingID = presentedFindingID
+        if case .run(let runID) = stableRoute,
             !runs.contains(where: { $0.id == runID })
         {
-            inspectorRoute = .overview
-            presentedFindingID = nil
+            stableRoute = .overview
+            stableFindingID = nil
         }
-        if case .finding(let findingID) = inspectorRoute,
+        if case .finding(let findingID) = stableRoute,
             !findings.contains(where: { $0.id == findingID })
         {
-            inspectorRoute = .findings
-            presentedFindingID = nil
+            stableRoute = .findings
+            stableFindingID = nil
         }
-        if let presentedFindingID,
-            !findings.contains(where: { $0.id == presentedFindingID })
+        if let findingID = stableFindingID,
+            !findings.contains(where: { $0.id == findingID })
         {
-            self.presentedFindingID = nil
+            stableFindingID = nil
         }
+        guard stableRoute != inspectorRoute || stableFindingID != presentedFindingID else {
+            return
+        }
+        invalidateActionContext()
+        inspectorRoute = stableRoute
+        presentedFindingID = stableFindingID
     }
 
     private static func requireSuccess(_ response: WireResponse) throws {

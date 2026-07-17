@@ -9,17 +9,18 @@ import Testing
 @MainActor
 struct SettingsTests {
     @Test
-    func resetRequiresExactConfirmationPhrase() {
+    func resetRequiresExactConfirmationPhrase() async {
         let snapshot = RuntimeSnapshot.fixture()
         let model = AppModel(
             client: FakeDaemonClient(snapshot: snapshot),
             clock: TestClock(now: snapshot.observedAt),
             startsImmediately: false
         )
+        await model.refresh()
 
         #expect(!model.canResetLocalData(typedPhrase: "reset"))
         #expect(!model.canResetLocalData(typedPhrase: "RESET LOCAL DATA "))
-        #expect(!model.canResetLocalData(typedPhrase: "RESET LOCAL DATA"))
+        #expect(model.canResetLocalData(typedPhrase: "RESET LOCAL DATA"))
     }
 
     @Test
@@ -164,6 +165,196 @@ struct SettingsTests {
         #expect(model.settingsFailure == nil)
     }
 
+    @Test
+    func resetInvalidatesSuspendedActionPreviewContext() async {
+        let finding = Finding.fixture(id: "f1")
+        let snapshot = RuntimeSnapshot.fixture(findings: [finding])
+        let plan = PlanEnvelope(
+            plan: ActionPlan(
+                id: ActionPlanID("plan-1"),
+                snapshotID: snapshot.id,
+                findingID: finding.id,
+                createdAt: snapshot.observedAt,
+                expiresAt: snapshot.observedAt.addingTimeInterval(30),
+                operations: [],
+                blockers: [],
+                affectedRunIDs: [],
+                affectedResourceIDs: []
+            ),
+            confirmationToken: "single-use"
+        )
+        let client = SuspendedResetPreviewClient(snapshot: snapshot, plan: plan)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(finding)
+
+        let preview = Task { await model.previewCleanup(findingID: finding.id) }
+        await client.waitForPreview()
+        await model.resetLocalData(typedPhrase: "RESET LOCAL DATA")
+        await client.releasePreview()
+        await preview.value
+
+        #expect(model.inspectorRoute == .settings)
+        #expect(model.actionState == .idle)
+        #expect(model.actionPlanEvidence == nil)
+    }
+
+    @Test
+    func resetFencesPreResetRefreshAndReturnsOnlyAfterFreshEmptyRead() async {
+        let initial = RuntimeSnapshot.fixture(
+            id: "before-reset",
+            runs: [.fixture(id: "run-before-reset", displayName: "Before reset")]
+        )
+        let client = SuspendedRefreshResetClient(snapshot: initial)
+        let completion = CompletionFlag()
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: initial.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        #expect(model.snapshot?.id == initial.id)
+
+        await client.suspendNextSnapshotRead()
+        let oldRefresh = Task { await model.refresh() }
+        await client.waitForSuspendedSnapshotRead()
+
+        let reset = Task {
+            await model.resetLocalData(typedPhrase: "RESET LOCAL DATA")
+            await completion.markCompleted()
+        }
+        await client.waitForReset()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(!(await completion.isCompleted))
+
+        await client.releaseSnapshotRead()
+        await oldRefresh.value
+        await reset.value
+
+        #expect(model.snapshot?.id == SnapshotID("after-reset"))
+        #expect(model.snapshot?.runs.isEmpty == true)
+        #expect(model.receipts.isEmpty)
+        #expect(model.connectionState == .connected)
+    }
+
+}
+
+private actor CompletionFlag {
+    private(set) var isCompleted = false
+    func markCompleted() { isCompleted = true }
+}
+
+private actor SuspendedRefreshResetClient: DaemonClientProtocol {
+    private var snapshot: RuntimeSnapshot
+    private var shouldSuspendSnapshot = false
+    private var snapshotReadStarted = false
+    private var snapshotReadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var snapshotReadRelease: CheckedContinuation<Void, Never>?
+    private var resetStarted = false
+    private var resetWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(snapshot: RuntimeSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        switch body {
+        case .snapshot:
+            let captured = snapshot
+            if shouldSuspendSnapshot {
+                shouldSuspendSnapshot = false
+                snapshotReadStarted = true
+                snapshotReadWaiters.forEach { $0.resume() }
+                snapshotReadWaiters.removeAll()
+                await withCheckedContinuation { snapshotReadRelease = $0 }
+            }
+            return .success(requestID: "test", body: .snapshot(captured))
+        case .listReceipts:
+            return .success(requestID: "test", body: .receipts([]))
+        case .resetLocalData:
+            snapshot = .fixture(id: "after-reset", observedAt: snapshot.observedAt)
+            resetStarted = true
+            resetWaiters.forEach { $0.resume() }
+            resetWaiters.removeAll()
+            return .success(requestID: "test", body: .resetAcknowledged)
+        default:
+            return .success(requestID: "test", body: .subscribed)
+        }
+    }
+
+    func suspendNextSnapshotRead() {
+        shouldSuspendSnapshot = true
+    }
+
+    func waitForSuspendedSnapshotRead() async {
+        guard !snapshotReadStarted else { return }
+        await withCheckedContinuation { snapshotReadWaiters.append($0) }
+    }
+
+    func releaseSnapshotRead() {
+        snapshotReadRelease?.resume()
+        snapshotReadRelease = nil
+    }
+
+    func waitForReset() async {
+        guard !resetStarted else { return }
+        await withCheckedContinuation { resetWaiters.append($0) }
+    }
+
+    nonisolated func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
+private actor SuspendedResetPreviewClient: DaemonClientProtocol {
+    private var snapshot: RuntimeSnapshot
+    private let plan: PlanEnvelope
+    private var previewStarted = false
+    private var previewWaiters: [CheckedContinuation<Void, Never>] = []
+    private var previewRelease: CheckedContinuation<Void, Never>?
+
+    init(snapshot: RuntimeSnapshot, plan: PlanEnvelope) {
+        self.snapshot = snapshot
+        self.plan = plan
+    }
+
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        switch body {
+        case .snapshot:
+            return .success(requestID: "test", body: .snapshot(snapshot))
+        case .listReceipts:
+            return .success(requestID: "test", body: .receipts([]))
+        case .planCleanup:
+            previewStarted = true
+            previewWaiters.forEach { $0.resume() }
+            previewWaiters.removeAll()
+            await withCheckedContinuation { previewRelease = $0 }
+            return .success(requestID: "test", body: .plan(plan))
+        case .resetLocalData:
+            snapshot = .fixture(id: "after-reset", observedAt: snapshot.observedAt)
+            return .success(requestID: "test", body: .resetAcknowledged)
+        default:
+            return .success(requestID: "test", body: .subscribed)
+        }
+    }
+
+    func waitForPreview() async {
+        guard !previewStarted else { return }
+        await withCheckedContinuation { previewWaiters.append($0) }
+    }
+
+    func releasePreview() {
+        previewRelease?.resume()
+        previewRelease = nil
+    }
+
+    nonisolated func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
 }
 
 private actor MutationGuardClient: DaemonClientProtocol {

@@ -89,9 +89,19 @@ public enum Renderer {
                 "\($0.id.rawValue)\t\($0.severity.rawValue)\t\($0.actionability.rawValue)\t\($0.kind.rawValue)"
             }.joined(separator: "\n")
         case (.receiptsList, .receipts(let receipts)):
-            return receipts.sorted {
+            let sorted = receipts.sorted {
                 ($0.createdAt, $0.id.rawValue) > ($1.createdAt, $1.id.rawValue)
-            }.map { "\($0.id.rawValue)\t\($0.outcome.rawValue)" }.joined(separator: "\n")
+            }
+            var lines: [String] = []
+            for receipt in sorted {
+                lines.append("\(receipt.id.rawValue)\t\(receipt.outcome.rawValue)")
+                lines.append(
+                    contentsOf: receipt.operationResults.enumerated().map { index, result in
+                        "operation.\(index + 1)\t\(receipt.id.rawValue)\t\(result.status.rawValue)\t\(describe(result.operation))"
+                    }
+                )
+            }
+            return lines.joined(separator: "\n")
         case (.cleanupDryRun(let findingID, _), .plan(let envelope)):
             var lines = [
                 "plan\t\(envelope.plan.id.rawValue)",
