@@ -50,6 +50,7 @@ struct ActionStateTests {
             startsImmediately: false
         )
         await model.refresh()
+        model.inspectFinding(snapshot.findings[0])
         await model.previewCleanup(findingID: FindingID("f1"))
 
         clock.advance(by: .seconds(31))
@@ -70,6 +71,7 @@ struct ActionStateTests {
             startsImmediately: false
         )
         await model.refresh()
+        model.inspectFinding(snapshot.findings[0])
         await model.previewCleanup(findingID: FindingID("f1"))
 
         let appData = try model.actionState.canonicalPlanData()
@@ -90,6 +92,7 @@ struct ActionStateTests {
             startsImmediately: false
         )
         await model.refresh()
+        model.inspectFinding(first.findings[0])
         await model.previewCleanup(findingID: FindingID("f1"))
 
         await client.setSnapshot(second)
@@ -111,6 +114,7 @@ struct ActionStateTests {
             startsImmediately: false
         )
         await model.refresh()
+        model.inspectFinding(snapshot.findings[0])
         await model.previewCleanup(findingID: FindingID("f1"))
 
         let confirmation = Task { await model.confirmCleanup() }
@@ -135,6 +139,7 @@ struct ActionStateTests {
             startsImmediately: false
         )
         await model.refresh()
+        model.inspectFinding(snapshot.findings[0])
         await model.previewCleanup(findingID: FindingID("f1"))
 
         let confirmation = Task { await model.confirmCleanup() }
@@ -145,6 +150,106 @@ struct ActionStateTests {
 
         #expect(model.actionState == .idle)
         #expect(model.actionPlanEvidence == nil)
+    }
+
+    @Test
+    func previewResultCannotPublishAfterFindingContextChanges() async {
+        let firstFinding = Finding.fixture(id: "f1")
+        let secondFinding = Finding.fixture(id: "f2")
+        let snapshot = RuntimeSnapshot.fixture(findings: [firstFinding, secondFinding])
+        let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
+        let client = SuspendedPreviewClient(snapshot: snapshot, plan: envelope)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(firstFinding)
+
+        let preview = Task { await model.previewCleanup(findingID: firstFinding.id) }
+        await client.waitForPreview()
+        model.inspectFinding(secondFinding)
+        await client.releasePreview()
+        await preview.value
+
+        #expect(model.presentedFindingID == secondFinding.id)
+        #expect(model.actionState == .idle)
+        #expect(model.actionPlanEvidence == nil)
+    }
+
+    @Test
+    func confirmResultCannotPublishAfterFindingContextChanges() async {
+        let firstFinding = Finding.fixture(id: "f1")
+        let secondFinding = Finding.fixture(id: "f2")
+        let snapshot = RuntimeSnapshot.fixture(findings: [firstFinding, secondFinding])
+        let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
+        let client = SuspendedConfirmClient(snapshot: snapshot, plan: envelope)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(firstFinding)
+        await model.previewCleanup(findingID: firstFinding.id)
+
+        let confirmation = Task { await model.confirmCleanup() }
+        await client.waitForConfirm()
+        model.inspectFinding(secondFinding)
+        await client.releaseConfirm()
+        await confirmation.value
+
+        #expect(model.presentedFindingID == secondFinding.id)
+        #expect(model.actionState == .idle)
+        #expect(model.actionPlanEvidence == nil)
+    }
+
+    @Test
+    func confirmationRequiresPlanToMatchPresentedFindingContext() async {
+        let snapshot = RuntimeSnapshot.fixture(findings: [.fixture(id: "f1")])
+        let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
+        let model = AppModel(
+            client: ActionClient(snapshot: snapshot, plan: envelope),
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+
+        await model.previewCleanup(findingID: FindingID("f1"))
+
+        #expect(!model.canConfirmCleanup)
+    }
+
+    @Test
+    func exactExpiryDisablesConfirmationWithoutWaitingForCountdownTick() async {
+        let now = Date(timeIntervalSince1970: 100)
+        let snapshot = RuntimeSnapshot.fixture(observedAt: now, findings: [.fixture(id: "f1")])
+        let clock = TestClock(now: now)
+        let envelope = Self.envelope(
+            snapshotID: snapshot.id,
+            expiresAt: now.addingTimeInterval(5),
+            token: "single-use"
+        )
+        let model = AppModel(
+            client: ActionClient(snapshot: snapshot, plan: envelope),
+            clock: clock,
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(snapshot.findings[0])
+        await model.previewCleanup(findingID: FindingID("f1"))
+
+        clock.advance(by: .seconds(5))
+
+        #expect(!model.canConfirmCleanup)
+    }
+
+    @Test
+    func receiptStatusLabelsAreExplicitAndNeverAmbiguous() {
+        #expect(ReceiptsView.operationStatusLabel(.completed) == "Completed")
+        #expect(ReceiptsView.operationStatusLabel(.failed) == "Failed")
+        #expect(ReceiptsView.operationStatusLabel(.skipped) == "Skipped")
     }
 
     private static func envelope(
@@ -167,6 +272,50 @@ struct ActionStateTests {
             ),
             confirmationToken: token
         )
+    }
+}
+
+private actor SuspendedPreviewClient: DaemonClientProtocol {
+    private let snapshot: RuntimeSnapshot
+    private let plan: PlanEnvelope
+    private var previewStarted = false
+    private var previewWaiters: [CheckedContinuation<Void, Never>] = []
+    private var previewRelease: CheckedContinuation<Void, Never>?
+
+    init(snapshot: RuntimeSnapshot, plan: PlanEnvelope) {
+        self.snapshot = snapshot
+        self.plan = plan
+    }
+
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        switch body {
+        case .snapshot:
+            return .success(requestID: "test", body: .snapshot(snapshot))
+        case .listReceipts:
+            return .success(requestID: "test", body: .receipts([]))
+        case .planCleanup:
+            previewStarted = true
+            previewWaiters.forEach { $0.resume() }
+            previewWaiters.removeAll()
+            await withCheckedContinuation { previewRelease = $0 }
+            return .success(requestID: "test", body: .plan(plan))
+        default:
+            return .success(requestID: "test", body: .subscribed)
+        }
+    }
+
+    func waitForPreview() async {
+        guard !previewStarted else { return }
+        await withCheckedContinuation { previewWaiters.append($0) }
+    }
+
+    func releasePreview() {
+        previewRelease?.resume()
+        previewRelease = nil
+    }
+
+    nonisolated func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { $0.finish() }
     }
 }
 

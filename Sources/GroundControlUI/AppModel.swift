@@ -121,6 +121,7 @@ public final class AppModel: ObservableObject {
     private var isRefreshing = false
     private var refreshRequested = false
     private var lifecycleGeneration: UInt = 0
+    private var actionContextGeneration: UInt = 0
     private var isStopped = false
 
     public init(
@@ -156,8 +157,12 @@ public final class AppModel: ObservableObject {
         ageDeadlineTask = nil
         countdownTask?.cancel()
         countdownTask = nil
+        actionContextGeneration &+= 1
         actionState = .idle
         actionPlanEvidence = nil
+        demoState = .idle
+        isResettingLocalData = false
+        settingsFailure = nil
         refreshRequested = false
     }
 
@@ -206,7 +211,9 @@ public final class AppModel: ObservableObject {
     public var canConfirmCleanup: Bool {
         guard connectionState == .connected, !isSnapshotStale,
             case .preview(let envelope, _) = actionState,
-            envelope.plan.snapshotID == snapshot?.id
+            envelope.plan.snapshotID == snapshot?.id,
+            envelope.plan.findingID == presentedFindingID,
+            envelope.plan.expiresAt > clock.now
         else { return false }
         return actionState.canConfirm
     }
@@ -255,31 +262,25 @@ public final class AppModel: ObservableObject {
     }
 
     public func selectRun(_ runID: RunID, presenting findingID: FindingID? = nil) {
-        cancelActionPreview()
-        actionPlanEvidence = nil
+        invalidateActionContext()
         inspectorRoute = .run(runID)
         presentedFindingID = findingID
-        actionState = .idle
     }
 
     public func navigate(to route: InspectorRoute) {
-        cancelActionPreview()
-        actionPlanEvidence = nil
+        invalidateActionContext()
         inspectorRoute = route
         presentedFindingID = nil
-        actionState = .idle
     }
 
     public func inspectFinding(_ finding: Finding) {
-        cancelActionPreview()
-        actionPlanEvidence = nil
+        invalidateActionContext()
         if let runID = finding.runIDs.first {
             inspectorRoute = .run(runID)
         } else {
             inspectorRoute = .finding(finding.id)
         }
         presentedFindingID = finding.id
-        actionState = .idle
     }
 
     public func previewCleanup() async {
@@ -292,13 +293,19 @@ public final class AppModel: ObservableObject {
             !actionState.isInFlight
         else { return }
         let generation = lifecycleGeneration
+        let actionGeneration = actionContextGeneration
         countdownTask?.cancel()
         countdownTask = nil
         actionPlanEvidence = nil
         actionState = .loadingPreview(findingID)
         do {
             let response = try await client.send(.planCleanup(findingID))
-            guard acceptsUpdates(from: generation) else { return }
+            guard
+                acceptsActionUpdates(
+                    lifecycleGeneration: generation,
+                    actionContextGeneration: actionGeneration
+                )
+            else { return }
             try Self.requireSuccess(response)
             guard case .plan(let envelope)? = response.body else {
                 throw AppModelError.unexpectedResponse
@@ -312,7 +319,12 @@ public final class AppModel: ObservableObject {
             actionPlanEvidence = envelope.plan
             startCountdownIfNeeded()
         } catch {
-            guard acceptsUpdates(from: generation) else { return }
+            guard
+                acceptsActionUpdates(
+                    lifecycleGeneration: generation,
+                    actionContextGeneration: actionGeneration
+                )
+            else { return }
             actionState = .failed(Self.wireFailure(from: error))
         }
     }
@@ -336,6 +348,7 @@ public final class AppModel: ObservableObject {
             let token = envelope.confirmationToken
         else { return }
         let generation = lifecycleGeneration
+        let actionGeneration = actionContextGeneration
 
         countdownTask?.cancel()
         countdownTask = nil
@@ -347,7 +360,12 @@ public final class AppModel: ObservableObject {
                     confirmationToken: token
                 )
             )
-            guard acceptsUpdates(from: generation) else { return }
+            guard
+                acceptsActionUpdates(
+                    lifecycleGeneration: generation,
+                    actionContextGeneration: actionGeneration
+                )
+            else { return }
             try Self.requireSuccess(response)
             guard case .receipt(let receipt)? = response.body else {
                 throw AppModelError.unexpectedResponse
@@ -355,13 +373,39 @@ public final class AppModel: ObservableObject {
             actionState = .completed(receipt)
             await refresh()
         } catch {
-            guard acceptsUpdates(from: generation) else { return }
+            guard
+                acceptsActionUpdates(
+                    lifecycleGeneration: generation,
+                    actionContextGeneration: actionGeneration
+                )
+            else { return }
             actionState = .failed(Self.wireFailure(from: error))
         }
     }
 
+    public func canRunDemo(_ command: DemoCommand) -> Bool {
+        guard !isStopped, connectionState == .connected else { return false }
+        if case .working = demoState { return false }
+        if command == .status { return true }
+        return !isSnapshotStale
+    }
+
+    public func demoDisabledReason(for command: DemoCommand) -> String? {
+        guard !isStopped else { return "Ground Control is stopped." }
+        guard connectionState == .connected else {
+            return "Connect to the local daemon before using Demo Lab."
+        }
+        if case .working = demoState {
+            return "Wait for the current Demo Lab request to finish."
+        }
+        if command != .status, isSnapshotStale {
+            return "Wait for a fresh snapshot before changing Demo Lab fixtures."
+        }
+        return nil
+    }
+
     public func runDemo(_ command: DemoCommand) async {
-        guard !isStopped else { return }
+        guard canRunDemo(command) else { return }
         let generation = lifecycleGeneration
         demoState = .working(command)
         do {
@@ -384,7 +428,23 @@ public final class AppModel: ObservableObject {
     }
 
     public func canResetLocalData(typedPhrase: String) -> Bool {
-        typedPhrase == "RESET LOCAL DATA"
+        !isStopped && connectionState == .connected && !isSnapshotStale
+            && !isResettingLocalData && typedPhrase == "RESET LOCAL DATA"
+    }
+
+    public func resetDisabledReason(typedPhrase: String) -> String? {
+        guard !isStopped else { return "Ground Control is stopped." }
+        guard connectionState == .connected else {
+            return "Connect to the local daemon before resetting local data."
+        }
+        guard !isSnapshotStale else {
+            return "Wait for a fresh snapshot before resetting local data."
+        }
+        guard !isResettingLocalData else { return "Local data reset is already in progress." }
+        guard typedPhrase == "RESET LOCAL DATA" else {
+            return "Type RESET LOCAL DATA exactly to enable reset."
+        }
+        return nil
     }
 
     public func resetLocalData(typedPhrase: String) async {
@@ -394,7 +454,6 @@ public final class AppModel: ObservableObject {
         let generation = lifecycleGeneration
         isResettingLocalData = true
         settingsFailure = nil
-        defer { isResettingLocalData = false }
         do {
             let response = try await client.send(.resetLocalData)
             guard acceptsUpdates(from: generation) else { return }
@@ -410,9 +469,12 @@ public final class AppModel: ObservableObject {
             actionPlanEvidence = nil
             cancelActionPreview()
             await refresh()
+            guard acceptsUpdates(from: generation) else { return }
+            isResettingLocalData = false
         } catch {
             guard acceptsUpdates(from: generation) else { return }
             settingsFailure = Self.wireFailure(from: error)
+            isResettingLocalData = false
         }
     }
 
@@ -630,6 +692,13 @@ public final class AppModel: ObservableObject {
         countdownTask = nil
     }
 
+    private func invalidateActionContext() {
+        actionContextGeneration &+= 1
+        cancelActionPreview()
+        actionPlanEvidence = nil
+        actionState = .idle
+    }
+
     private func invalidatePreviewIfSnapshotChanged(to snapshotID: SnapshotID) {
         guard case .preview(let envelope, let remaining) = actionState,
             envelope.plan.snapshotID != snapshotID
@@ -643,6 +712,14 @@ public final class AppModel: ObservableObject {
 
     private func acceptsUpdates(from generation: UInt) -> Bool {
         !isStopped && lifecycleGeneration == generation
+    }
+
+    private func acceptsActionUpdates(
+        lifecycleGeneration: UInt,
+        actionContextGeneration: UInt
+    ) -> Bool {
+        acceptsUpdates(from: lifecycleGeneration)
+            && self.actionContextGeneration == actionContextGeneration
     }
 
     private func resetAgeDeadline() {

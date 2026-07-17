@@ -22,6 +22,7 @@ protocol DaemonScanning: Actor {
     func stopPeriodicScan()
     func dismissFinding(_ findingID: FindingID) async throws -> RuntimeSnapshot
     func prepareForDataReset() async throws
+    func installEmptySnapshotAfterDataReset() async throws -> RuntimeSnapshot
 }
 
 struct ScanPauseLease: Equatable, Sendable {
@@ -454,6 +455,22 @@ public actor ScanCoordinator {
             _ = try await awaitAndFinish(running)
         }
         currentSnapshot = nil
+    }
+
+    public func installEmptySnapshotAfterDataReset() async throws -> RuntimeSnapshot {
+        let snapshot = try Self.canonicalSnapshot(
+            observedAt: clock.now,
+            runs: [],
+            resources: [],
+            edges: [],
+            findings: [],
+            capabilityErrors: [],
+            adapterMetadata: []
+        )
+        try await store.saveSnapshot(snapshot)
+        currentSnapshot = snapshot
+        await eventPublisher(.snapshotChanged(snapshot.id))
+        return snapshot
     }
 
     public func startPeriodicScan(interval: Duration = .seconds(2)) {

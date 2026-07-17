@@ -19,7 +19,7 @@ struct SettingsTests {
 
         #expect(!model.canResetLocalData(typedPhrase: "reset"))
         #expect(!model.canResetLocalData(typedPhrase: "RESET LOCAL DATA "))
-        #expect(model.canResetLocalData(typedPhrase: "RESET LOCAL DATA"))
+        #expect(!model.canResetLocalData(typedPhrase: "RESET LOCAL DATA"))
     }
 
     @Test
@@ -72,6 +72,7 @@ struct SettingsTests {
             startsImmediately: false
         )
 
+        await model.refresh()
         await model.runDemo(.status)
 
         guard case .loaded(let runs) = model.demoState else {
@@ -84,6 +85,172 @@ struct SettingsTests {
         #expect(await client.demoRequests == [.status])
     }
 
+    @Test
+    func disconnectedStateBlocksDemoMutationsAndResetRPC() async {
+        let client = MutationGuardClient(snapshot: .fixture())
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: Date(timeIntervalSince1970: 100)),
+            startsImmediately: false
+        )
+
+        await model.runDemo(.start)
+        await model.runDemo(.stop)
+        await model.resetLocalData(typedPhrase: "RESET LOCAL DATA")
+
+        #expect(await client.mutationRequests.isEmpty)
+    }
+
+    @Test
+    func staleStateBlocksDemoMutationsAndResetRPC() async {
+        let snapshot = RuntimeSnapshot.fixture(observedAt: Date(timeIntervalSince1970: 94))
+        let client = MutationGuardClient(snapshot: snapshot)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: Date(timeIntervalSince1970: 100)),
+            startsImmediately: false
+        )
+        await model.refresh()
+        #expect(model.isSnapshotStale)
+
+        await model.runDemo(.start)
+        await model.runDemo(.stop)
+        await model.resetLocalData(typedPhrase: "RESET LOCAL DATA")
+
+        #expect(await client.mutationRequests.isEmpty)
+    }
+
+    @Test
+    func stopClearsSuspendedDemoAndRejectsLateResult() async {
+        let snapshot = RuntimeSnapshot.fixture()
+        let client = SuspendedSettingsMutationClient(snapshot: snapshot)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+
+        let demo = Task { await model.runDemo(.start) }
+        await client.waitForDemo()
+        model.stop()
+        #expect(model.demoState == .idle)
+        await client.releaseDemo()
+        await demo.value
+
+        #expect(model.demoState == .idle)
+    }
+
+    @Test
+    func stopClearsSuspendedResetWithoutLateDeferPublication() async {
+        let snapshot = RuntimeSnapshot.fixture()
+        let client = SuspendedSettingsMutationClient(snapshot: snapshot)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+
+        let reset = Task { await model.resetLocalData(typedPhrase: "RESET LOCAL DATA") }
+        await client.waitForReset()
+        #expect(model.isResettingLocalData)
+        model.stop()
+        #expect(!model.isResettingLocalData)
+        await client.releaseReset()
+        await reset.value
+
+        #expect(!model.isResettingLocalData)
+        #expect(model.settingsFailure == nil)
+    }
+
+}
+
+private actor MutationGuardClient: DaemonClientProtocol {
+    private let snapshot: RuntimeSnapshot
+    private(set) var mutationRequests: [RequestBody] = []
+
+    init(snapshot: RuntimeSnapshot) { self.snapshot = snapshot }
+
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        switch body {
+        case .snapshot:
+            return .success(requestID: "test", body: .snapshot(snapshot))
+        case .listReceipts:
+            return .success(requestID: "test", body: .receipts([]))
+        case .demo, .resetLocalData:
+            mutationRequests.append(body)
+            if case .demo = body {
+                return .success(requestID: "test", body: .demoStatus("{\"runs\":[]}"))
+            }
+            return .success(requestID: "test", body: .resetAcknowledged)
+        default:
+            return .success(requestID: "test", body: .subscribed)
+        }
+    }
+
+    nonisolated func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
+private actor SuspendedSettingsMutationClient: DaemonClientProtocol {
+    private let snapshot: RuntimeSnapshot
+    private var demoStarted = false
+    private var demoWaiters: [CheckedContinuation<Void, Never>] = []
+    private var demoRelease: CheckedContinuation<Void, Never>?
+    private var resetStarted = false
+    private var resetWaiters: [CheckedContinuation<Void, Never>] = []
+    private var resetRelease: CheckedContinuation<Void, Never>?
+
+    init(snapshot: RuntimeSnapshot) { self.snapshot = snapshot }
+
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        switch body {
+        case .snapshot:
+            return .success(requestID: "test", body: .snapshot(snapshot))
+        case .listReceipts:
+            return .success(requestID: "test", body: .receipts([]))
+        case .demo:
+            demoStarted = true
+            demoWaiters.forEach { $0.resume() }
+            demoWaiters.removeAll()
+            await withCheckedContinuation { demoRelease = $0 }
+            return .success(requestID: "test", body: .demoStatus("{\"runs\":[]}"))
+        case .resetLocalData:
+            resetStarted = true
+            resetWaiters.forEach { $0.resume() }
+            resetWaiters.removeAll()
+            await withCheckedContinuation { resetRelease = $0 }
+            return .success(requestID: "test", body: .resetAcknowledged)
+        default:
+            return .success(requestID: "test", body: .subscribed)
+        }
+    }
+
+    func waitForDemo() async {
+        guard !demoStarted else { return }
+        await withCheckedContinuation { demoWaiters.append($0) }
+    }
+
+    func releaseDemo() {
+        demoRelease?.resume()
+        demoRelease = nil
+    }
+
+    func waitForReset() async {
+        guard !resetStarted else { return }
+        await withCheckedContinuation { resetWaiters.append($0) }
+    }
+
+    func releaseReset() {
+        resetRelease?.resume()
+        resetRelease = nil
+    }
+
+    nonisolated func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
 }
 
 private struct DemoPayload: Encodable {

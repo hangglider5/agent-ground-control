@@ -130,6 +130,43 @@ final class ActionCommandTests: XCTestCase {
         XCTAssertTrue(result.output.contains(receipt.id.rawValue))
         XCTAssertFalse(result.output.contains("must-not-render"))
     }
+
+    func testHumanReceiptEnumeratesCompletedFailedAndSkippedOperations() throws {
+        let plan = actionPlan()
+        let operations = [plan.operations[0], plan.operations[0], plan.operations[0]]
+        let receipt = ActionReceipt(
+            id: ActionReceiptID("receipt:statuses"),
+            planID: plan.id,
+            findingID: plan.findingID,
+            createdAt: plan.createdAt,
+            outcome: .partiallySucceeded,
+            preconditionResults: [],
+            operationResults: [
+                OperationResult(operation: operations[0], status: .completed, errorCode: nil),
+                OperationResult(operation: operations[1], status: .failed, errorCode: "failure"),
+                OperationResult(
+                    operation: operations[2],
+                    status: .skipped,
+                    errorCode: "prior_operation_failed"
+                ),
+            ],
+            postActionSnapshotID: SnapshotID("snapshot:after")
+        )
+
+        let output = try Renderer.render(
+            command: .cleanupConfirm(
+                findingID: plan.findingID,
+                token: "must-not-render",
+                json: false
+            ),
+            response: .success(requestID: "confirm-statuses", body: .receipt(receipt))
+        )
+
+        XCTAssertTrue(output.contains("operation.1\tcompleted"))
+        XCTAssertTrue(output.contains("operation.2\tfailed"))
+        XCTAssertTrue(output.contains("operation.3\tskipped"))
+        XCTAssertFalse(output.contains("must-not-render"))
+    }
 }
 
 private func actionPlan() -> ActionPlan {

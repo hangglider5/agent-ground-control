@@ -255,7 +255,7 @@ final class ExecutorTests: XCTestCase {
 
         let results = await executor.execute(ExecutorFixtures.operations)
 
-        XCTAssertEqual(results.count, 1)
+        XCTAssertEqual(results.map(\.status), [.failed, .skipped, .skipped])
         XCTAssertFalse(results[0].succeeded)
         let downstreamOperations = await downstream.operations()
         XCTAssertTrue(downstreamOperations.isEmpty)
@@ -349,7 +349,7 @@ final class ExecutorTests: XCTestCase {
         XCTAssertEqual(maximumConcurrent, 1)
     }
 
-    func testNativeExecutorStopsAtFirstFailureAndReturnsOrderedPartialResults() async {
+    func testNativeExecutorStopsAtFirstFailureAndReturnsExplicitSkippedResults() async {
         let operations = ExecutorFixtures.operations
         let recorder = SerialRecordingExecutor(failingOperation: operations[1])
         let executor = NativeExecutor(
@@ -360,8 +360,8 @@ final class ExecutorTests: XCTestCase {
 
         let results = await executor.execute(operations)
 
-        XCTAssertEqual(results.map(\.operation), Array(operations.prefix(2)))
-        XCTAssertEqual(results.map(\.succeeded), [true, false])
+        XCTAssertEqual(results.map(\.operation), operations)
+        XCTAssertEqual(results.map(\.status), [.completed, .failed, .skipped])
         let recorded = await recorder.operations()
         XCTAssertEqual(recorded, Array(operations.prefix(2)))
     }

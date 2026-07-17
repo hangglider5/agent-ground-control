@@ -47,9 +47,9 @@ public struct ReceiptsView: View {
                 } else {
                     ForEach(Array(receipt.operationResults.enumerated()), id: \.offset) { _, result in
                         Label(
-                            "\(result.succeeded ? "Completed" : "Skipped or failed"): \(CleanupPreviewView.operationDescription(result.operation))"
+                            "\(Self.operationStatusLabel(result.status)): \(CleanupPreviewView.operationDescription(result.operation))"
                                 + (result.errorCode.map { " · \($0)" } ?? ""),
-                            systemImage: result.succeeded ? "checkmark.circle" : "xmark.circle"
+                            systemImage: Self.operationStatusSymbol(result.status)
                         )
                     }
                 }
@@ -63,6 +63,22 @@ public struct ReceiptsView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    static func operationStatusLabel(_ status: OperationResultStatus) -> String {
+        switch status {
+        case .completed: "Completed"
+        case .failed: "Failed"
+        case .skipped: "Skipped"
+        }
+    }
+
+    private static func operationStatusSymbol(_ status: OperationResultStatus) -> String {
+        switch status {
+        case .completed: "checkmark.circle"
+        case .failed: "xmark.circle"
+        case .skipped: "forward.end.circle"
         }
     }
 }

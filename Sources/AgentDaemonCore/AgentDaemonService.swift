@@ -307,6 +307,7 @@ public final class AgentDaemonService: @unchecked Sendable {
             scanLease = acquiredScanLease
             try await scanCoordinator.prepareForDataReset()
             try await store.resetLocalData()
+            _ = try await scanCoordinator.installEmptySnapshotAfterDataReset()
             await scanCoordinator.endExclusiveScanPause(acquiredScanLease)
             await actionCoordinator.endDataReset(actionLease)
         } catch {

@@ -39,7 +39,8 @@ public struct SettingsView: View {
                     resetPhrase = ""
                     Task { await model.resetLocalData(typedPhrase: phrase) }
                 }
-                .disabled(!model.canResetLocalData(typedPhrase: resetPhrase) || model.isResettingLocalData)
+                .disabled(!model.canResetLocalData(typedPhrase: resetPhrase))
+                .help(model.resetDisabledReason(typedPhrase: resetPhrase) ?? "")
                 if let failure = model.settingsFailure {
                     Text(failure.message).foregroundStyle(.red)
                 }

@@ -46,10 +46,21 @@ public struct NativeExecutor: OperationExecuting, Sendable {
 
     public func execute(_ operations: [PlannedOperation]) async -> [OperationResult] {
         var results: [OperationResult] = []
-        for operation in operations {
+        for (index, operation) in operations.enumerated() {
             let result = await execute(operation)
             results.append(result)
-            if !result.succeeded { break }
+            if !result.succeeded {
+                results.append(
+                    contentsOf: operations.dropFirst(index + 1).map {
+                        OperationResult(
+                            operation: $0,
+                            status: .skipped,
+                            errorCode: "prior_operation_failed"
+                        )
+                    }
+                )
+                break
+            }
         }
         return results
     }

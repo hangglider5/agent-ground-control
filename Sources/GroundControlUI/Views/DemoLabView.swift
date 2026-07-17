@@ -31,10 +31,15 @@ public struct DemoLabView: View {
                 HStack {
                     Button("Start simulated suite") { Task { await model.runDemo(.start) } }
                         .buttonStyle(.borderedProminent)
+                        .disabled(!model.canRunDemo(.start))
+                        .help(model.demoDisabledReason(for: .start) ?? "")
                     Button("Stop simulated suite") { Task { await model.runDemo(.stop) } }
+                        .disabled(!model.canRunDemo(.stop))
+                        .help(model.demoDisabledReason(for: .stop) ?? "")
                     Button("Refresh status") { Task { await model.runDemo(.status) } }
+                        .disabled(!model.canRunDemo(.status))
+                        .help(model.demoDisabledReason(for: .status) ?? "")
                 }
-                .disabled(isWorking)
 
                 status
             }
@@ -79,11 +84,6 @@ public struct DemoLabView: View {
                 }
             }
         }
-    }
-
-    private var isWorking: Bool {
-        if case .working = model.demoState { return true }
-        return false
     }
 
     private func pidList(_ run: DemoRunPresentation) -> String {

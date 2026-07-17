@@ -3,6 +3,50 @@ import XCTest
 @testable import GroundControlModel
 
 final class ModelRoundTripTests: XCTestCase {
+    func testOperationResultStatusRoundTripsAndLegacySucceededPayloadStillDecodes() throws {
+        let operation = PlannedOperation.terminate(
+            identity: ProcessIdentity(
+                uid: 501,
+                pid: 42,
+                startedAt: Date(timeIntervalSince1970: 10),
+                executablePath: "/tmp/fixture"
+            )
+        )
+        let skipped = OperationResult(
+            operation: operation,
+            status: .skipped,
+            errorCode: "prior_operation_failed"
+        )
+        let encoded = try JSONEncoder.groundControl.encode(skipped)
+        XCTAssertEqual(try JSONDecoder.groundControl.decode(OperationResult.self, from: encoded), skipped)
+        XCTAssertTrue(String(decoding: encoded, as: UTF8.self).contains("\"status\":\"skipped\""))
+
+        var legacyObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: JSONEncoder.groundControl.encode(
+                    OperationResult(operation: operation, succeeded: false, errorCode: "failed")
+                )
+            ) as? [String: Any]
+        )
+        legacyObject.removeValue(forKey: "status")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyObject, options: [.sortedKeys])
+        let legacy = try JSONDecoder.groundControl.decode(OperationResult.self, from: legacyData)
+        XCTAssertEqual(legacy.status, .failed)
+        XCTAssertFalse(legacy.succeeded)
+
+        var contradictory = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        )
+        contradictory["succeeded"] = true
+        let contradictoryData = try JSONSerialization.data(
+            withJSONObject: contradictory,
+            options: [.sortedKeys]
+        )
+        XCTAssertThrowsError(
+            try JSONDecoder.groundControl.decode(OperationResult.self, from: contradictoryData)
+        )
+    }
+
     func testAdapterMetadataInitializerNormalizesAndDecoderRejectsDuplicateKinds() throws {
         let available = AdapterSnapshotMetadata(
             kind: .codex,

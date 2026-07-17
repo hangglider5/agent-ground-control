@@ -142,10 +142,21 @@ actor ActionCoordinator {
         }
 
         var results: [OperationResult] = []
-        for operation in plan.operations {
+        for (index, operation) in plan.operations.enumerated() {
             let result = await executor.execute(operation)
             results.append(result)
-            if !result.succeeded { break }
+            if !result.succeeded {
+                results.append(
+                    contentsOf: plan.operations.dropFirst(index + 1).map {
+                        OperationResult(
+                            operation: $0,
+                            status: .skipped,
+                            errorCode: "prior_operation_failed"
+                        )
+                    }
+                )
+                break
+            }
         }
 
         let postActionSnapshot: RuntimeSnapshot

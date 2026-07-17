@@ -110,11 +110,17 @@ public enum Renderer {
             }
             return lines.joined(separator: "\n")
         case (.cleanupConfirm, .receipt(let receipt)):
-            return [
+            var lines = [
                 "receipt\t\(receipt.id.rawValue)",
                 "plan\t\(receipt.planID.rawValue)",
                 "outcome\t\(receipt.outcome.rawValue)",
-            ].joined(separator: "\n")
+            ]
+            lines.append(
+                contentsOf: receipt.operationResults.enumerated().map { index, result in
+                    "operation.\(index + 1)\t\(result.status.rawValue)\t\(describe(result.operation))"
+                }
+            )
+            return lines.joined(separator: "\n")
         case (.demo, .demoStatus(let status)):
             return sanitize(status)
         case (.dataReset, .resetAcknowledged):

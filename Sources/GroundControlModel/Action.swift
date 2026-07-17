@@ -39,15 +39,83 @@ public struct PlanBlocker: Codable, Equatable, Sendable {
     }
 }
 
+public enum OperationResultStatus: String, Codable, Equatable, Sendable {
+    case completed
+    case failed
+    case skipped
+}
+
 public struct OperationResult: Codable, Equatable, Sendable {
     public let operation: PlannedOperation
-    public let succeeded: Bool
+    public let status: OperationResultStatus
     public let errorCode: String?
+
+    public var succeeded: Bool { status == .completed }
 
     public init(operation: PlannedOperation, succeeded: Bool, errorCode: String?) {
         self.operation = operation
-        self.succeeded = succeeded
+        status = succeeded ? .completed : .failed
         self.errorCode = errorCode
+    }
+
+    public init(
+        operation: PlannedOperation,
+        status: OperationResultStatus,
+        errorCode: String?
+    ) {
+        self.operation = operation
+        self.status = status
+        self.errorCode = errorCode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        operation = try container.decode(PlannedOperation.self, forKey: .operation)
+        errorCode = try container.decodeIfPresent(String.self, forKey: .errorCode)
+        let decodedStatus = try container.decodeIfPresent(
+            OperationResultStatus.self,
+            forKey: .status
+        )
+        let legacySucceeded = try container.decodeIfPresent(Bool.self, forKey: .succeeded)
+
+        switch (decodedStatus, legacySucceeded) {
+        case (.some(let status), .some(let succeeded)):
+            guard (status == .completed) == succeeded else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .succeeded,
+                    in: container,
+                    debugDescription: "Operation status contradicts succeeded"
+                )
+            }
+            self.status = status
+        case (.some(let status), .none):
+            self.status = status
+        case (.none, .some(let succeeded)):
+            status = succeeded ? .completed : .failed
+        case (.none, .none):
+            throw DecodingError.keyNotFound(
+                CodingKeys.status,
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Operation result requires status or succeeded"
+                )
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(operation, forKey: .operation)
+        try container.encode(status, forKey: .status)
+        try container.encode(succeeded, forKey: .succeeded)
+        try container.encodeIfPresent(errorCode, forKey: .errorCode)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case operation
+        case status
+        case succeeded
+        case errorCode
     }
 }
 

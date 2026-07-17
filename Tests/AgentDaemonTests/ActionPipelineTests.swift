@@ -225,6 +225,57 @@ final class ActionPipelineTests: XCTestCase {
         XCTAssertEqual(receipt.postActionSnapshotID, postSnapshot.id)
     }
 
+    func testFailureRecordsEveryLaterPlannedOperationAsSkipped() async throws {
+        let now = Date(timeIntervalSince1970: 100)
+        let findingID = FindingID("finding:skipped-operations")
+        let operations = (1...3).map { value in
+            PlannedOperation.terminate(
+                identity: ProcessIdentity(
+                    uid: UInt32(getuid()),
+                    pid: Int32(80 + value),
+                    startedAt: now.addingTimeInterval(-10),
+                    executablePath: "/usr/local/bin/agent-fixture"
+                )
+            )
+        }
+        let plan = ActionPlan(
+            id: ActionPlanID("plan:skipped-operations"),
+            snapshotID: SnapshotID("snapshot:preview"),
+            findingID: findingID,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(30),
+            operations: operations,
+            blockers: [],
+            affectedRunIDs: [RunID("demo:one")],
+            affectedResourceIDs: []
+        )
+        let coordinator = ActionCoordinator(
+            scanner: ScriptedSnapshotScanner(snapshots: [
+                snapshot(id: "snapshot:preview", findingID: findingID, at: now),
+                snapshot(id: "snapshot:confirmation", findingID: findingID, at: now),
+                snapshot(id: "snapshot:post", findingID: findingID, at: now),
+            ]),
+            planner: FixedPlanner(plan: plan),
+            validator: FixedValidator(blockers: []),
+            tokenVault: InMemoryTokenVault(),
+            executor: SecondOperationFailsExecutor(),
+            store: PipelineStore(),
+            clock: SystemClock(),
+            eventPublisher: { _ in }
+        )
+        let preview = try await coordinator.preview(findingID: findingID)
+
+        let receipt = try await coordinator.confirm(
+            findingID: findingID,
+            token: try XCTUnwrap(preview.confirmationToken)
+        )
+
+        XCTAssertEqual(receipt.operationResults.map(\.operation), operations)
+        XCTAssertEqual(receipt.operationResults.map(\.status), [.completed, .failed, .skipped])
+        XCTAssertEqual(receipt.operationResults.last?.errorCode, "prior_operation_failed")
+        XCTAssertEqual(receipt.outcome, .partiallySucceeded)
+    }
+
     func testPostActionScanFailurePersistsFailedReceiptWithObservationErrorEvidence()
         async throws
     {
@@ -540,6 +591,22 @@ final class ActionPipelineTests: XCTestCase {
         XCTAssertEqual(operationCountAfterReset, operationCountBeforeReset)
         XCTAssertEqual(resetCount, 1)
         XCTAssertEqual(prepareForResetCount, 1)
+
+        let snapshotAfterReset = await service.handle(
+            WireRequest(requestID: "snapshot-after-reset", body: .snapshot)
+        )
+        guard case .snapshot(let emptySnapshot)? = snapshotAfterReset.body else {
+            return XCTFail("reset acknowledgement must be followed by a readable snapshot")
+        }
+        XCTAssertTrue(emptySnapshot.runs.isEmpty)
+        XCTAssertTrue(emptySnapshot.resources.isEmpty)
+        XCTAssertTrue(emptySnapshot.edges.isEmpty)
+        XCTAssertTrue(emptySnapshot.findings.isEmpty)
+
+        let receiptsAfterReset = await service.handle(
+            WireRequest(requestID: "receipts-after-reset", body: .listReceipts(limit: 10))
+        )
+        XCTAssertEqual(receiptsAfterReset.body, .receipts([]))
     }
 
     func testResetFailureRestartsPeriodicScanningAndLeavesCacheEmpty() async throws {
@@ -723,7 +790,10 @@ final class ActionPipelineTests: XCTestCase {
         XCTAssertTrue(receipts.isEmpty)
         XCTAssertNil(savedPlan)
         XCTAssertNil(storedSnapshot)
-        XCTAssertNil(daemonSnapshot)
+        XCTAssertEqual(daemonSnapshot?.runs, [])
+        XCTAssertEqual(daemonSnapshot?.resources, [])
+        XCTAssertEqual(daemonSnapshot?.edges, [])
+        XCTAssertEqual(daemonSnapshot?.findings, [])
         do {
             _ = try await coordinator.confirm(findingID: secondFinding, token: secondToken)
             XCTFail("A token issued before reset must be stale")
@@ -930,6 +1000,19 @@ private actor RecordingExecutor: OperationExecuting {
     func execute(_ operation: PlannedOperation) async -> OperationResult {
         operations.append(operation)
         return OperationResult(operation: operation, succeeded: true, errorCode: nil)
+    }
+}
+
+private actor SecondOperationFailsExecutor: OperationExecuting {
+    private var count = 0
+
+    func execute(_ operation: PlannedOperation) async -> OperationResult {
+        count += 1
+        return OperationResult(
+            operation: operation,
+            succeeded: count != 2,
+            errorCode: count == 2 ? "fixture_failure" : nil
+        )
     }
 }
 
@@ -1159,6 +1242,20 @@ private actor ServiceScanner: DaemonScanning {
     func prepareForDataReset() async throws {
         prepareForResetCount += 1
         snapshot = nil
+    }
+
+    func installEmptySnapshotAfterDataReset() async throws -> RuntimeSnapshot {
+        let empty = RuntimeSnapshot(
+            id: SnapshotID("snapshot:empty-after-reset"),
+            observedAt: Date(),
+            runs: [],
+            resources: [],
+            edges: [],
+            findings: [],
+            capabilityErrors: []
+        )
+        snapshot = empty
+        return empty
     }
 }
 
