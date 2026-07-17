@@ -237,7 +237,7 @@ struct ActionStateTests {
     }
 
     @Test
-    func previewResultCannotPublishAfterDismissalInvalidatesContext() async {
+    func suspendedPreviewBlocksDismissalUntilPreviewCompletes() async {
         let finding = Finding.fixture(id: "f1")
         let snapshot = RuntimeSnapshot.fixture(findings: [finding])
         let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
@@ -252,12 +252,83 @@ struct ActionStateTests {
 
         let preview = Task { await model.previewCleanup(findingID: finding.id) }
         await client.waitForPreview()
+        #expect(!model.canDismissPresentedFinding)
         await model.dismissPresentedFinding()
+        #expect(await client.dismissRequests == 0)
         await client.releasePreview()
         await preview.value
 
-        #expect(model.actionState == .idle)
-        #expect(model.actionPlanEvidence == nil)
+        guard case .preview(let publishedEnvelope, _) = model.actionState else {
+            Issue.record("The original preview must remain authoritative")
+            return
+        }
+        #expect(publishedEnvelope == envelope)
+        #expect(model.actionPlanEvidence == envelope.plan)
+    }
+
+    @Test
+    func suspendedDismissBlocksCompetingPreview() async {
+        let finding = Finding.fixture(id: "f1")
+        let snapshot = RuntimeSnapshot.fixture(findings: [finding])
+        let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
+        let client = SuspendedDismissClient(
+            snapshot: snapshot,
+            plans: [finding.id: envelope]
+        )
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(finding)
+
+        let dismissal = Task { await model.dismissPresentedFinding() }
+        await client.waitForDismiss()
+        #expect(model.actionState == .dismissing(finding.id))
+        #expect(!model.canPreviewCleanup)
+        await model.previewCleanup(findingID: finding.id)
+
+        #expect(await client.previewRequests == 0)
+
+        await client.releaseDismiss()
+        await dismissal.value
+        guard case .failed = model.actionState else {
+            Issue.record("The original dismissal failure must remain authoritative")
+            return
+        }
+    }
+
+    @Test
+    func suspendedConfirmationBlocksDismissalAndPreservesReceipt() async {
+        let finding = Finding.fixture(id: "f1")
+        let snapshot = RuntimeSnapshot.fixture(findings: [finding])
+        let envelope = Self.envelope(snapshotID: snapshot.id, token: "single-use")
+        let client = SuspendedConfirmClient(snapshot: snapshot, plan: envelope)
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: snapshot.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+        model.inspectFinding(finding)
+        await model.previewCleanup(findingID: finding.id)
+
+        let confirmation = Task { await model.confirmCleanup() }
+        await client.waitForConfirm()
+        #expect(!model.canDismissPresentedFinding)
+        await model.dismissPresentedFinding()
+
+        #expect(await client.dismissRequests == 0)
+
+        await client.releaseConfirm()
+        await confirmation.value
+        guard case .completed(let receipt) = model.actionState else {
+            Issue.record("The confirmed receipt must not be discarded by dismissal")
+            return
+        }
+        #expect(receipt.id == ActionReceiptID("receipt-1"))
+        #expect(model.presentedFindingID == finding.id)
     }
 
     @Test
@@ -424,6 +495,7 @@ struct ActionStateTests {
 private actor SuspendedDismissClient: DaemonClientProtocol {
     private let snapshot: RuntimeSnapshot
     private let plans: [FindingID: PlanEnvelope]
+    private(set) var previewRequests = 0
     private var dismissStarted = false
     private var dismissWaiters: [CheckedContinuation<Void, Never>] = []
     private var dismissRelease: CheckedContinuation<Void, Never>?
@@ -440,6 +512,7 @@ private actor SuspendedDismissClient: DaemonClientProtocol {
         case .listReceipts:
             return .success(requestID: "test", body: .receipts([]))
         case .planCleanup(let findingID):
+            previewRequests += 1
             guard let plan = plans[findingID] else {
                 throw WireFailure(
                     code: .planBlocked,
@@ -481,6 +554,7 @@ private actor SuspendedDismissClient: DaemonClientProtocol {
 private actor SuspendedPreviewClient: DaemonClientProtocol {
     private var snapshot: RuntimeSnapshot
     private let plan: PlanEnvelope
+    private(set) var dismissRequests = 0
     private var previewStarted = false
     private var previewWaiters: [CheckedContinuation<Void, Never>] = []
     private var previewRelease: CheckedContinuation<Void, Never>?
@@ -503,6 +577,7 @@ private actor SuspendedPreviewClient: DaemonClientProtocol {
             await withCheckedContinuation { previewRelease = $0 }
             return .success(requestID: "test", body: .plan(plan))
         case .dismissFinding(let findingID):
+            dismissRequests += 1
             return .success(requestID: "test", body: .findingDismissed(findingID))
         case .resetLocalData:
             snapshot = .fixture(id: "snapshot-after-reset", observedAt: snapshot.observedAt)
@@ -559,6 +634,7 @@ private actor MutableActionClient: DaemonClientProtocol {
 private actor SuspendedConfirmClient: DaemonClientProtocol {
     private let snapshot: RuntimeSnapshot
     private let plan: PlanEnvelope
+    private(set) var dismissRequests = 0
     private var confirmStarted = false
     private var confirmWaiters: [CheckedContinuation<Void, Never>] = []
     private var confirmRelease: CheckedContinuation<Void, Never>?
@@ -592,6 +668,9 @@ private actor SuspendedConfirmClient: DaemonClientProtocol {
                 postActionSnapshotID: snapshot.id
             )
             return .success(requestID: "test", body: .receipt(receipt))
+        case .dismissFinding(let findingID):
+            dismissRequests += 1
+            return .success(requestID: "test", body: .findingDismissed(findingID))
         default:
             return .success(requestID: "test", body: .subscribed)
         }

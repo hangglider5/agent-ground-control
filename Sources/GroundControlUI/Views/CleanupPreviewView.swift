@@ -28,6 +28,8 @@ public struct CleanupPreviewView: View {
                         )
                     }
                     ProgressView("Applying the confirmed plan…")
+                case .dismissing:
+                    ProgressView("Dismissing until evidence changes…")
                 case .completed(let receipt):
                     ReceiptsView(receipts: [receipt], compact: true)
                 case .failed(let failure):

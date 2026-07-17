@@ -15,6 +15,7 @@ public enum ActionViewState: Equatable, Sendable {
     case loadingPreview(FindingID)
     case preview(PlanEnvelope, secondsRemaining: Int)
     case confirming(ActionPlanID)
+    case dismissing(FindingID)
     case completed(ActionReceipt)
     case failed(WireFailure)
 
@@ -35,7 +36,7 @@ public enum ActionViewState: Equatable, Sendable {
 
     fileprivate var isInFlight: Bool {
         switch self {
-        case .loadingPreview, .confirming: true
+        case .loadingPreview, .confirming, .dismissing: true
         case .idle, .preview, .completed, .failed: false
         }
     }
@@ -166,6 +167,7 @@ public final class AppModel: ObservableObject {
         isResettingLocalData = false
         settingsFailure = nil
         refreshRequested = false
+        releaseRefreshCompletionWaiters()
     }
 
     public var runs: [AgentRun] { snapshot?.runs ?? [] }
@@ -206,8 +208,17 @@ public final class AppModel: ObservableObject {
     }
 
     public var canPreviewCleanup: Bool {
-        guard !isSnapshotStale, let finding = presentedFinding else { return false }
+        guard !isSnapshotStale, !actionState.isInFlight, let finding = presentedFinding else {
+            return false
+        }
         return !finding.dismissed && finding.actionability == .eligible
+    }
+
+    public var canDismissPresentedFinding: Bool {
+        guard !isStopped, !isSnapshotStale, !actionState.isInFlight, !isResettingLocalData,
+            let finding = presentedFinding
+        else { return false }
+        return !finding.dismissed
     }
 
     public var canConfirmCleanup: Bool {
@@ -227,9 +238,7 @@ public final class AppModel: ObservableObject {
         isRefreshing = true
         defer {
             isRefreshing = false
-            let waiters = refreshCompletionWaiters
-            refreshCompletionWaiters.removeAll()
-            waiters.forEach { $0.resume() }
+            releaseRefreshCompletionWaiters()
         }
 
         while refreshRequested {
@@ -254,10 +263,11 @@ public final class AppModel: ObservableObject {
     }
 
     public func dismissPresentedFinding() async {
-        guard !isStopped, !isSnapshotStale, let finding = presentedFinding else { return }
+        guard canDismissPresentedFinding, let finding = presentedFinding else { return }
         invalidateActionContext()
         let lifecycleGeneration = self.lifecycleGeneration
         let actionGeneration = actionContextGeneration
+        actionState = .dismissing(finding.id)
         do {
             let response = try await client.send(.dismissFinding(finding.id))
             guard
@@ -840,6 +850,12 @@ public final class AppModel: ObservableObject {
         } else {
             await refresh()
         }
+    }
+
+    private func releaseRefreshCompletionWaiters() {
+        let waiters = refreshCompletionWaiters
+        refreshCompletionWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 
     private func ensureStableSelection() {

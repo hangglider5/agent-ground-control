@@ -322,7 +322,7 @@ private struct RunDetail: View {
                 .buttonStyle(.borderless)
                 .fixedSize(horizontal: true, vertical: false)
                 .layoutPriority(1)
-                .disabled(model.isSnapshotStale)
+                .disabled(!model.canDismissPresentedFinding)
             }
 
             Button("Copy agentctl command") {

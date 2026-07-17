@@ -241,6 +241,49 @@ struct SettingsTests {
         #expect(model.connectionState == .connected)
     }
 
+    @Test
+    func stopReleasesResetWaitingForSuspendedRefreshWithoutResurrection() async {
+        let initial = RuntimeSnapshot.fixture(
+            id: "before-stop",
+            runs: [.fixture(id: "run-before-stop", displayName: "Before stop")]
+        )
+        let client = SuspendedRefreshResetClient(snapshot: initial)
+        let completion = CompletionFlag()
+        let model = AppModel(
+            client: client,
+            clock: TestClock(now: initial.observedAt),
+            startsImmediately: false
+        )
+        await model.refresh()
+
+        await client.suspendNextSnapshotRead()
+        let oldRefresh = Task { await model.refresh() }
+        await client.waitForSuspendedSnapshotRead()
+
+        let reset = Task {
+            await model.resetLocalData(typedPhrase: "RESET LOCAL DATA")
+            await completion.markCompleted()
+        }
+        await client.waitForReset()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(!(await completion.isCompleted))
+
+        model.stop()
+        for _ in 0..<20 { await Task.yield() }
+
+        #expect(await completion.isCompleted)
+        #expect(model.snapshot == nil)
+        #expect(model.actionState == .idle)
+
+        await client.releaseSnapshotRead()
+        await oldRefresh.value
+        await reset.value
+
+        #expect(model.snapshot == nil)
+        #expect(model.actionState == .idle)
+        #expect(model.settingsFailure == nil)
+    }
+
 }
 
 private actor CompletionFlag {
