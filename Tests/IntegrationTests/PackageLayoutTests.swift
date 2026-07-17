@@ -24,6 +24,54 @@ final class PackageLayoutTests: XCTestCase {
         XCTAssertTrue(script.contains("\".\" | \"..\" | \"/\""))
     }
 
+    func testPackagePreflightRejectsRepositoryRootBeforePlistOrTransaction() throws {
+        let fixture = try PackagePreflightFixture.make()
+        defer { fixture.remove() }
+
+        let result = try fixture.run(output: fixture.repository)
+
+        XCTAssertEqual(result.status, 65, result.error)
+        XCTAssertTrue(result.error.contains("Output must not contain repository root"))
+        try fixture.assertMarkersUnchanged()
+        XCTAssertEqual(try fixture.transactionResidue(), [])
+    }
+
+    func testPackagePreflightRejectsSymlinkSpelledAncestorBeforePlistOrTransaction() throws {
+        let fixture = try PackagePreflightFixture.make()
+        defer { fixture.remove() }
+
+        let parentAlias = fixture.root.appendingPathComponent("parent alias")
+        try FileManager.default.createSymbolicLink(
+            at: parentAlias,
+            withDestinationURL: fixture.root.deletingLastPathComponent()
+        )
+        let aliasedAncestor = parentAlias.appendingPathComponent(fixture.root.lastPathComponent)
+        let result = try fixture.run(output: aliasedAncestor)
+
+        XCTAssertEqual(result.status, 65, result.error)
+        XCTAssertTrue(result.error.contains("Output must not contain repository root"))
+        try fixture.assertMarkersUnchanged()
+        XCTAssertTrue(
+            try parentAlias.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
+        )
+        XCTAssertEqual(try fixture.transactionResidue(), [])
+    }
+
+    func testPackagePreflightAllowsOrdinaryRepositoryDescendant() throws {
+        let fixture = try PackagePreflightFixture.make()
+        defer { fixture.remove() }
+
+        let result = try fixture.run(
+            output: fixture.repository.appendingPathComponent("dist", isDirectory: true)
+        )
+
+        XCTAssertNotEqual(result.status, 65)
+        XCTAssertFalse(result.error.contains("Output must not contain repository root"))
+        XCTAssertTrue(result.error.contains("Info.plist"))
+        try fixture.assertMarkersUnchanged()
+        XCTAssertEqual(try fixture.transactionResidue(), [])
+    }
+
     func testPackagedAppContainsServiceManagementLayout() throws {
         let app = try PackageFixture.build()
         defer { app.removeOutput() }
@@ -64,6 +112,18 @@ final class PackageLayoutTests: XCTestCase {
         XCTAssertTrue(result.app.exists("Contents/MacOS/GroundControlApp"))
         XCTAssertTrue(result.app.exists("Contents/Resources/agentd"))
         XCTAssertTrue(result.app.outputExists("bin/agentctl"))
+    }
+
+    func testFailedImmediateCleanupRetriesThroughExitTrap() throws {
+        let result = try PackageFixture.run(
+            commandEnvironmentOverrides: ["AGC_PACKAGE_TEST_FAIL_IMMEDIATE_CLEANUP": "1"]
+        )
+        defer { result.app.removeOutput() }
+
+        XCTAssertEqual(result.status, 0, result.error)
+        XCTAssertTrue(result.error.contains("retrying transaction cleanup at exit"))
+        XCTAssertTrue(result.app.exists("Contents/MacOS/GroundControlApp"))
+        XCTAssertEqual(try result.app.transactionResidue(), [])
     }
 
     func testSigningFailurePreservesExistingOutput() throws {
@@ -107,6 +167,8 @@ final class PackageLayoutTests: XCTestCase {
             ambientEnvironmentOverrides: [
                 "AGC_SIGN_IDENTITY": "ambient-invalid-developer-id",
                 "AGC_NOTARY_PROFILE": "ambient-invalid-notary-profile",
+                "AGC_PACKAGE_TEST_EXIT_AFTER_COMMIT": "1",
+                "AGC_PACKAGE_TEST_FAIL_IMMEDIATE_CLEANUP": "1",
             ]
         )
         defer { result.app.removeOutput() }
@@ -200,6 +262,105 @@ final class PackageLayoutTests: XCTestCase {
         )
     }
 
+    func testDiskImageRejectsExistingDirectoryDestinationUntouchedBeforeImageWork() throws {
+        let fixture = try DMGFixture.makeSignedApp()
+        defer { fixture.remove() }
+
+        let output = fixture.root.appendingPathComponent("dmg output", isDirectory: true)
+        let destination = output.appendingPathComponent(
+            "Agent-Ground-Control.dmg",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("directory marker".utf8).write(
+            to: destination.appendingPathComponent("marker")
+        )
+
+        let result = try PackageFixture.makeDMG(app: fixture.app, output: output)
+
+        XCTAssertEqual(result.status, 65, result.error)
+        XCTAssertTrue(result.error.contains("DMG destination must be absent or a regular file"))
+        XCTAssertEqual(
+            try Data(contentsOf: destination.appendingPathComponent("marker")),
+            Data("directory marker".utf8)
+        )
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: destination.path),
+            ["marker"]
+        )
+        XCTAssertEqual(try dmgTransactionResidue(in: output), [])
+    }
+
+    func testDiskImageRejectsExistingSymlinkDestinationUntouchedBeforeImageWork() throws {
+        let fixture = try DMGFixture.makeSignedApp()
+        defer { fixture.remove() }
+
+        let output = fixture.root.appendingPathComponent("dmg output", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let target = fixture.root.appendingPathComponent("outside target")
+        try Data("outside target".utf8).write(to: target)
+        let destination = output.appendingPathComponent("Agent-Ground-Control.dmg")
+        try FileManager.default.createSymbolicLink(
+            at: destination,
+            withDestinationURL: target
+        )
+
+        let result = try PackageFixture.makeDMG(app: fixture.app, output: output)
+
+        XCTAssertEqual(result.status, 65, result.error)
+        XCTAssertTrue(result.error.contains("DMG destination must be absent or a regular file"))
+        XCTAssertTrue(
+            try destination.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
+        )
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: destination.path),
+            target.path
+        )
+        XCTAssertEqual(try Data(contentsOf: target), Data("outside target".utf8))
+        XCTAssertEqual(try dmgTransactionResidue(in: output), [])
+    }
+
+    func testDiskImageCandidateAndFinalDestinationUseOutputFilesystem() throws {
+        let fixture = try DMGFixture.makeSignedApp()
+        defer { fixture.remove() }
+
+        let output = fixture.root.appendingPathComponent("dmg output", isDirectory: true)
+        let deviceRecord = fixture.root.appendingPathComponent("device record")
+        let result = try PackageFixture.makeDMG(
+            app: fixture.app,
+            output: output,
+            commandEnvironmentOverrides: [
+                "AGC_DMG_TEST_DEVICE_RECORD": deviceRecord.path
+            ]
+        )
+
+        XCTAssertEqual(result.status, 0, result.error)
+        let devices = try String(contentsOf: deviceRecord, encoding: .utf8)
+            .split(separator: "\n")
+            .map(String.init)
+        XCTAssertEqual(devices.count, 2)
+        XCTAssertEqual(devices[0], devices[1])
+        XCTAssertEqual(try dmgTransactionResidue(in: output), [])
+
+        let script = try String(
+            contentsOf: repositoryRoot.appendingPathComponent("scripts/make-dmg.sh"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(script.contains("\"$OUTPUT/.agc-dmg-output.XXXXXX\""))
+        XCTAssertTrue(script.contains("/bin/mv -f \"$CANDIDATE\" \"$FINAL_DMG\""))
+    }
+
+    private func dmgTransactionResidue(in output: URL) throws -> [String] {
+        guard FileManager.default.fileExists(atPath: output.path) else {
+            return []
+        }
+        return try FileManager.default.contentsOfDirectory(atPath: output.path)
+            .filter {
+                $0.hasPrefix(".agc-dmg-stage.") || $0.hasPrefix(".agc-dmg-output.")
+            }
+            .sorted()
+    }
+
     private var repositoryRoot: URL {
         URL(
             fileURLWithPath: FileManager.default.currentDirectoryPath,
@@ -286,11 +447,19 @@ private enum PackageFixture {
         try makeDMG(app: app.root, output: app.output)
     }
 
-    static func makeDMG(app: URL, output: URL) throws -> ScriptCommandResult {
+    static func makeDMG(
+        app: URL,
+        output: URL,
+        commandEnvironmentOverrides: [String: String] = [:]
+    ) throws -> ScriptCommandResult {
         let repository = URL(
             fileURLWithPath: FileManager.default.currentDirectoryPath,
             isDirectory: true
         )
+        var environment = PackageEnvironment.sanitized()
+        for (key, value) in commandEnvironmentOverrides {
+            environment[key] = value
+        }
         return try ScriptRunner.run(
             executable: URL(fileURLWithPath: "/bin/bash"),
             arguments: [
@@ -299,8 +468,112 @@ private enum PackageFixture {
                 "--output", output.path,
             ],
             currentDirectory: repository,
+            environment: environment
+        )
+    }
+}
+
+private enum PackagePreflightFixture {
+    static func make() throws -> PreflightFixture {
+        let sourceRepository = URL(
+            fileURLWithPath: FileManager.default.currentDirectoryPath,
+            isDirectory: true
+        )
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agc package preflight \(UUID().uuidString)", isDirectory: true)
+        let repository = root.appendingPathComponent("repository", isDirectory: true)
+        let scripts = repository.appendingPathComponent("scripts", isDirectory: true)
+        let launchAgents = repository.appendingPathComponent(
+            "Packaging/LaunchAgents",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: launchAgents,
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.copyItem(
+            at: sourceRepository.appendingPathComponent("scripts/package-app.sh"),
+            to: scripts.appendingPathComponent("package-app.sh")
+        )
+        try FileManager.default.copyItem(
+            at: sourceRepository.appendingPathComponent(
+                "Packaging/LaunchAgents/"
+                    + "io.github.hangglider5.agent-ground-control.agentd.plist"
+            ),
+            to: launchAgents.appendingPathComponent(
+                "io.github.hangglider5.agent-ground-control.agentd.plist"
+            )
+        )
+        try FileManager.default.copyItem(
+            at: sourceRepository.appendingPathComponent(
+                "Packaging/AgentGroundControl.entitlements"
+            ),
+            to: repository.appendingPathComponent(
+                "Packaging/AgentGroundControl.entitlements"
+            )
+        )
+        try Data("deliberately invalid plist".utf8).write(
+            to: repository.appendingPathComponent("Packaging/Info.plist")
+        )
+        try Data("repository marker".utf8).write(
+            to: repository.appendingPathComponent("repository-marker")
+        )
+        try Data("ancestor marker".utf8).write(
+            to: root.appendingPathComponent("ancestor-marker")
+        )
+        return PreflightFixture(root: root, repository: repository)
+    }
+}
+
+private struct PreflightFixture {
+    let root: URL
+    let repository: URL
+
+    func run(output: URL) throws -> ScriptCommandResult {
+        try ScriptRunner.run(
+            executable: URL(fileURLWithPath: "/bin/bash"),
+            arguments: [
+                repository.appendingPathComponent("scripts/package-app.sh").path,
+                "--configuration", "debug",
+                "--output", output.path,
+            ],
+            currentDirectory: repository,
             environment: PackageEnvironment.sanitized()
         )
+    }
+
+    func assertMarkersUnchanged() throws {
+        XCTAssertEqual(
+            try Data(contentsOf: repository.appendingPathComponent("repository-marker")),
+            Data("repository marker".utf8)
+        )
+        XCTAssertEqual(
+            try Data(contentsOf: root.appendingPathComponent("ancestor-marker")),
+            Data("ancestor marker".utf8)
+        )
+        XCTAssertEqual(
+            try Data(contentsOf: repository.appendingPathComponent("Packaging/Info.plist")),
+            Data("deliberately invalid plist".utf8)
+        )
+    }
+
+    func transactionResidue() throws -> [String] {
+        let parent = root.deletingLastPathComponent()
+        let prefixes = [
+            ".\(root.lastPathComponent).stage.",
+            ".\(repository.lastPathComponent).stage.",
+        ]
+        let candidates =
+            try FileManager.default.contentsOfDirectory(atPath: root.path)
+            + FileManager.default.contentsOfDirectory(atPath: parent.path)
+        return candidates.filter { candidate in
+            prefixes.contains { candidate.hasPrefix($0) }
+        }.sorted()
+    }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: root)
     }
 }
 
@@ -481,6 +754,9 @@ private enum PackageEnvironment {
         environment.removeValue(forKey: "AGC_NOTARY_PROFILE")
         environment.removeValue(forKey: "AGC_KEYCHAIN_PROFILE")
         environment.removeValue(forKey: "AGC_NOTARY_TEAM_ID")
+        environment.removeValue(forKey: "AGC_PACKAGE_TEST_EXIT_AFTER_COMMIT")
+        environment.removeValue(forKey: "AGC_PACKAGE_TEST_FAIL_IMMEDIATE_CLEANUP")
+        environment.removeValue(forKey: "AGC_DMG_TEST_DEVICE_RECORD")
         return environment
     }
 }
@@ -558,6 +834,15 @@ private struct PackagedApp {
 
     func outputExists(_ path: String) -> Bool {
         FileManager.default.fileExists(atPath: output.appendingPathComponent(path).path)
+    }
+
+    func transactionResidue() throws -> [String] {
+        let prefix = ".\(output.lastPathComponent).stage."
+        return try FileManager.default.contentsOfDirectory(
+            atPath: output.deletingLastPathComponent().path
+        )
+        .filter { $0.hasPrefix(prefix) }
+        .sorted()
     }
 
     func plistBool(_ key: String) throws -> Bool {

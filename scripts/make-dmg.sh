@@ -111,9 +111,16 @@ STAGE_BASE="$(dirname "$OUTPUT")"
 }
 
 STAGE="$(/usr/bin/mktemp -d "$STAGE_BASE/.agc-dmg-stage.XXXXXX")"
-TRANSACTION="$(/usr/bin/mktemp -d "$STAGE_BASE/.agc-dmg-output.XXXXXX")"
+TRANSACTION="$(/usr/bin/mktemp -d "$OUTPUT/.agc-dmg-output.XXXXXX")"
 CANDIDATE="$TRANSACTION/Agent-Ground-Control.dmg"
 FINAL_DMG="$OUTPUT/Agent-Ground-Control.dmg"
+
+validate_final_destination() {
+    if [ -L "$FINAL_DMG" ] || { [ -e "$FINAL_DMG" ] && [ ! -f "$FINAL_DMG" ]; }; then
+        echo "DMG destination must be absent or a regular file: $FINAL_DMG" >&2
+        exit 65
+    fi
+}
 
 cleanup() {
     if [ -n "${STAGE:-}" ] && [ -d "$STAGE" ]; then
@@ -124,6 +131,8 @@ cleanup() {
     fi
 }
 trap cleanup EXIT HUP INT TERM
+
+validate_final_destination
 
 /usr/bin/ditto "$APP" "$STAGE/Agent Ground Control.app"
 /bin/ln -s /Applications "$STAGE/Applications"
@@ -146,6 +155,13 @@ if [ "$DMG_SIZE" -ge 26214400 ]; then
 fi
 
 /bin/chmod 0644 "$CANDIDATE"
+validate_final_destination
+if [ -n "${AGC_DMG_TEST_DEVICE_RECORD:-}" ]; then
+    {
+        /usr/bin/stat -f%d "$CANDIDATE"
+        /usr/bin/stat -f%d "$OUTPUT"
+    } >"$AGC_DMG_TEST_DEVICE_RECORD"
+fi
 /bin/mv -f "$CANDIDATE" "$FINAL_DMG"
 if ! /bin/rm -rf "$TRANSACTION"; then
     echo "Warning: DMG transaction directory remains at $TRANSACTION" >&2

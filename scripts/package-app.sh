@@ -64,6 +64,43 @@ case "$OUTPUT_NAME" in
         ;;
 esac
 
+canonicalize_future_directory() {
+    local path="$1"
+    local suffix=""
+    local component
+    local parent
+
+    while [ ! -e "$path" ] && [ ! -L "$path" ]; do
+        component="$(basename "$path")"
+        parent="$(dirname "$path")"
+        [ "$parent" != "$path" ] || {
+            echo "Could not resolve output parent: $1" >&2
+            return 1
+        }
+        suffix="/$component$suffix"
+        path="$parent"
+    done
+    [ -d "$path" ] || {
+        echo "Output ancestor is not a directory: $path" >&2
+        return 1
+    }
+    path="$(cd "$path" && pwd -P)"
+    echo "$path$suffix"
+}
+
+reject_repository_container() {
+    case "$REPOSITORY_ROOT" in
+        "$OUTPUT" | "$OUTPUT/"*)
+            echo "Output must not contain repository root: $OUTPUT" >&2
+            exit 65
+            ;;
+    esac
+}
+
+OUTPUT_PARENT="$(canonicalize_future_directory "$OUTPUT_PARENT")"
+OUTPUT="$OUTPUT_PARENT/$OUTPUT_NAME"
+reject_repository_container
+
 cd "$REPOSITORY_ROOT"
 
 /usr/bin/plutil -lint \
@@ -74,6 +111,7 @@ cd "$REPOSITORY_ROOT"
 /bin/mkdir -p "$OUTPUT_PARENT"
 OUTPUT_PARENT="$(cd "$OUTPUT_PARENT" && pwd -P)"
 OUTPUT="$OUTPUT_PARENT/$OUTPUT_NAME"
+reject_repository_container
 
 if [ -L "$OUTPUT" ]; then
     echo "Output must not be a symbolic link: $OUTPUT" >&2
@@ -90,11 +128,37 @@ SCRATCH_DIRECTORY="$TRANSACTION_DIRECTORY/swift-build"
 ATOMIC_REPLACE_SOURCE="$TRANSACTION_DIRECTORY/atomic-replace.c"
 ATOMIC_REPLACE_HELPER="$TRANSACTION_DIRECTORY/atomic-replace"
 
-cleanup() {
-    if [ -n "${TRANSACTION_DIRECTORY:-}" ] && [ -d "$TRANSACTION_DIRECTORY" ]; then
-        /bin/chmod -R u+w "$TRANSACTION_DIRECTORY" 2>/dev/null || true
-        /bin/rm -rf "$TRANSACTION_DIRECTORY"
+cleanup_transaction() {
+    local phase="${1:-retry}"
+
+    [ -n "${TRANSACTION_DIRECTORY:-}" ] || return 0
+    if [ ! -e "$TRANSACTION_DIRECTORY" ] && [ ! -L "$TRANSACTION_DIRECTORY" ]; then
+        TRANSACTION_DIRECTORY=""
+        return 0
     fi
+    /bin/chmod -R u+w "$TRANSACTION_DIRECTORY" 2>/dev/null || true
+    if [ "$phase" = "immediate" ] \
+        && [ "${AGC_PACKAGE_TEST_FAIL_IMMEDIATE_CLEANUP:-0}" = "1" ]; then
+        return 1
+    fi
+    if /bin/rm -rf "$TRANSACTION_DIRECTORY" \
+        && [ ! -e "$TRANSACTION_DIRECTORY" ] \
+        && [ ! -L "$TRANSACTION_DIRECTORY" ]; then
+        TRANSACTION_DIRECTORY=""
+        return 0
+    fi
+    return 1
+}
+
+cleanup() {
+    local status=$?
+
+    trap - EXIT HUP INT TERM
+    if ! cleanup_transaction retry; then
+        echo "Failed to remove packaging transaction: $TRANSACTION_DIRECTORY" >&2
+        status=1
+    fi
+    exit "$status"
 }
 trap cleanup EXIT HUP INT TERM
 
@@ -274,9 +338,8 @@ else
     "$ATOMIC_REPLACE_HELPER" "$STAGING_DIRECTORY" "$OUTPUT" "$OUTPUT_PARENT"
 fi
 
-if ! /bin/rm -rf "$TRANSACTION_DIRECTORY"; then
-    echo "Warning: build scratch remains at $TRANSACTION_DIRECTORY" >&2
+if ! cleanup_transaction immediate; then
+    echo "Warning: retrying transaction cleanup at exit: $TRANSACTION_DIRECTORY" >&2
 fi
-TRANSACTION_DIRECTORY=""
 echo "$OUTPUT/Agent Ground Control.app"
 echo "$OUTPUT/bin/agentctl"
