@@ -170,6 +170,10 @@ final class ScanServiceTests: XCTestCase {
 
         let response = await service.handle(WireRequest(requestID: "runs", body: .listRuns))
         XCTAssertEqual(response.body, ResponseBody.runs([snapshotRun]))
+        let fullSnapshot = await service.handle(
+            WireRequest(requestID: "snapshot", body: .snapshot)
+        )
+        XCTAssertEqual(fullSnapshot.body, ResponseBody.snapshot(snapshot))
         let inspect = await service.handle(
             WireRequest(requestID: "inspect", body: .inspectRun(snapshotRun.id))
         )

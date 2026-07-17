@@ -1,0 +1,32 @@
+import AppKit
+import GroundControlUI
+import LocalProtocol
+import SwiftUI
+import SystemSupport
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var menuBarController: MenuBarController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        do {
+            let client = DaemonClient(socketURL: try GroundControlPaths.live().socketURL)
+            let model = AppModel(client: client)
+            menuBarController = MenuBarController(model: model)
+        } catch {
+            NSApp.presentError(error)
+        }
+    }
+}
+
+@main
+struct GroundControlApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        Settings {
+            EmptyView()
+        }
+    }
+}

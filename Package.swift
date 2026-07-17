@@ -18,10 +18,12 @@ let package = Package(
         .library(name: "AgentAdapters", targets: ["AgentAdapters"]),
         .library(name: "AgentDaemonCore", targets: ["AgentDaemonCore"]),
         .library(name: "AgentCtlCore", targets: ["AgentCtlCore"]),
+        .library(name: "GroundControlUI", targets: ["GroundControlUI"]),
         .executable(name: "agent-fixture", targets: ["AgentFixture"]),
         .executable(name: "agent-browser", targets: ["AgentBrowser"]),
         .executable(name: "agentd", targets: ["AgentDaemon"]),
         .executable(name: "agentctl", targets: ["AgentCtl"]),
+        .executable(name: "GroundControlApp", targets: ["GroundControlApp"]),
     ],
     targets: [
         .systemLibrary(name: "CSQLite"),
@@ -60,10 +62,19 @@ let package = Package(
             name: "AgentCtlCore",
             dependencies: ["GroundControlModel", "SystemSupport", "LocalProtocol"]
         ),
+        .target(
+            name: "GroundControlUI",
+            dependencies: ["GroundControlModel", "SystemSupport", "LocalProtocol"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("ServiceManagement"),
+            ]
+        ),
         .executableTarget(name: "AgentFixture", dependencies: ["DemoLab", "SystemSupport"]),
         .executableTarget(name: "AgentBrowser", dependencies: ["DemoLab", "SystemSupport"]),
         .executableTarget(name: "AgentDaemon", dependencies: ["AgentDaemonCore"]),
         .executableTarget(name: "AgentCtl", dependencies: ["AgentCtlCore"]),
+        .executableTarget(name: "GroundControlApp", dependencies: ["GroundControlUI"]),
         .testTarget(name: "GroundControlModelTests", dependencies: ["GroundControlModel"]),
         .testTarget(
             name: "RuntimeObserverTests",
@@ -107,6 +118,10 @@ let package = Package(
         .testTarget(
             name: "AgentAdaptersTests",
             dependencies: ["AgentAdapters", "GroundControlModel", "RuntimeObserver", "SystemSupport"]
+        ),
+        .testTarget(
+            name: "GroundControlAppTests",
+            dependencies: ["GroundControlUI", "GroundControlModel", "LocalProtocol", "SystemSupport"]
         ),
         .testTarget(
             name: "IntegrationTests",

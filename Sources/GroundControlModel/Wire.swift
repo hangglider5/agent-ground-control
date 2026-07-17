@@ -6,6 +6,7 @@ public enum DemoCommand: String, Codable, Sendable {
 
 public enum RequestBody: Codable, Equatable, Sendable {
     case status
+    case snapshot
     case listRuns
     case inspectRun(RunID)
     case listFindings
@@ -41,6 +42,7 @@ public struct DaemonStatus: Codable, Equatable, Sendable {
 
 public enum ResponseBody: Codable, Equatable, Sendable {
     case status(DaemonStatus)
+    case snapshot(RuntimeSnapshot)
     case runs([AgentRun])
     case run(AgentRun?)
     case findings([Finding])

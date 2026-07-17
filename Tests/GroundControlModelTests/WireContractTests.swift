@@ -60,6 +60,61 @@ final class WireContractTests: XCTestCase {
         XCTAssertEqual(decoded.body, .listRuns)
     }
 
+    func testFullSnapshotReadRoundTripsWithoutDroppingCanonicalEvidence() throws {
+        let evidence = EvidenceReference(
+            source: "process_observer",
+            key: "pid:42",
+            confidence: .verified,
+            observedAt: Date(timeIntervalSince1970: 100)
+        )
+        let resource = Resource.process(
+            ProcessResource(
+                id: ResourceID("process:42"),
+                identity: ProcessIdentity(
+                    uid: 501,
+                    pid: 42,
+                    startedAt: Date(timeIntervalSince1970: 90),
+                    executablePath: "/usr/bin/example"
+                ),
+                parentPID: 1,
+                commandName: "example",
+                cpuPercent: 1,
+                residentBytes: 1024,
+                workingDirectory: "/tmp"
+            )
+        )
+        let snapshot = RuntimeSnapshot(
+            id: SnapshotID("snapshot:full"),
+            observedAt: Date(timeIntervalSince1970: 100),
+            runs: [],
+            resources: [resource],
+            edges: [
+                OwnershipEdge(
+                    runID: RunID("run:1"),
+                    resourceID: resource.id,
+                    kind: "process",
+                    confidence: .verified,
+                    evidence: [evidence]
+                )
+            ],
+            findings: [],
+            capabilityErrors: []
+        )
+        let request = WireRequest(requestID: "snapshot", body: .snapshot)
+        let decodedRequest = try JSONDecoder.groundControl.decode(
+            WireRequest.self,
+            from: JSONEncoder.groundControl.encode(request)
+        )
+        let response = WireResponse.success(requestID: "snapshot", body: .snapshot(snapshot))
+        let decodedResponse = try JSONDecoder.groundControl.decode(
+            WireResponse.self,
+            from: JSONEncoder.groundControl.encode(response)
+        )
+
+        XCTAssertEqual(decodedRequest.body, .snapshot)
+        XCTAssertEqual(decodedResponse.body, .snapshot(snapshot))
+    }
+
     func testProtocolMismatchIsMachineReadable() {
         let error = WireFailure(code: .protocolMismatch, message: "client=2 server=1", retryable: false)
         XCTAssertEqual(error.code.rawValue, "protocol_mismatch")

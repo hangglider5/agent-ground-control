@@ -174,7 +174,7 @@ public final class AgentDaemonService: @unchecked Sendable {
             )
         case .subscribe:
             return .success(requestID: request.requestID, body: .subscribed)
-        case .listRuns, .inspectRun, .listFindings, .listReceipts:
+        case .snapshot, .listRuns, .inspectRun, .listFindings, .listReceipts:
             guard let snapshot = try? await scanCoordinator.latestSnapshot() else {
                 return failure(
                     requestID: request.requestID,
@@ -184,6 +184,8 @@ public final class AgentDaemonService: @unchecked Sendable {
             }
             do {
                 switch request.body {
+                case .snapshot:
+                    return .success(requestID: request.requestID, body: .snapshot(snapshot))
                 case .listRuns:
                     return .success(requestID: request.requestID, body: .runs(snapshot.runs))
                 case .inspectRun(let id):
