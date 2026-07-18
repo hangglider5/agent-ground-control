@@ -26,15 +26,18 @@ enum ResetPhase: Equatable, Sendable, CustomStringConvertible {
 struct PersistenceHooks: Sendable {
     let beforePreflightCopy: @Sendable (URL) throws -> Void
     let beforeOpeningOriginal: @Sendable (SQLiteFileSet) throws -> Void
+    let beforeSnapshotCommit: @Sendable () throws -> Void
     let reset: @Sendable (ResetPhase) throws -> Void
 
     init(
         beforePreflightCopy: @escaping @Sendable (URL) throws -> Void = { _ in },
         beforeOpeningOriginal: @escaping @Sendable (SQLiteFileSet) throws -> Void = { _ in },
+        beforeSnapshotCommit: @escaping @Sendable () throws -> Void = {},
         reset: @escaping @Sendable (ResetPhase) throws -> Void = { _ in }
     ) {
         self.beforePreflightCopy = beforePreflightCopy
         self.beforeOpeningOriginal = beforeOpeningOriginal
+        self.beforeSnapshotCommit = beforeSnapshotCommit
         self.reset = reset
     }
 }

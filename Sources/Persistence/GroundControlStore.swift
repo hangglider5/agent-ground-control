@@ -4,6 +4,7 @@ import SystemSupport
 
 public protocol GroundControlStoring: Actor {
     func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws
+    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws
     func latestSnapshot() async throws -> RuntimeSnapshot?
     func savePlanMetadata(_ envelope: PlanEnvelope) async throws
     func saveReceipt(_ receipt: ActionReceipt) async throws
@@ -139,17 +140,19 @@ public actor GroundControlStore: GroundControlStoring {
         let payload = try JSONEncoder.groundControl.encode(snapshot)
         let database = try requireDatabase()
         try database.transaction {
-            try database.execute(
-                """
-                INSERT INTO snapshots(id, observed_at, payload) VALUES(?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET observed_at=excluded.observed_at, payload=excluded.payload
-                """,
-                bindings: [
-                    .text(snapshot.id.rawValue),
-                    .double(snapshot.observedAt.timeIntervalSince1970),
-                    .blob(payload),
-                ]
-            )
+            try Self.writeSnapshot(snapshot, payload: payload, to: database)
+        }
+    }
+
+    public func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws {
+        try PersistencePrivacyValidator.validate(snapshot)
+        let payload = try JSONEncoder.groundControl.encode(snapshot)
+        let now = clock.now
+        let database = try requireDatabase()
+        try database.transaction {
+            try Self.writeSnapshot(snapshot, payload: payload, to: database)
+            try Self.applyRetention(now: now, to: database)
+            try hooks.beforeSnapshotCommit()
         }
     }
 
@@ -244,23 +247,45 @@ public actor GroundControlStore: GroundControlStoring {
 
     public func applyRetention() async throws {
         let now = clock.now
-        let snapshotCutoff = now.addingTimeInterval(-7 * 86_400).timeIntervalSince1970
-        let actionCutoff = now.addingTimeInterval(-30 * 86_400).timeIntervalSince1970
         let database = try requireDatabase()
         try database.transaction {
-            try database.execute(
-                "DELETE FROM snapshots WHERE observed_at < ?",
-                bindings: [.double(snapshotCutoff)]
-            )
-            try database.execute(
-                "DELETE FROM plan_metadata WHERE created_at < ?",
-                bindings: [.double(actionCutoff)]
-            )
-            try database.execute(
-                "DELETE FROM action_receipts WHERE created_at < ?",
-                bindings: [.double(actionCutoff)]
-            )
+            try Self.applyRetention(now: now, to: database)
         }
+    }
+
+    private static func writeSnapshot(
+        _ snapshot: RuntimeSnapshot,
+        payload: Data,
+        to database: SQLiteDatabase
+    ) throws {
+        try database.execute(
+            """
+            INSERT INTO snapshots(id, observed_at, payload) VALUES(?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET observed_at=excluded.observed_at, payload=excluded.payload
+            """,
+            bindings: [
+                .text(snapshot.id.rawValue),
+                .double(snapshot.observedAt.timeIntervalSince1970),
+                .blob(payload),
+            ]
+        )
+    }
+
+    private static func applyRetention(now: Date, to database: SQLiteDatabase) throws {
+        let snapshotCutoff = now.addingTimeInterval(-7 * 86_400).timeIntervalSince1970
+        let actionCutoff = now.addingTimeInterval(-30 * 86_400).timeIntervalSince1970
+        try database.execute(
+            "DELETE FROM snapshots WHERE observed_at < ?",
+            bindings: [.double(snapshotCutoff)]
+        )
+        try database.execute(
+            "DELETE FROM plan_metadata WHERE created_at < ?",
+            bindings: [.double(actionCutoff)]
+        )
+        try database.execute(
+            "DELETE FROM action_receipts WHERE created_at < ?",
+            bindings: [.double(actionCutoff)]
+        )
     }
 
     public func resetLocalData() async throws {

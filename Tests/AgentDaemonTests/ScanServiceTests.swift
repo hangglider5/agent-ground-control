@@ -222,6 +222,21 @@ final class ScanServiceTests: XCTestCase {
         XCTAssertEqual(order.last, "retention")
         XCTAssertEqual(latest?.id, initial.id)
         XCTAssertFalse(order.contains { $0.hasPrefix("publish:") })
+
+        await harness.order.reset()
+        await harness.store.setRetentionFailure(nil)
+        let retry = try await coordinator.scanNow(reason: .manual)
+        let retryOrder = await harness.order.values
+        XCTAssertEqual(
+            retryOrder,
+            [
+                "save:\(retry.id.rawValue)",
+                "retention",
+                "publish:\(retry.id.rawValue)",
+            ]
+        )
+        let latestAfterRetry = try await coordinator.latestSnapshot()
+        XCTAssertEqual(latestAfterRetry?.id, retry.id)
     }
 
     func testDismissalAndPostResetSnapshotsPersistThenRetainBeforePublishing() async throws {
@@ -303,6 +318,99 @@ final class ScanServiceTests: XCTestCase {
                 paths.databaseURL,
                 sql: "SELECT COUNT(*) FROM snapshots WHERE id = 'snapshot:expired-production'"
             ),
+            "0"
+        )
+    }
+
+    func testAtomicRealStoreFailureKeepsScanDiskAndCoordinatorAtPriorWithoutPublishing()
+        async throws
+    {
+        let fixture = try AtomicStoreFixture()
+        defer { fixture.removeFiles() }
+        let coordinator = fixture.coordinator(scanner: ImmediateScanner())
+        let prior = try await coordinator.scanNow(reason: .manual)
+        await fixture.events.reset()
+        fixture.failure.enable()
+
+        do {
+            _ = try await coordinator.scanNow(reason: .manual)
+            XCTFail("Expected the injected transaction failure")
+        } catch {
+            XCTAssertEqual(error as? TestFailure, .expected)
+        }
+
+        let disk = try await fixture.store.latestSnapshot()
+        let current = try await coordinator.latestSnapshot()
+        let events = await fixture.events.values
+        XCTAssertEqual(disk, prior)
+        XCTAssertEqual(current, prior)
+        XCTAssertEqual(events, [])
+        XCTAssertEqual(
+            try sqliteScalar(fixture.paths.databaseURL, sql: "SELECT COUNT(*) FROM snapshots"),
+            "1"
+        )
+    }
+
+    func testAtomicRealStoreFailureKeepsDismissalDiskAndCoordinatorAtPriorWithoutPublishing()
+        async throws
+    {
+        let fixture = try AtomicStoreFixture()
+        defer { fixture.removeFiles() }
+        let finding = makeFinding(id: "finding:atomic-dismiss")
+        let coordinator = fixture.coordinator(
+            scanner: ImmediateScanner(),
+            ruleEvaluator: FixedFindingRuleEvaluator(finding: finding)
+        )
+        let prior = try await coordinator.scanNow(reason: .manual)
+        await fixture.events.reset()
+        fixture.failure.enable()
+
+        do {
+            _ = try await coordinator.dismissFinding(finding.id)
+            XCTFail("Expected the injected transaction failure")
+        } catch {
+            XCTAssertEqual(error as? TestFailure, .expected)
+        }
+
+        let disk = try await fixture.store.latestSnapshot()
+        let current = try await coordinator.latestSnapshot()
+        let events = await fixture.events.values
+        XCTAssertEqual(disk, prior)
+        XCTAssertEqual(current, prior)
+        XCTAssertEqual(events, [])
+        XCTAssertEqual(
+            try sqliteScalar(fixture.paths.databaseURL, sql: "SELECT COUNT(*) FROM snapshots"),
+            "1"
+        )
+    }
+
+    func testAtomicRealStoreFailureLeavesPostResetDiskAndCoordinatorEmptyWithoutPublishing()
+        async throws
+    {
+        let fixture = try AtomicStoreFixture()
+        defer { fixture.removeFiles() }
+        let coordinator = fixture.coordinator(scanner: ImmediateScanner())
+        _ = try await coordinator.scanNow(reason: .manual)
+        await fixture.events.reset()
+        try await coordinator.prepareForDataReset()
+        try await fixture.store.resetLocalData()
+        fixture.failure.enable()
+
+        do {
+            _ = try await coordinator.installEmptySnapshotAfterDataReset()
+            XCTFail("Expected the injected transaction failure")
+        } catch {
+            XCTAssertEqual(error as? TestFailure, .expected)
+        }
+
+        let disk = try await fixture.store.latestSnapshot()
+        let current = try await coordinator.latestSnapshot()
+        let events = await fixture.events.values
+        XCTAssertNil(disk)
+        XCTAssertNil(current)
+        XCTAssertEqual(events, [])
+        XCTAssertEqual(
+            try sqliteScalar(fixture.paths.databaseURL, sql: "SELECT COUNT(*) FROM snapshots"),
             "0"
         )
     }
@@ -626,6 +734,85 @@ private struct FakeRuleEvaluator: RuleEvaluating {
     }
 }
 
+private struct FixedFindingRuleEvaluator: RuleEvaluating {
+    let finding: Finding
+
+    func evaluate(
+        graph: ResourceOwnershipGraph,
+        previousFindings _: [Finding],
+        now _: Date
+    ) -> RuleEvaluation {
+        RuleEvaluation(
+            runStates: Dictionary(uniqueKeysWithValues: graph.runs.map { ($0.id, $0.state) }),
+            findings: [finding]
+        )
+    }
+}
+
+private final class AtomicStoreFixture: @unchecked Sendable {
+    let paths: GroundControlPaths
+    let failure = AtomicStoreFailureSwitch()
+    let events = OrderRecorder()
+    let store: GroundControlStore
+
+    init() throws {
+        let root = URL(
+            fileURLWithPath: "/private/tmp/agc-atomic-store-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        paths = try GroundControlPaths(
+            databaseURL: root.appendingPathComponent("ground-control.sqlite3"),
+            runtimeDirectoryURL: root.appendingPathComponent("runtime", isDirectory: true),
+            socketURL: root.appendingPathComponent("runtime/agentd.sock"),
+            demoRegistryURL: root.appendingPathComponent("demo/registry.json")
+        )
+        store = try GroundControlStore(
+            paths: paths,
+            clock: TestClock(now: Date(timeIntervalSince1970: 100)),
+            hooks: PersistenceHooks(beforeSnapshotCommit: { [failure] in
+                try failure.check()
+            })
+        )
+    }
+
+    func coordinator(
+        scanner: any RuntimeScanning,
+        ruleEvaluator: any RuleEvaluating = FakeRuleEvaluator()
+    ) -> ScanCoordinator {
+        ScanCoordinator(
+            scanner: scanner,
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: ruleEvaluator,
+            store: store,
+            clock: TestClock(now: Date(timeIntervalSince1970: 100)),
+            eventPublisher: { [events] event in
+                if case .snapshotChanged(let id) = event {
+                    await events.append("publish:\(id.rawValue)")
+                }
+            }
+        )
+    }
+
+    func removeFiles() {
+        try? FileManager.default.removeItem(at: paths.databaseURL.deletingLastPathComponent())
+    }
+}
+
+private final class AtomicStoreFailureSwitch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var enabled = false
+
+    func enable() {
+        lock.withLock { enabled = true }
+    }
+
+    func check() throws {
+        if lock.withLock({ enabled }) {
+            throw TestFailure.expected
+        }
+    }
+}
+
 private actor FakeStore: GroundControlStoring {
     private var snapshot: RuntimeSnapshot?
     private let saveFailure: Error?
@@ -645,6 +832,13 @@ private actor FakeStore: GroundControlStoring {
         self.snapshot = snapshot
         await order.append("save:\(snapshot.id.rawValue)")
     }
+    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws {
+        if let saveFailure { throw saveFailure }
+        await order.append("save:\(snapshot.id.rawValue)")
+        await order.append("retention")
+        if let retentionFailure { throw retentionFailure }
+        self.snapshot = snapshot
+    }
     func latestSnapshot() async throws -> RuntimeSnapshot? { snapshot }
     func savePlanMetadata(_: PlanEnvelope) async throws {}
     func saveReceipt(_: ActionReceipt) async throws {}
@@ -663,6 +857,9 @@ private actor GatedLatestStore: GroundControlStoring {
     private(set) var latestSnapshotCallCount = 0
 
     func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws { self.snapshot = snapshot }
+    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws {
+        self.snapshot = snapshot
+    }
 
     func latestSnapshot() async throws -> RuntimeSnapshot? {
         latestSnapshotCallCount += 1

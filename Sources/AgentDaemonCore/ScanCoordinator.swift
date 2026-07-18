@@ -555,8 +555,7 @@ public actor ScanCoordinator {
         _ snapshot: RuntimeSnapshot,
         to store: any GroundControlStoring
     ) async throws {
-        try await store.saveSnapshot(snapshot)
-        try await store.applyRetention()
+        try await store.saveSnapshotApplyingRetention(snapshot)
     }
 
     private static func capabilityError(_ result: AdapterProbeResult) -> CapabilityError? {
