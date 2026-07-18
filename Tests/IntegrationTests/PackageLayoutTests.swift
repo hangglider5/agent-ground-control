@@ -34,9 +34,21 @@ final class PackageLayoutTests: XCTestCase {
             contentsOf: repositoryRoot.appendingPathComponent("scripts/make-dmg.sh"),
             encoding: .utf8
         )
+        let testSource = try String(
+            contentsOf: repositoryRoot.appendingPathComponent(
+                "Tests/IntegrationTests/PackageLayoutTests.swift"
+            ),
+            encoding: .utf8
+        )
+        let continueSignalToken = "SIG" + "CONT"
 
         XCTAssertTrue(packageScript.contains("AGC_PACKAGE_TEST_SIGNAL_READY_FILE"))
         XCTAssertTrue(dmgScript.contains("AGC_DMG_TEST_SIGNAL_READY_FILE"))
+        XCTAssertTrue(packageScript.contains("/bin/kill -STOP \"$$\""))
+        XCTAssertTrue(dmgScript.contains("/bin/kill -STOP \"$$\""))
+        XCTAssertFalse(packageScript.contains("while :; do"))
+        XCTAssertFalse(dmgScript.contains("while :; do"))
+        XCTAssertTrue(testSource.contains(continueSignalToken))
     }
 
     func testPackagePreflightRejectsRepositoryRootBeforePlistOrTransaction() throws {
@@ -166,7 +178,7 @@ final class PackageLayoutTests: XCTestCase {
     }
 
     func testPackageSignalsExitConventionallyAndPreserveExistingOutput() throws {
-        for signal in ScriptSignal.all {
+        for signal in ScriptSignal.stress {
             try {
                 let fixture = try PackageSignalFixture.make(signalName: signal.name)
                 defer { fixture.remove() }
@@ -174,6 +186,10 @@ final class PackageLayoutTests: XCTestCase {
                 let result = try fixture.run(signal: signal)
 
                 XCTAssertTrue(result.readyObserved, signal.name)
+                XCTAssertTrue(result.stoppedObserved, signal.name)
+                XCTAssertEqual(result.targetSignalResult, 0, signal.name)
+                XCTAssertTrue(result.continueSucceeded, signal.name)
+                XCTAssertFalse(result.usedFailSafeKill, signal.name)
                 XCTAssertTrue(result.exitedPromptly, signal.name)
                 XCTAssertEqual(result.command.status, signal.expectedStatus, result.command.error)
                 XCTAssertEqual(result.terminationReason, .exit)
@@ -418,7 +434,7 @@ final class PackageLayoutTests: XCTestCase {
     }
 
     func testDiskImageSignalsExitConventionallyAndPreserveExistingImage() throws {
-        for signal in ScriptSignal.all {
+        for signal in ScriptSignal.stress {
             try {
                 let fixture = try DMGSignalFixture.make(signalName: signal.name)
                 defer { fixture.remove() }
@@ -426,6 +442,10 @@ final class PackageLayoutTests: XCTestCase {
                 let result = try fixture.run(signal: signal)
 
                 XCTAssertTrue(result.readyObserved)
+                XCTAssertTrue(result.stoppedObserved, signal.name)
+                XCTAssertEqual(result.targetSignalResult, 0, signal.name)
+                XCTAssertTrue(result.continueSucceeded, signal.name)
+                XCTAssertFalse(result.usedFailSafeKill, signal.name)
                 XCTAssertTrue(result.exitedPromptly)
                 XCTAssertEqual(result.command.status, signal.expectedStatus, result.command.error)
                 XCTAssertEqual(result.terminationReason, .exit)
@@ -1026,17 +1046,30 @@ private enum SignalScriptRunner {
         let readyObserved =
             initialReady
             && waitForFile(URL(fileURLWithPath: readyFile.path + ".armed"), timeout: 5)
-        if readyObserved {
-            _ = Darwin.kill(process.processIdentifier, signal)
+        let stoppedObserved =
+            readyObserved && waitForStoppedProcess(process.processIdentifier)
+        var targetSignalResult: Int32 = -1
+        var continueSignalResult: Int32 = -1
+        var continueSignalErrno: Int32 = 0
+        var exitedBeforeContinue = false
+        var usedFailSafeKill = false
+        if stoppedObserved {
+            targetSignalResult = Darwin.kill(process.processIdentifier, signal)
+            exitedBeforeContinue = !process.isRunning
+            errno = 0
+            continueSignalResult = Darwin.kill(process.processIdentifier, SIGCONT)
+            continueSignalErrno = errno
         } else {
+            usedFailSafeKill = true
             _ = Darwin.kill(process.processIdentifier, SIGKILL)
         }
+        try? standardInput.fileHandleForWriting.close()
         let exitedPromptly = terminated.wait(timeout: .now() + 5) == .success
         if !exitedPromptly {
+            usedFailSafeKill = true
             _ = Darwin.kill(process.processIdentifier, SIGKILL)
             _ = terminated.wait(timeout: .now() + 5)
         }
-        try? standardInput.fileHandleForWriting.close()
         process.waitUntilExit()
         try standardOutput.close()
         try standardError.close()
@@ -1055,7 +1088,13 @@ private enum SignalScriptRunner {
             ),
             terminationReason: process.terminationReason,
             readyObserved: readyObserved,
-            exitedPromptly: exitedPromptly
+            stoppedObserved: stoppedObserved,
+            exitedPromptly: exitedPromptly,
+            targetSignalResult: targetSignalResult,
+            continueSignalResult: continueSignalResult,
+            continueSignalErrno: continueSignalErrno,
+            exitedBeforeContinue: exitedBeforeContinue,
+            usedFailSafeKill: usedFailSafeKill
         )
     }
 
@@ -1088,6 +1127,20 @@ private enum SignalScriptRunner {
         let observed = ready.wait(timeout: .now() + timeout) == .success
         source.cancel()
         return observed
+    }
+
+    private static func waitForStoppedProcess(_ processIdentifier: Int32) -> Bool {
+        var status: Int32 = 0
+        while true {
+            let result = Darwin.waitpid(processIdentifier, &status, WUNTRACED)
+            if result == processIdentifier {
+                return status & 0xFF == 0x7F
+            }
+            if result < 0 && errno == EINTR {
+                continue
+            }
+            return false
+        }
     }
 }
 
@@ -1151,13 +1204,25 @@ private struct ScriptSignal {
         ScriptSignal(name: "INT", value: SIGINT, expectedStatus: 130),
         ScriptSignal(name: "TERM", value: SIGTERM, expectedStatus: 143),
     ]
+
+    static let stress = all + Array(repeating: all[2], count: 4)
 }
 
 private struct SignalCommandResult {
     let command: ScriptCommandResult
     let terminationReason: Process.TerminationReason
     let readyObserved: Bool
+    let stoppedObserved: Bool
     let exitedPromptly: Bool
+    let targetSignalResult: Int32
+    let continueSignalResult: Int32
+    let continueSignalErrno: Int32
+    let exitedBeforeContinue: Bool
+    let usedFailSafeKill: Bool
+
+    var continueSucceeded: Bool {
+        continueSignalResult == 0 || (continueSignalErrno == ESRCH && exitedBeforeContinue)
+    }
 }
 
 private struct ScriptCommandResult {

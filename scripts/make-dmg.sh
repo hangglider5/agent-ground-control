@@ -196,9 +196,7 @@ wait_at_signal_checkpoint() {
         IFS= read -r _ || true
     done
     : >"$ready_file.armed"
-    while :; do
-        IFS= read -r _ || true
-    done
+    /bin/kill -STOP "$$"
 }
 
 validate_final_destination
