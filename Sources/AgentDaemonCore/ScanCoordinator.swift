@@ -404,7 +404,7 @@ public actor ScanCoordinator {
                 capabilityErrors: batch.capabilityErrors,
                 adapterMetadata: adapterMetadata
             )
-            try await store.saveSnapshot(snapshot)
+            try await Self.persistSnapshot(snapshot, to: store)
             return snapshot
         }
         let running = InFlight(id: id, task: task)
@@ -444,7 +444,7 @@ public actor ScanCoordinator {
             capabilityErrors: previous.capabilityErrors,
             adapterMetadata: previous.adapterMetadata
         )
-        try await store.saveSnapshot(snapshot)
+        try await Self.persistSnapshot(snapshot, to: store)
         currentSnapshot = snapshot
         await eventPublisher(.snapshotChanged(snapshot.id))
         return snapshot
@@ -467,7 +467,7 @@ public actor ScanCoordinator {
             capabilityErrors: [],
             adapterMetadata: []
         )
-        try await store.saveSnapshot(snapshot)
+        try await Self.persistSnapshot(snapshot, to: store)
         currentSnapshot = snapshot
         await eventPublisher(.snapshotChanged(snapshot.id))
         return snapshot
@@ -549,6 +549,14 @@ public actor ScanCoordinator {
             capabilityErrors: capabilityErrors,
             adapterMetadata: adapterMetadata
         )
+    }
+
+    private static func persistSnapshot(
+        _ snapshot: RuntimeSnapshot,
+        to store: any GroundControlStoring
+    ) async throws {
+        try await store.saveSnapshot(snapshot)
+        try await store.applyRetention()
     }
 
     private static func capabilityError(_ result: AdapterProbeResult) -> CapabilityError? {

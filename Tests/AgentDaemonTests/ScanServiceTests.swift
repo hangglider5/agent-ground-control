@@ -3,7 +3,6 @@ import Foundation
 import GroundControlModel
 import LocalProtocol
 import OwnershipGraph
-import Persistence
 import RuleEngine
 import RuntimeObserver
 import SystemSupport
@@ -11,6 +10,7 @@ import XCTest
 
 @testable import AgentAdapters
 @testable import AgentDaemonCore
+@testable import Persistence
 
 final class ScanServiceTests: XCTestCase {
     func testAdaptersMergeReducedIdentitiesAndMetadataWithoutPromotingGenericLifecycle() async throws {
@@ -75,7 +75,7 @@ final class ScanServiceTests: XCTestCase {
                 detectedVersion: nil
             ),
         ])
-        let store = FakeStore(failure: nil, order: OrderRecorder())
+        let store = FakeStore(saveFailure: nil, order: OrderRecorder())
         let coordinator = ScanCoordinator(
             scanner: FixedBatchScanner(batch),
             adapterCoordinator: adapters,
@@ -160,13 +160,22 @@ final class ScanServiceTests: XCTestCase {
         XCTAssertEqual(status.body, ResponseBody.status(.empty))
     }
 
-    func testSuccessfulScanPersistsBeforePublishingAndServiceReturnsSortedReads() async throws {
+    func testSuccessfulScanPersistsThenRetainsBeforePublishingAndServiceReturnsSortedReads()
+        async throws
+    {
         let snapshotRun = makeRun(id: "run:b")
         let harness = Harness(graphRuns: [snapshotRun])
         let service = harness.service()
         let snapshot = try await service.scanNow(reason: .manual)
         let order = await harness.order.values
-        XCTAssertEqual(order, ["save:\(snapshot.id.rawValue)", "publish:\(snapshot.id.rawValue)"])
+        XCTAssertEqual(
+            order,
+            [
+                "save:\(snapshot.id.rawValue)",
+                "retention",
+                "publish:\(snapshot.id.rawValue)",
+            ]
+        )
 
         let response = await service.handle(WireRequest(requestID: "runs", body: .listRuns))
         XCTAssertEqual(response.body, ResponseBody.runs([snapshotRun]))
@@ -191,6 +200,111 @@ final class ScanServiceTests: XCTestCase {
         XCTAssertEqual(order, [])
         let response = await service.handle(WireRequest(requestID: "runs", body: .listRuns))
         XCTAssertEqual(response.failure?.code, .daemonUnavailable)
+    }
+
+    func testRetentionFailureIsSurfacedWithoutPublishingOrUpdatingCurrentSnapshot() async throws {
+        let harness = Harness()
+        let coordinator = harness.coordinator()
+        let initial = try await coordinator.scanNow(reason: .manual)
+        await harness.order.reset()
+        await harness.store.setRetentionFailure(TestFailure.expected)
+
+        do {
+            _ = try await coordinator.scanNow(reason: .manual)
+            XCTFail("Expected retention failure")
+        } catch {
+            XCTAssertTrue(error is TestFailure)
+        }
+
+        let order = await harness.order.values
+        let latest = try await coordinator.latestSnapshot()
+        XCTAssertEqual(order.count, 2)
+        XCTAssertEqual(order.last, "retention")
+        XCTAssertEqual(latest?.id, initial.id)
+        XCTAssertFalse(order.contains { $0.hasPrefix("publish:") })
+    }
+
+    func testDismissalAndPostResetSnapshotsPersistThenRetainBeforePublishing() async throws {
+        let finding = makeFinding(id: "finding:dismiss")
+        let initial = RuntimeSnapshot(
+            id: SnapshotID("snapshot:initial"),
+            observedAt: Date(timeIntervalSince1970: 50),
+            runs: [],
+            resources: [],
+            edges: [],
+            findings: [finding],
+            capabilityErrors: []
+        )
+        let harness = Harness(initialSnapshot: initial)
+        let coordinator = harness.coordinator()
+
+        let dismissed = try await coordinator.dismissFinding(finding.id)
+        let dismissalOrder = await harness.order.values
+        XCTAssertEqual(
+            dismissalOrder,
+            [
+                "save:\(dismissed.id.rawValue)",
+                "retention",
+                "publish:\(dismissed.id.rawValue)",
+            ]
+        )
+
+        await harness.order.reset()
+        let empty = try await coordinator.installEmptySnapshotAfterDataReset()
+        let resetOrder = await harness.order.values
+        XCTAssertEqual(
+            resetOrder,
+            [
+                "save:\(empty.id.rawValue)",
+                "retention",
+                "publish:\(empty.id.rawValue)",
+            ]
+        )
+    }
+
+    func testProductionScanAppliesRealStoreRetention() async throws {
+        let root = URL(
+            fileURLWithPath: "/private/tmp/agc-retention-integration-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let paths = try GroundControlPaths(
+            databaseURL: root.appendingPathComponent("ground-control.sqlite3"),
+            runtimeDirectoryURL: root.appendingPathComponent("runtime", isDirectory: true),
+            socketURL: root.appendingPathComponent("runtime/agentd.sock"),
+            demoRegistryURL: root.appendingPathComponent("demo/registry.json")
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 10 * 86_400)
+        let store = try GroundControlStore(paths: paths, clock: TestClock(now: now))
+        let historical = RuntimeSnapshot(
+            id: SnapshotID("snapshot:expired-production"),
+            observedAt: now.addingTimeInterval(-7 * 86_400 - 1),
+            runs: [],
+            resources: [],
+            edges: [],
+            findings: [],
+            capabilityErrors: []
+        )
+        try await store.saveSnapshot(historical)
+        let coordinator = ScanCoordinator(
+            scanner: FixedBatchScanner(emptyBatch(at: now)),
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: FakeRuleEvaluator(),
+            store: store,
+            clock: TestClock(now: now),
+            eventPublisher: { _ in }
+        )
+
+        _ = try await coordinator.scanNow(reason: .manual)
+
+        XCTAssertEqual(try sqliteScalar(paths.databaseURL, sql: "SELECT COUNT(*) FROM snapshots"), "1")
+        XCTAssertEqual(
+            try sqliteScalar(
+                paths.databaseURL,
+                sql: "SELECT COUNT(*) FROM snapshots WHERE id = 'snapshot:expired-production'"
+            ),
+            "0"
+        )
     }
 
     func testOverlappingPeriodicScansCoalesceAndExplicitCleanupWaitsThenRunsFresh() async throws {
@@ -264,7 +378,7 @@ final class ScanServiceTests: XCTestCase {
     func testRuntimeCanStopAndRemoveSocketWhileInitialScanIsSuspended() async throws {
         let paths = try daemonTestPaths()
         let scanner = GatedScanner()
-        let store = FakeStore(failure: nil, order: OrderRecorder())
+        let store = FakeStore(saveFailure: nil, order: OrderRecorder())
         let clock = TestClock(now: Date(timeIntervalSince1970: 100))
         let coordinator = ScanCoordinator(
             scanner: scanner,
@@ -414,12 +528,17 @@ private final class Harness: @unchecked Sendable {
         scanner: (any CountingScanner)? = nil,
         graphRuns: [AgentRun] = [],
         storeFailure: Error? = nil,
+        initialSnapshot: RuntimeSnapshot? = nil,
         clock: any Clock = TestClock(now: Date(timeIntervalSince1970: 100))
     ) {
         self.scanner = scanner ?? ImmediateScanner()
         self.graphRuns = graphRuns
         self.clock = clock
-        store = FakeStore(failure: storeFailure, order: order)
+        store = FakeStore(
+            saveFailure: storeFailure,
+            initialSnapshot: initialSnapshot,
+            order: order
+        )
     }
 
     func coordinator() -> ScanCoordinator {
@@ -509,14 +628,20 @@ private struct FakeRuleEvaluator: RuleEvaluating {
 
 private actor FakeStore: GroundControlStoring {
     private var snapshot: RuntimeSnapshot?
-    private let failure: Error?
+    private let saveFailure: Error?
+    private var retentionFailure: Error?
     private let order: OrderRecorder
-    init(failure: Error?, order: OrderRecorder) {
-        self.failure = failure
+    init(
+        saveFailure: Error?,
+        initialSnapshot: RuntimeSnapshot? = nil,
+        order: OrderRecorder
+    ) {
+        self.saveFailure = saveFailure
+        snapshot = initialSnapshot
         self.order = order
     }
     func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws {
-        if let failure { throw failure }
+        if let saveFailure { throw saveFailure }
         self.snapshot = snapshot
         await order.append("save:\(snapshot.id.rawValue)")
     }
@@ -524,7 +649,11 @@ private actor FakeStore: GroundControlStoring {
     func savePlanMetadata(_: PlanEnvelope) async throws {}
     func saveReceipt(_: ActionReceipt) async throws {}
     func listReceipts(limit _: Int) async throws -> [ActionReceipt] { [] }
-    func applyRetention() async throws {}
+    func applyRetention() async throws {
+        await order.append("retention")
+        if let retentionFailure { throw retentionFailure }
+    }
+    func setRetentionFailure(_ error: Error?) { retentionFailure = error }
     func resetLocalData() async throws {}
 }
 
@@ -559,6 +688,7 @@ private actor OrderRecorder {
     private var storage: [String] = []
     var values: [String] { storage }
     func append(_ value: String) { storage.append(value) }
+    func reset() { storage.removeAll() }
 }
 
 private final class LockedFlag: @unchecked Sendable {
@@ -608,6 +738,44 @@ private func makeRun(id: String) -> AgentRun {
         findingIDs: [],
         capability: .available
     )
+}
+
+private func makeFinding(id: String) -> Finding {
+    Finding(
+        id: FindingID(id),
+        kind: .orphanProcessTree,
+        severity: .warning,
+        actionability: .eligible,
+        runIDs: [],
+        resourceIDs: [],
+        ruleVersion: "test/v1",
+        evidence: [],
+        firstObservedAt: Date(timeIntervalSince1970: 1),
+        lastObservedAt: Date(timeIntervalSince1970: 1),
+        dismissed: false
+    )
+}
+
+private func sqliteScalar(_ database: URL, sql: String) throws -> String {
+    let process = Process()
+    let output = Pipe()
+    let error = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+    process.arguments = [database.path, sql]
+    process.standardOutput = output
+    process.standardError = error
+    try process.run()
+    process.waitUntilExit()
+    let errorData = error.fileHandleForReading.readDataToEndOfFile()
+    XCTAssertEqual(
+        process.terminationStatus,
+        0,
+        String(data: errorData, encoding: .utf8) ?? "sqlite3 failed"
+    )
+    return String(
+        data: output.fileHandleForReading.readDataToEndOfFile(),
+        encoding: .utf8
+    )?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 }
 
 private func processObservation(

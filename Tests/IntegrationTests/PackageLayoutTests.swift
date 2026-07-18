@@ -1,6 +1,10 @@
 import Darwin
+import DemoLab
 import Foundation
+import GroundControlModel
 import XCTest
+
+@testable import AgentDaemonCore
 
 final class PackageLayoutTests: XCTestCase {
     func testPackageScriptUsesAtomicRenameExchangeWithoutBackupWindow() throws {
@@ -131,6 +135,7 @@ final class PackageLayoutTests: XCTestCase {
         XCTAssertTrue(app.exists("Contents/Resources/agentd"))
         XCTAssertTrue(app.exists("Contents/Resources/agentctl"))
         XCTAssertTrue(app.exists("Contents/Resources/agent-fixture"))
+        XCTAssertTrue(app.exists("Contents/Resources/agent-browser"))
         XCTAssertTrue(
             app.exists(
                 "Contents/Library/LaunchAgents/"
@@ -141,6 +146,14 @@ final class PackageLayoutTests: XCTestCase {
         XCTAssertEqual(try app.plistString("LSMinimumSystemVersion"), "14.0")
         XCTAssertEqual(try app.launchAgentString("BundleProgram"), "Contents/Resources/agentd")
         XCTAssertFalse(try app.launchAgentContainsKey("Program"))
+        XCTAssertFalse(try app.launchAgentContainsKey("ProgramArguments"))
+        XCTAssertNil(try AgentDaemonOptions.parse([]).dataDirectory)
+        try app.assertExecutableAndSigned("Contents/Resources/agent-browser")
+        XCTAssertEqual(
+            try app.data("Contents/Resources/agent-browser"),
+            try app.data("Contents/Resources/agent-fixture")
+        )
+        try app.assertBrowserAliasRegistersAndTerminates()
     }
 
     func testPackagingReplacesExistingOutputOnlyAfterVerification() throws {
@@ -1275,6 +1288,78 @@ private struct PackagedApp {
         try launchAgentPlist()[key] != nil
     }
 
+    func data(_ path: String) throws -> Data {
+        try Data(contentsOf: root.appendingPathComponent(path))
+    }
+
+    func assertExecutableAndSigned(_ path: String) throws {
+        let executable = root.appendingPathComponent(path)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: executable.path))
+        let verification = try ScriptRunner.run(
+            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["--verify", "--strict", executable.path],
+            currentDirectory: root,
+            environment: PackageEnvironment.sanitized()
+        )
+        XCTAssertEqual(verification.status, 0, verification.error)
+    }
+
+    func assertBrowserAliasRegistersAndTerminates() throws {
+        let testRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "agc packaged browser \(UUID().uuidString)",
+            isDirectory: true
+        )
+        let registry = testRoot.appendingPathComponent("registry.json")
+        let port = try availableLoopbackPort()
+        let process = Process()
+        process.executableURL = root.appendingPathComponent(
+            "Contents/Resources/agent-browser"
+        )
+        process.arguments = [
+            "browser",
+            "--run-id", "demo:packaged-browser",
+            "--registry", registry.path,
+            "--listen", "\(port)",
+        ]
+        process.environment = ["LC_ALL": "C"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        defer {
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+            }
+            try? FileManager.default.removeItem(at: testRoot)
+        }
+
+        try process.run()
+        let deadline = Date().addingTimeInterval(5)
+        var registered = false
+        repeat {
+            if let value = try? DemoRegistryStore(url: registry).read(),
+                value.runs.contains(where: {
+                    $0.runID == RunID("demo:packaged-browser")
+                        && $0.ports == [port]
+                        && $0.fixtureProcessIdentities.contains(where: {
+                            $0.pid == process.processIdentifier
+                                && URL(fileURLWithPath: $0.executablePath).lastPathComponent
+                                    == "agent-browser"
+                        })
+                })
+            {
+                registered = true
+                break
+            }
+            usleep(10_000)
+        } while Date() < deadline
+
+        XCTAssertTrue(registered)
+        process.terminate()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertFalse(process.isRunning)
+    }
+
     func removeOutput() {
         try? FileManager.default.removeItem(at: output)
     }
@@ -1301,6 +1386,31 @@ private struct PackagedApp {
         )
         return try XCTUnwrap(object as? [String: Any])
     }
+}
+
+private func availableLoopbackPort() throws -> UInt16 {
+    let descriptor = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    guard descriptor >= 0 else { throw POSIXError(.EIO) }
+    defer { Darwin.close(descriptor) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = 0
+    address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let bindStatus = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bindStatus == 0 else { throw POSIXError(.EADDRINUSE) }
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let nameStatus = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getsockname(descriptor, $0, &length)
+        }
+    }
+    guard nameStatus == 0 else { throw POSIXError(.EIO) }
+    return UInt16(bigEndian: address.sin_port)
 }
 
 private enum PackageFixtureError: Error, CustomStringConvertible {

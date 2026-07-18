@@ -361,6 +361,10 @@ if [ "$SIGN_IDENTITY" = "-" ]; then
         "$APP/Contents/Resources/agentctl"
     /usr/bin/codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" \
         "$APP/Contents/Resources/agent-fixture"
+    /usr/bin/ditto \
+        "$APP/Contents/Resources/agent-fixture" "$APP/Contents/Resources/agent-browser"
+    /bin/chmod 0755 "$APP/Contents/Resources/agent-browser"
+    /usr/bin/codesign --verify --strict "$APP/Contents/Resources/agent-browser"
     /usr/bin/codesign --force --options runtime --timestamp=none \
         --entitlements Packaging/AgentGroundControl.entitlements --sign "$SIGN_IDENTITY" "$APP"
 else
@@ -370,6 +374,10 @@ else
         "$APP/Contents/Resources/agentctl"
     /usr/bin/codesign --force --options runtime --sign "$SIGN_IDENTITY" \
         "$APP/Contents/Resources/agent-fixture"
+    /usr/bin/ditto \
+        "$APP/Contents/Resources/agent-fixture" "$APP/Contents/Resources/agent-browser"
+    /bin/chmod 0755 "$APP/Contents/Resources/agent-browser"
+    /usr/bin/codesign --verify --strict "$APP/Contents/Resources/agent-browser"
     /usr/bin/codesign --force --options runtime \
         --entitlements Packaging/AgentGroundControl.entitlements --sign "$SIGN_IDENTITY" "$APP"
 fi
