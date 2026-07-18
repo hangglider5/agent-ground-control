@@ -70,15 +70,40 @@ public enum LibProcReaderError: Error, Equatable {
 
 public final class DarwinLibProcReader: LibProcReading, @unchecked Sendable {
     private let lock = NSLock()
+    private let candidateExecutableBasenames: Set<String>?
     private var permissionOmissionCount = 0
+    private var pathReadCount = 0
+    private var bsdReadCount = 0
+    private var detailedReadCount = 0
 
-    public init() {}
+    public init(candidateExecutableBasenames: Set<String>? = nil) {
+        self.candidateExecutableBasenames = candidateExecutableBasenames.map {
+            Set($0.map { $0.lowercased() })
+        }
+    }
 
     public var lastPermissionOmissionCount: Int {
         lock.withLock { permissionOmissionCount }
     }
 
+    public var lastBSDReadCount: Int {
+        lock.withLock { bsdReadCount }
+    }
+
+    public var lastPathReadCount: Int {
+        lock.withLock { pathReadCount }
+    }
+
+    public var lastDetailedReadCount: Int {
+        lock.withLock { detailedReadCount }
+    }
+
     public func readAll() throws -> [LibProcRecord] {
+        lock.withLock {
+            pathReadCount = 0
+            bsdReadCount = 0
+            detailedReadCount = 0
+        }
         let estimatedCount = proc_listallpids(nil, 0)
         guard estimatedCount >= 0 else {
             throw LibProcReaderError.processListUnavailable(errno)
@@ -113,13 +138,8 @@ public final class DarwinLibProcReader: LibProcReading, @unchecked Sendable {
     }
 
     private func read(pid: pid_t) throws -> LibProcRecord? {
-        var bsdInfo = proc_bsdinfo()
-        try readInfo(pid: pid, flavor: PROC_PIDTBSDINFO, into: &bsdInfo)
-
-        var taskInfo = proc_taskinfo()
-        try readInfo(pid: pid, flavor: PROC_PIDTASKINFO, into: &taskInfo)
-
         var executableBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        lock.withLock { pathReadCount += 1 }
         let pathLength = executableBuffer.withUnsafeMutableBytes { buffer in
             proc_pidpath(pid, buffer.baseAddress, UInt32(buffer.count))
         }
@@ -128,7 +148,22 @@ public final class DarwinLibProcReader: LibProcReading, @unchecked Sendable {
             decoding: executableBuffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) },
             as: UTF8.self
         )
+        if let candidateExecutableBasenames,
+            !candidateExecutableBasenames.contains(
+                Self.executableBasename(executablePath).lowercased()
+            )
+        {
+            return nil
+        }
 
+        lock.withLock {
+            detailedReadCount += 1
+            bsdReadCount += 1
+        }
+        var bsdInfo = proc_bsdinfo()
+        try readInfo(pid: pid, flavor: PROC_PIDTBSDINFO, into: &bsdInfo)
+        var taskInfo = proc_taskinfo()
+        try readInfo(pid: pid, flavor: PROC_PIDTASKINFO, into: &taskInfo)
         var vnodeInfo = proc_vnodepathinfo()
         let workingDirectory: String?
         do {
@@ -180,6 +215,10 @@ public final class DarwinLibProcReader: LibProcReading, @unchecked Sendable {
             throw LibProcReadError.unavailable(errno)
         }
     }
+
+    static func executableBasename(_ path: String) -> String {
+        path.split(separator: "/", omittingEmptySubsequences: true).last.map(String.init) ?? ""
+    }
 }
 
 private enum LibProcReadError: Error {
@@ -194,7 +233,7 @@ public actor ProcessObserver: ProcessObserving {
         let nanoseconds: UInt64
     }
 
-    private static let candidateBasenames: Set<String> = [
+    package static let productionCandidateBasenames: Set<String> = [
         "agent-browser", "agent-fixture", "chrome", "chromium", "codex", "hermes", "node",
         "openclaw", "python",
     ]
@@ -203,7 +242,14 @@ public actor ProcessObserver: ProcessObserving {
     private let clock: any Clock
     private var previousSamples: [String: PreviousSample] = [:]
 
-    public init(reader: any LibProcReading = DarwinLibProcReader(), clock: any Clock = SystemClock()) {
+    public init(clock: any Clock = SystemClock()) {
+        reader = DarwinLibProcReader(
+            candidateExecutableBasenames: Self.productionCandidateBasenames
+        )
+        self.clock = clock
+    }
+
+    public init(reader: any LibProcReading, clock: any Clock = SystemClock()) {
         self.reader = reader
         self.clock = clock
     }
@@ -211,8 +257,8 @@ public actor ProcessObserver: ProcessObserving {
     public func scan() async throws -> [ProcessObservation] {
         let observedAt = clock.now
         let records = try reader.readAll().filter { record in
-            Self.candidateBasenames.contains(
-                URL(fileURLWithPath: record.identity.executablePath).lastPathComponent.lowercased()
+            Self.productionCandidateBasenames.contains(
+                DarwinLibProcReader.executableBasename(record.identity.executablePath).lowercased()
             )
         }
         var nextSamples: [String: PreviousSample] = [:]
@@ -249,6 +295,13 @@ public actor ProcessObserver: ProcessObserving {
 
     private static func resourceID(for identity: ProcessIdentity) -> ResourceID {
         let digest = SHA256.hash(data: Data(identity.stableKey.utf8))
-        return ResourceID("process:" + digest.map { String(format: "%02x", $0) }.joined())
+        let digits = Array("0123456789abcdef".utf8)
+        var encoded = [UInt8]()
+        encoded.reserveCapacity(64)
+        for byte in digest {
+            encoded.append(digits[Int(byte >> 4)])
+            encoded.append(digits[Int(byte & 0x0f)])
+        }
+        return ResourceID("process:" + String(decoding: encoded, as: UTF8.self))
     }
 }

@@ -105,8 +105,11 @@ public actor ScanCoordinator {
     private let clock: any Clock
     private let eventPublisher: @Sendable (WireEvent) async -> Void
     private let leaseTestHooks: ScanLeaseTestHooks
+    private let logger: RedactingLogger
     private var inFlight: InFlight?
     private var currentSnapshot: RuntimeSnapshot?
+    private var periodicMaterialSnapshot: RuntimeSnapshot?
+    private var periodicMaterialIsStable = false
     private var periodicTask: Task<Void, Never>?
     private var periodicGeneration: UUID?
     private var periodicInterval: Duration?
@@ -125,7 +128,8 @@ public actor ScanCoordinator {
         store: any GroundControlStoring,
         clock: any Clock,
         eventPublisher: @escaping @Sendable (WireEvent) async -> Void,
-        leaseTestHooks: ScanLeaseTestHooks = ScanLeaseTestHooks()
+        leaseTestHooks: ScanLeaseTestHooks = ScanLeaseTestHooks(),
+        logger: RedactingLogger = RedactingLogger(category: "scan")
     ) {
         self.scanner = scanner
         self.adapterCoordinator = adapterCoordinator
@@ -135,6 +139,7 @@ public actor ScanCoordinator {
         self.clock = clock
         self.eventPublisher = eventPublisher
         self.leaseTestHooks = leaseTestHooks
+        self.logger = logger
     }
 
     public func scanNow(reason: ScanReason) async throws -> RuntimeSnapshot {
@@ -336,76 +341,90 @@ public actor ScanCoordinator {
         let graphBuilder = self.graphBuilder
         let ruleEvaluator = self.ruleEvaluator
         let store = self.store
+        let logger = self.logger
+        let currentSnapshot = self.currentSnapshot
         let task = Task<RuntimeSnapshot, Error> {
-            let previous = try await store.latestSnapshot()
-            let baseBatch = await scanner.scan()
-            let adapterResults =
-                await adapterCoordinator?.probeAll(
-                    context: AdapterProbeContext(
-                        baseObservations: baseBatch,
-                        observedAt: baseBatch.observedAt
-                    )) ?? []
-            let adapterIdentities = adapterResults.flatMap { result in
-                result.identities.filter { $0.agentKind == result.adapter }
-            }
-            let adapterErrors = adapterResults.compactMap(Self.capabilityError)
-            let adapterMetadata = adapterResults.map {
-                AdapterSnapshotMetadata(
-                    kind: $0.adapter,
-                    capability: $0.capability,
-                    detectedVersion: $0.detectedVersion
+            logger.info("scan_started")
+            do {
+                let previous =
+                    if let currentSnapshot {
+                        currentSnapshot
+                    } else {
+                        try await store.latestSnapshot()
+                    }
+                let baseBatch = await scanner.scan()
+                let adapterResults =
+                    await adapterCoordinator?.probeAll(
+                        context: AdapterProbeContext(
+                            baseObservations: baseBatch,
+                            observedAt: baseBatch.observedAt
+                        )) ?? []
+                let adapterIdentities = adapterResults.flatMap { result in
+                    result.identities.filter { $0.agentKind == result.adapter }
+                }
+                let adapterErrors = adapterResults.compactMap(Self.capabilityError)
+                let adapterMetadata = adapterResults.map {
+                    AdapterSnapshotMetadata(
+                        kind: $0.adapter,
+                        capability: $0.capability,
+                        detectedVersion: $0.detectedVersion
+                    )
+                }
+                let batch = ObservationBatch(
+                    observedAt: baseBatch.observedAt,
+                    processes: baseBatch.processes,
+                    ports: baseBatch.ports,
+                    services: baseBatch.services,
+                    worktrees: baseBatch.worktrees,
+                    identities: baseBatch.identities + adapterIdentities,
+                    capabilityErrors: baseBatch.capabilityErrors + adapterErrors
                 )
-            }
-            let batch = ObservationBatch(
-                observedAt: baseBatch.observedAt,
-                processes: baseBatch.processes,
-                ports: baseBatch.ports,
-                services: baseBatch.services,
-                worktrees: baseBatch.worktrees,
-                identities: baseBatch.identities + adapterIdentities,
-                capabilityErrors: baseBatch.capabilityErrors + adapterErrors
-            )
-            let previousGraph = previous.map {
-                ResourceOwnershipGraph(runs: $0.runs, resources: $0.resources, edges: $0.edges)
-            }
-            let graph = try graphBuilder.build(batch: batch, previous: previousGraph)
-            let evaluation = ruleEvaluator.evaluate(
-                graph: graph,
-                previousFindings: previous?.findings ?? [],
-                now: batch.observedAt
-            )
-            let findingsByRun = Dictionary(
-                grouping: evaluation.findings.flatMap { finding in
-                    finding.runIDs.map { ($0, finding.id) }
-                }, by: \.0
-            ).mapValues { values in values.map(\.1) }
-            let runs = graph.runs.map { run in
-                AgentRun(
-                    id: run.id,
-                    agentKind: run.agentKind,
-                    externalID: run.externalID,
-                    displayName: run.displayName,
-                    lifecycle: run.lifecycle,
-                    state: evaluation.runStates[run.id] ?? .unknown,
-                    startedAt: run.startedAt,
-                    lastObservedAt: run.lastObservedAt,
-                    workingDirectory: run.workingDirectory,
-                    resourceIDs: run.resourceIDs,
-                    findingIDs: findingsByRun[run.id] ?? [],
-                    capability: run.capability
+                let previousGraph = previous.map {
+                    ResourceOwnershipGraph(runs: $0.runs, resources: $0.resources, edges: $0.edges)
+                }
+                let graph = try graphBuilder.build(batch: batch, previous: previousGraph)
+                let evaluation = ruleEvaluator.evaluate(
+                    graph: graph,
+                    previousFindings: previous?.findings ?? [],
+                    now: batch.observedAt
                 )
+                let findingsByRun = Dictionary(
+                    grouping: evaluation.findings.flatMap { finding in
+                        finding.runIDs.map { ($0, finding.id) }
+                    }, by: \.0
+                ).mapValues { values in values.map(\.1) }
+                let runs = graph.runs.map { run in
+                    AgentRun(
+                        id: run.id,
+                        agentKind: run.agentKind,
+                        externalID: run.externalID,
+                        displayName: run.displayName,
+                        lifecycle: run.lifecycle,
+                        state: evaluation.runStates[run.id] ?? .unknown,
+                        startedAt: run.startedAt,
+                        lastObservedAt: run.lastObservedAt,
+                        workingDirectory: run.workingDirectory,
+                        resourceIDs: run.resourceIDs,
+                        findingIDs: findingsByRun[run.id] ?? [],
+                        capability: run.capability
+                    )
+                }
+                let snapshot = try Self.canonicalSnapshot(
+                    observedAt: batch.observedAt,
+                    runs: runs,
+                    resources: graph.resources,
+                    edges: graph.edges,
+                    findings: evaluation.findings,
+                    capabilityErrors: batch.capabilityErrors,
+                    adapterMetadata: adapterMetadata
+                )
+                try await Self.persistSnapshot(snapshot, to: store)
+                logger.info("scan_completed")
+                return snapshot
+            } catch {
+                logger.error("scan_failed")
+                throw error
             }
-            let snapshot = try Self.canonicalSnapshot(
-                observedAt: batch.observedAt,
-                runs: runs,
-                resources: graph.resources,
-                edges: graph.edges,
-                findings: evaluation.findings,
-                capabilityErrors: batch.capabilityErrors,
-                adapterMetadata: adapterMetadata
-            )
-            try await Self.persistSnapshot(snapshot, to: store)
-            return snapshot
         }
         let running = InFlight(id: id, task: task)
         inFlight = running
@@ -446,6 +465,7 @@ public actor ScanCoordinator {
         )
         try await Self.persistSnapshot(snapshot, to: store)
         currentSnapshot = snapshot
+        updatePeriodicMaterialState(snapshot)
         await eventPublisher(.snapshotChanged(snapshot.id))
         return snapshot
     }
@@ -455,6 +475,8 @@ public actor ScanCoordinator {
             _ = try await awaitAndFinish(running)
         }
         currentSnapshot = nil
+        periodicMaterialSnapshot = nil
+        periodicMaterialIsStable = false
     }
 
     public func installEmptySnapshotAfterDataReset() async throws -> RuntimeSnapshot {
@@ -469,6 +491,7 @@ public actor ScanCoordinator {
         )
         try await Self.persistSnapshot(snapshot, to: store)
         currentSnapshot = snapshot
+        updatePeriodicMaterialState(snapshot)
         await eventPublisher(.snapshotChanged(snapshot.id))
         return snapshot
     }
@@ -481,8 +504,11 @@ public actor ScanCoordinator {
         let clock = self.clock
         periodicTask = Task { [weak self] in
             while !Task.isCancelled {
+                guard let delay = await self?.periodicDelay(baseInterval: interval) else {
+                    return
+                }
                 do {
-                    try await clock.sleep(for: interval)
+                    try await clock.sleep(for: delay)
                 } catch {
                     return
                 }
@@ -499,6 +525,13 @@ public actor ScanCoordinator {
         periodicInterval = nil
     }
 
+    private func periodicDelay(baseInterval: Duration) -> Duration {
+        guard baseInterval == .seconds(2), periodicMaterialIsStable else {
+            return baseInterval
+        }
+        return .seconds(4)
+    }
+
     private func isCurrentPeriodicGeneration(_ generation: UUID) -> Bool {
         periodicGeneration == generation
     }
@@ -509,12 +542,100 @@ public actor ScanCoordinator {
             if inFlight?.id == running.id {
                 inFlight = nil
                 currentSnapshot = snapshot
+                updatePeriodicMaterialState(snapshot)
                 await eventPublisher(.snapshotChanged(snapshot.id))
             }
             return snapshot
         } catch {
             if inFlight?.id == running.id { inFlight = nil }
             throw error
+        }
+    }
+
+    private func updatePeriodicMaterialState(_ snapshot: RuntimeSnapshot) {
+        let materialSnapshot = Self.periodicMaterialSnapshot(snapshot)
+        periodicMaterialIsStable = periodicMaterialSnapshot == materialSnapshot
+        periodicMaterialSnapshot = materialSnapshot
+    }
+
+    static func periodicMaterialSnapshot(_ snapshot: RuntimeSnapshot) -> RuntimeSnapshot {
+        let heartbeat = Date(timeIntervalSince1970: 0)
+        let runs = snapshot.runs.map { run in
+            AgentRun(
+                id: run.id,
+                agentKind: run.agentKind,
+                externalID: run.externalID,
+                displayName: run.displayName,
+                lifecycle: run.lifecycle,
+                state: run.state,
+                startedAt: run.startedAt,
+                lastObservedAt: heartbeat,
+                workingDirectory: run.workingDirectory,
+                resourceIDs: run.resourceIDs,
+                findingIDs: run.findingIDs,
+                capability: run.capability
+            )
+        }
+        let resources = snapshot.resources.map { resource -> Resource in
+            guard case .process(let process) = resource else { return resource }
+            return .process(
+                ProcessResource(
+                    id: process.id,
+                    identity: process.identity,
+                    parentPID: process.parentPID,
+                    commandName: process.commandName,
+                    cpuPercent: 0,
+                    residentBytes: 0,
+                    workingDirectory: process.workingDirectory
+                ))
+        }
+        let edges = snapshot.edges.map { edge in
+            OwnershipEdge(
+                runID: edge.runID,
+                resourceID: edge.resourceID,
+                kind: edge.kind,
+                confidence: edge.confidence,
+                evidence: normalizedPeriodicEvidence(edge.evidence, heartbeat: heartbeat)
+            )
+        }
+        let findings = snapshot.findings.map { finding in
+            Finding(
+                id: finding.id,
+                kind: finding.kind,
+                severity: finding.severity,
+                actionability: finding.actionability,
+                runIDs: finding.runIDs,
+                resourceIDs: finding.resourceIDs,
+                ruleVersion: finding.ruleVersion,
+                evidence: normalizedPeriodicEvidence(finding.evidence, heartbeat: heartbeat),
+                firstObservedAt: heartbeat,
+                lastObservedAt: heartbeat,
+                dismissed: finding.dismissed
+            )
+        }
+        return RuntimeSnapshot(
+            id: SnapshotID("snapshot:periodic-material"),
+            observedAt: heartbeat,
+            runs: runs,
+            resources: resources,
+            edges: edges,
+            findings: findings,
+            capabilityErrors: snapshot.capabilityErrors,
+            adapterMetadata: snapshot.adapterMetadata
+        )
+    }
+
+    private static func normalizedPeriodicEvidence(
+        _ evidence: [EvidenceReference],
+        heartbeat: Date
+    ) -> [EvidenceReference] {
+        evidence.map {
+            EvidenceReference(
+                source: $0.source,
+                key: $0.key,
+                confidence: $0.confidence,
+                observedAt: heartbeat
+            )
         }
     }
 

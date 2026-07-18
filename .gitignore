@@ -5,3 +5,5 @@
 .worktrees/
 DerivedData/
 dist/
+artifacts/release/*
+!artifacts/release/.gitignore

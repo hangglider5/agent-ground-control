@@ -15,17 +15,25 @@ public struct LaunchdObserver: LaunchdObserving {
         let result = try await runner.run(
             CommandRequest(
                 executable: "/bin/launchctl",
-                arguments: ["print", "gui/\(uid)"],
+                arguments: ["list"],
                 environment: [:],
                 timeout: .seconds(1),
-                maximumOutputBytes: 2 * 1_024 * 1_024
+                maximumOutputBytes: 512 * 1_024
             ))
         return Self.parsePrint(String(decoding: result.stdout, as: UTF8.self))
     }
 
-    public static func parsePrint(_ output: String) -> [ServiceObservation] {
+    public static func parsePrint(
+        _ output: String,
+        onTokenizedLine: () -> Void = {}
+    ) -> [ServiceObservation] {
         var servicesByLabel: [String: ServiceObservation] = [:]
         for line in output.split(whereSeparator: \.isNewline) {
+            guard
+                line.contains("ai.openclaw.")
+                    || line.contains("io.github.hangglider5.agent-ground-control.agentd")
+            else { continue }
+            onTokenizedLine()
             let tokens = line.split(whereSeparator: \.isWhitespace).map {
                 $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'=,;{}>"))
             }

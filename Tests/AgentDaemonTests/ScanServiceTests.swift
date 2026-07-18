@@ -322,6 +322,25 @@ final class ScanServiceTests: XCTestCase {
         )
     }
 
+    func testWarmScansUsePublishedCurrentSnapshotWithoutReloadingStore() async throws {
+        let order = OrderRecorder()
+        let store = FakeStore(saveFailure: nil, order: order)
+        let coordinator = ScanCoordinator(
+            scanner: ImmediateScanner(),
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: FakeRuleEvaluator(),
+            store: store,
+            clock: TestClock(now: Date(timeIntervalSince1970: 100)),
+            eventPublisher: { _ in }
+        )
+
+        _ = try await coordinator.scanNow(reason: .manual)
+        _ = try await coordinator.scanNow(reason: .periodic)
+
+        let latestSnapshotCallCount = await store.latestSnapshotCallCount
+        XCTAssertEqual(latestSnapshotCallCount, 1)
+    }
+
     func testAtomicRealStoreFailureKeepsScanDiskAndCoordinatorAtPriorWithoutPublishing()
         async throws
     {
@@ -483,6 +502,189 @@ final class ScanServiceTests: XCTestCase {
         await coordinator.stopPeriodicScan()
     }
 
+    func testDefaultPeriodicScanBacksOffToFourSecondsAfterStableSnapshot() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(clock: clock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        let initialCallCount = await harness.scanner.callCount
+
+        await coordinator.startPeriodicScan(interval: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await harness.scanner.callCount == initialCallCount + 1 }
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        let callsAtFourSeconds = await harness.scanner.callCount
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await harness.scanner.callCount == initialCallCount + 2 }
+        await coordinator.stopPeriodicScan()
+
+        XCTAssertEqual(initialCallCount, 1)
+        XCTAssertEqual(callsAtFourSeconds, initialCallCount + 1)
+    }
+
+    func testStableExistingRunAlsoBacksOffToFourSeconds() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(graphRuns: [makeRun(id: "run:active")], clock: clock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        let initialCallCount = await harness.scanner.callCount
+
+        await coordinator.startPeriodicScan(interval: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await harness.scanner.callCount == initialCallCount + 1 }
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        let callsAtFourSeconds = await harness.scanner.callCount
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await harness.scanner.callCount == initialCallCount + 2 }
+        await coordinator.stopPeriodicScan()
+
+        XCTAssertEqual(callsAtFourSeconds, initialCallCount + 1)
+    }
+
+    func testStableExistingFindingAlsoBacksOffToFourSeconds() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let scanner = ImmediateScanner()
+        let coordinator = ScanCoordinator(
+            scanner: scanner,
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: FixedFindingRuleEvaluator(finding: makeFinding(id: "finding:active")),
+            store: FakeStore(saveFailure: nil, order: OrderRecorder()),
+            clock: clock,
+            eventPublisher: { _ in }
+        )
+        _ = try await coordinator.scanNow(reason: .manual)
+        let initialCallCount = await scanner.callCount
+
+        await coordinator.startPeriodicScan(interval: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await scanner.callCount == initialCallCount + 1 }
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        let callsAtFourSeconds = await scanner.callCount
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await scanner.callCount == initialCallCount + 2 }
+        await coordinator.stopPeriodicScan()
+
+        XCTAssertEqual(callsAtFourSeconds, initialCallCount + 1)
+    }
+
+    func testFindingChangeReturnsToTwoSecondCadenceUntilStableAgain() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let scanner = ImmediateScanner()
+        let rules = MutableFindingRuleEvaluator([makeFinding(id: "finding:first")])
+        let coordinator = ScanCoordinator(
+            scanner: scanner,
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: rules,
+            store: FakeStore(saveFailure: nil, order: OrderRecorder()),
+            clock: clock,
+            eventPublisher: { _ in }
+        )
+        _ = try await coordinator.scanNow(reason: .manual)
+        await coordinator.startPeriodicScan(interval: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await scanner.callCount == 2 }
+
+        rules.setFindings([makeFinding(id: "finding:changed")])
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(4))
+        try await waitUntil { await scanner.callCount == 3 }
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await scanner.callCount == 4 }
+        await coordinator.stopPeriodicScan()
+    }
+
+    func testPeriodicMaterialSnapshotCoversVisibleStateButIgnoresHeartbeatTelemetry() {
+        let base = ScanCoordinator.periodicMaterialSnapshot(makePeriodicMaterialSnapshot())
+        let heartbeatOnly = ScanCoordinator.periodicMaterialSnapshot(
+            makePeriodicMaterialSnapshot(
+                observedAt: Date(timeIntervalSince1970: 200),
+                cpuPercent: 27,
+                residentBytes: 42_000
+            ))
+        XCTAssertEqual(base, heartbeatOnly)
+
+        let materialChanges = [
+            makePeriodicMaterialSnapshot(runState: .unhealthy),
+            makePeriodicMaterialSnapshot(workingDirectory: "/tmp/changed"),
+            makePeriodicMaterialSnapshot(edgeConfidence: .heuristic),
+            makePeriodicMaterialSnapshot(dismissed: true),
+            makePeriodicMaterialSnapshot(capabilityCode: "changed"),
+            makePeriodicMaterialSnapshot(
+                adapterCapability: .degraded(reason: "adapter_changed")
+            ),
+        ]
+        for changed in materialChanges {
+            XCTAssertNotEqual(base, ScanCoordinator.periodicMaterialSnapshot(changed))
+        }
+    }
+
+    func testCustomPeriodicCadenceIsNotAdaptedForEmptySnapshot() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(clock: clock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        let initialCallCount = await harness.scanner.callCount
+
+        await coordinator.startPeriodicScan(interval: .seconds(3))
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(3))
+        try await waitUntil { await harness.scanner.callCount == initialCallCount + 1 }
+        await coordinator.stopPeriodicScan()
+    }
+
+    func testExclusiveLeaseRestoresTheConfiguredPeriodicBaseInterval() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(clock: clock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        let initialCallCount = await harness.scanner.callCount
+        await coordinator.startPeriodicScan(interval: .seconds(3))
+
+        let lease = try await coordinator.beginExclusiveScanPause()
+        await coordinator.endExclusiveScanPause(lease)
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        let callsAtTwoSeconds = await harness.scanner.callCount
+        clock.advance(by: .seconds(1))
+        try await waitUntil { await harness.scanner.callCount == initialCallCount + 1 }
+        await coordinator.stopPeriodicScan()
+
+        XCTAssertEqual(callsAtTwoSeconds, initialCallCount)
+    }
+
+    func testResetClearsStableBackoffBeforePeriodicRestart() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(clock: clock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        await coordinator.startPeriodicScan(interval: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await harness.scanner.callCount == 2 }
+        await coordinator.stopPeriodicScan()
+
+        try await coordinator.prepareForDataReset()
+        try await harness.store.resetLocalData()
+        _ = try await coordinator.installEmptySnapshotAfterDataReset()
+        await coordinator.startPeriodicScan(interval: .seconds(2))
+        try await Task.sleep(for: .milliseconds(20))
+        clock.advance(by: .seconds(2))
+        try await waitUntil { await harness.scanner.callCount == 3 }
+        await coordinator.stopPeriodicScan()
+    }
+
     func testRuntimeCanStopAndRemoveSocketWhileInitialScanIsSuspended() async throws {
         let paths = try daemonTestPaths()
         let scanner = GatedScanner()
@@ -546,6 +748,28 @@ final class ScanServiceTests: XCTestCase {
         }
         try await waitUntil { waitCompleted.value }
         await waitTask.value
+    }
+
+    func testSignalWaiterCoalescesEitherConfiguredSignalAndRepeatedWaitReturns() async throws {
+        let waiter = SignalWaiter(signalNumbers: [SIGUSR1, SIGUSR2])
+        let firstWaitCompleted = LockedFlag()
+        let firstWait = Task {
+            await waiter.waitForInterrupt()
+            firstWaitCompleted.set()
+        }
+
+        XCTAssertEqual(raise(SIGUSR1), 0)
+        XCTAssertEqual(raise(SIGUSR2), 0)
+        try await waitUntil { firstWaitCompleted.value }
+        await firstWait.value
+
+        let repeatedWaitCompleted = LockedFlag()
+        let repeatedWait = Task {
+            await waiter.waitForInterrupt()
+            repeatedWaitCompleted.set()
+        }
+        try await waitUntil { repeatedWaitCompleted.value }
+        await repeatedWait.value
     }
 
     func testPersistenceIntegrityAndFutureSchemaReasonsAreStableAndReadOnly() async throws {
@@ -749,6 +973,31 @@ private struct FixedFindingRuleEvaluator: RuleEvaluating {
     }
 }
 
+private final class MutableFindingRuleEvaluator: RuleEvaluating, @unchecked Sendable {
+    private let lock = NSLock()
+    private var findings: [Finding]
+
+    init(_ findings: [Finding]) {
+        self.findings = findings
+    }
+
+    func setFindings(_ findings: [Finding]) {
+        lock.withLock { self.findings = findings }
+    }
+
+    func evaluate(
+        graph: ResourceOwnershipGraph,
+        previousFindings _: [Finding],
+        now _: Date
+    ) -> RuleEvaluation {
+        let currentFindings: [Finding] = lock.withLock { self.findings }
+        return RuleEvaluation(
+            runStates: Dictionary(uniqueKeysWithValues: graph.runs.map { ($0.id, $0.state) }),
+            findings: currentFindings
+        )
+    }
+}
+
 private final class AtomicStoreFixture: @unchecked Sendable {
     let paths: GroundControlPaths
     let failure = AtomicStoreFailureSwitch()
@@ -818,6 +1067,7 @@ private actor FakeStore: GroundControlStoring {
     private let saveFailure: Error?
     private var retentionFailure: Error?
     private let order: OrderRecorder
+    private(set) var latestSnapshotCallCount = 0
     init(
         saveFailure: Error?,
         initialSnapshot: RuntimeSnapshot? = nil,
@@ -839,7 +1089,10 @@ private actor FakeStore: GroundControlStoring {
         if let retentionFailure { throw retentionFailure }
         self.snapshot = snapshot
     }
-    func latestSnapshot() async throws -> RuntimeSnapshot? { snapshot }
+    func latestSnapshot() async throws -> RuntimeSnapshot? {
+        latestSnapshotCallCount += 1
+        return snapshot
+    }
     func savePlanMetadata(_: PlanEnvelope) async throws {}
     func saveReceipt(_: ActionReceipt) async throws {}
     func listReceipts(limit _: Int) async throws -> [ActionReceipt] { [] }
@@ -950,6 +1203,102 @@ private func makeFinding(id: String) -> Finding {
         firstObservedAt: Date(timeIntervalSince1970: 1),
         lastObservedAt: Date(timeIntervalSince1970: 1),
         dismissed: false
+    )
+}
+
+private func makePeriodicMaterialSnapshot(
+    observedAt: Date = Date(timeIntervalSince1970: 100),
+    cpuPercent: Double = 1,
+    residentBytes: UInt64 = 1_000,
+    runState: RunState = .active,
+    workingDirectory: String = "/tmp/original",
+    edgeConfidence: ConfidenceTier = .verified,
+    dismissed: Bool = false,
+    capabilityCode: String = "original",
+    adapterCapability: AdapterCapability = .available
+) -> RuntimeSnapshot {
+    let identity = ProcessIdentity(
+        uid: 501,
+        pid: 123,
+        startedAt: Date(timeIntervalSince1970: 50),
+        executablePath: "/usr/local/bin/codex"
+    )
+    let resourceID = ResourceID("process:material")
+    let findingID = FindingID("finding:material")
+    let run = AgentRun(
+        id: RunID("run:material"),
+        agentKind: .codex,
+        externalID: "material",
+        displayName: "Material",
+        lifecycle: .live,
+        state: runState,
+        startedAt: identity.startedAt,
+        lastObservedAt: observedAt,
+        workingDirectory: workingDirectory,
+        resourceIDs: [resourceID],
+        findingIDs: [findingID],
+        capability: .available
+    )
+    let evidence = EvidenceReference(
+        source: "material",
+        key: "process:material",
+        confidence: .verified,
+        observedAt: observedAt
+    )
+    return RuntimeSnapshot(
+        id: SnapshotID("snapshot:\(observedAt.timeIntervalSince1970)"),
+        observedAt: observedAt,
+        runs: [run],
+        resources: [
+            .process(
+                ProcessResource(
+                    id: resourceID,
+                    identity: identity,
+                    parentPID: 1,
+                    commandName: "codex",
+                    cpuPercent: cpuPercent,
+                    residentBytes: residentBytes,
+                    workingDirectory: workingDirectory
+                ))
+        ],
+        edges: [
+            OwnershipEdge(
+                runID: run.id,
+                resourceID: resourceID,
+                kind: "owns",
+                confidence: edgeConfidence,
+                evidence: [evidence]
+            )
+        ],
+        findings: [
+            Finding(
+                id: findingID,
+                kind: .orphanProcessTree,
+                severity: .warning,
+                actionability: .eligible,
+                runIDs: [run.id],
+                resourceIDs: [resourceID],
+                ruleVersion: "material/v1",
+                evidence: [evidence],
+                firstObservedAt: observedAt,
+                lastObservedAt: observedAt,
+                dismissed: dismissed
+            )
+        ],
+        capabilityErrors: [
+            CapabilityError(
+                capability: "material",
+                code: capabilityCode,
+                message: "material capability"
+            )
+        ],
+        adapterMetadata: [
+            AdapterSnapshotMetadata(
+                kind: .codex,
+                capability: adapterCapability,
+                detectedVersion: "1.0"
+            )
+        ]
     )
 }
 

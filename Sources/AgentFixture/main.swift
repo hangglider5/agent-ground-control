@@ -121,6 +121,7 @@ struct AgentFixtureMain {
             source.setEventHandler {
                 cleanup()
                 continuation.resume(returning: ())
+                Darwin.exit(EXIT_SUCCESS)
             }
             source.resume()
         }

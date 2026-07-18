@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import GroundControlModel
+import OSLog
 import SwiftUI
 
 @MainActor
@@ -8,7 +9,12 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
     private let model: AppModel
     private let statusItem: NSStatusItem
     private let popover: NSPopover
+    private let signposter = OSSignposter(
+        subsystem: "io.github.hangglider5.agent-ground-control",
+        category: "popover"
+    )
     private var inspectorController: NSWindowController?
+    private var popoverInteractiveInterval: OSSignpostIntervalState?
     private var subscriptions: Set<AnyCancellable> = []
 
     public init(model: AppModel) {
@@ -54,6 +60,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
             popover.performClose(sender)
         } else {
             Task { await model.refresh() }
+            popoverInteractiveInterval = signposter.beginInterval("PopoverInteractive")
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -75,7 +82,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
-        popover.contentViewController = NSHostingController(
+        let controller = NSHostingController(
             rootView: PopoverView(
                 model: model,
                 onOpenInspector: { [weak self] runID in
@@ -88,7 +95,17 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
                 }
             )
         )
+        controller.loadView()
+        controller.view.frame = NSRect(x: 0, y: 0, width: 390, height: 620)
+        controller.view.layoutSubtreeIfNeeded()
+        popover.contentViewController = controller
         popover.contentSize = NSSize(width: 390, height: 620)
+    }
+
+    public func popoverDidShow(_ notification: Notification) {
+        guard let interval = popoverInteractiveInterval else { return }
+        signposter.endInterval("PopoverInteractive", interval)
+        popoverInteractiveInterval = nil
     }
 
     private func observeModel() {

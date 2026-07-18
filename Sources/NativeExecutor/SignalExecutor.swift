@@ -105,21 +105,35 @@ public struct SignalExecutor: OperationExecuting, Sendable {
     private let reader: any ProcessIdentityReading
     private let signalSender: any SignalSending
     private let uid: UInt32
+    private let waitForExit: @Sendable (ProcessIdentity) async -> Void
 
     public init() {
-        reader = SystemProcessIdentityReader()
+        let identityReader = SystemProcessIdentityReader()
+        reader = identityReader
         signalSender = DarwinSignalSender()
         uid = getuid()
+        waitForExit = { expectedIdentity in
+            for _ in 0..<40 {
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(for: .milliseconds(25))
+                let currentIdentity = try? await identityReader.identity(
+                    for: expectedIdentity.pid
+                )
+                guard currentIdentity == expectedIdentity else { return }
+            }
+        }
     }
 
     init(
         reader: any ProcessIdentityReading,
         signalSender: any SignalSending,
-        uid: UInt32
+        uid: UInt32,
+        waitForExit: @escaping @Sendable (ProcessIdentity) async -> Void = { _ in }
     ) {
         self.reader = reader
         self.signalSender = signalSender
         self.uid = uid
+        self.waitForExit = waitForExit
     }
 
     public func execute(_ operation: PlannedOperation) async -> OperationResult {
@@ -141,6 +155,7 @@ public struct SignalExecutor: OperationExecuting, Sendable {
         guard signalSender.send(SIGTERM, to: plannedIdentity.pid) == 0 else {
             return failure(operation, .signalFailed)
         }
+        await waitForExit(plannedIdentity)
         return OperationResult(operation: operation, succeeded: true, errorCode: nil)
     }
 

@@ -37,8 +37,9 @@ public struct LoopbackHTTPClient: LoopbackHTTPGetting, Sendable {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             guard url.scheme == "http",
                 let host = url.host,
+                let port = url.port,
+                (1...65_535).contains(port),
                 host == "127.0.0.1" || host == "::1",
-                url.port != nil,
                 url.user == nil,
                 url.password == nil,
                 url.fragment == nil,

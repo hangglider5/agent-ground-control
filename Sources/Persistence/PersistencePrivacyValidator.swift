@@ -24,19 +24,32 @@ enum PersistencePrivacyValidator {
         "messages", "history", "content", "role", "response", "output",
     ])
 
-    private static let credentialPatterns = [
+    private static let credentialRegexes = compile([
         #"(?i)authorization\s*:\s*bearer\b"#,
         #"(?i)\bbearer\s+[a-z0-9._-]{8,}"#,
         #"(?i)\b(sk-|ghp_|xox[baprs]-)[a-z0-9_-]{8,}"#,
-    ]
+    ])
 
-    private static let freeformContentPatterns = [
+    private static let freeformContentRegexes = compile([
         #"(?i)\b(user|developer|system)\s+(asked|requested|said|prompted)\b"#,
         #"(?i)\b(assistant|model)\s+(replied|responded|answered|said)\b"#,
-    ]
+    ])
 
-    private static let confirmationTokenPattern =
-        #"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"#
+    private static let confirmationTokenRegex = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"#
+    )
+    private static let camelCaseBoundaryRegex = try! NSRegularExpression(
+        pattern: #"([a-z0-9])([A-Z])"#
+    )
+    private static let nonNameCharacterRegex = try! NSRegularExpression(
+        pattern: #"[^a-z0-9]+"#
+    )
+
+    static var regexObjectIdentitiesForTesting: [ObjectIdentifier] {
+        (credentialRegexes + freeformContentRegexes + [
+            confirmationTokenRegex, camelCaseBoundaryRegex, nonNameCharacterRegex,
+        ]).map(ObjectIdentifier.init)
+    }
 
     static func validate(_ snapshot: RuntimeSnapshot) throws {
         var candidates = [Candidate]()
@@ -207,16 +220,14 @@ enum PersistencePrivacyValidator {
     private static func validate(_ candidates: [Candidate]) throws {
         for candidate in candidates {
             let value = candidate.value
-            if credentialPatterns.contains(where: {
-                value.range(of: $0, options: .regularExpression) != nil
-            }) || containsProhibitedMarker(value) || containsRawPayload(value) {
+            if credentialRegexes.contains(where: { matches($0, in: value) })
+                || containsProhibitedMarker(value) || containsRawPayload(value)
+            {
                 throw PersistenceError.privacyViolation
             }
             guard candidate.trust == .freeform else { continue }
-            if value.range(of: confirmationTokenPattern, options: .regularExpression) != nil
-                || freeformContentPatterns.contains(where: {
-                    value.range(of: $0, options: .regularExpression) != nil
-                })
+            if matches(confirmationTokenRegex, in: value)
+                || freeformContentRegexes.contains(where: { matches($0, in: value) })
             {
                 throw PersistenceError.privacyViolation
             }
@@ -260,15 +271,27 @@ enum PersistencePrivacyValidator {
     }
 
     private static func normalizeName(_ value: String) -> String {
-        let camelSeparated = value.replacingOccurrences(
-            of: #"([a-z0-9])([A-Z])"#,
-            with: "$1 $2",
-            options: .regularExpression
+        let camelSeparated = camelCaseBoundaryRegex.stringByReplacingMatches(
+            in: value,
+            range: NSRange(value.startIndex..<value.endIndex, in: value),
+            withTemplate: "$1 $2"
         )
-        return
-            camelSeparated
-            .lowercased()
-            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowercased = camelSeparated.lowercased()
+        return nonNameCharacterRegex.stringByReplacingMatches(
+            in: lowercased,
+            range: NSRange(lowercased.startIndex..<lowercased.endIndex, in: lowercased),
+            withTemplate: " "
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func compile(_ patterns: [String]) -> [NSRegularExpression] {
+        patterns.map { try! NSRegularExpression(pattern: $0) }
+    }
+
+    private static func matches(_ regex: NSRegularExpression, in value: String) -> Bool {
+        regex.firstMatch(
+            in: value,
+            range: NSRange(value.startIndex..<value.endIndex, in: value)
+        ) != nil
     }
 }

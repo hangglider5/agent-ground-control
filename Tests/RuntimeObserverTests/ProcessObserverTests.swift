@@ -5,6 +5,56 @@ import XCTest
 @testable import SystemSupport
 
 final class ProcessObserverTests: XCTestCase {
+    func testProductionReaderRejectsNoncandidateCommandsBeforeDetailedProcReads() throws {
+        let reader = DarwinLibProcReader(candidateExecutableBasenames: [
+            "agc-command-that-cannot-exist-\(UUID().uuidString.lowercased())"
+        ])
+
+        let records = try reader.readAll()
+
+        XCTAssertTrue(records.isEmpty)
+        XCTAssertGreaterThan(reader.lastPathReadCount, 0)
+        XCTAssertEqual(reader.lastBSDReadCount, 0)
+        XCTAssertEqual(reader.lastDetailedReadCount, 0)
+    }
+
+    func testExecutableBasenameExtractionIsPureAndDoesNotResolveFilesystemPaths() {
+        XCTAssertEqual(DarwinLibProcReader.executableBasename("/usr/local/bin/codex"), "codex")
+        XCTAssertEqual(DarwinLibProcReader.executableBasename("/tmp/missing/agent-browser"), "agent-browser")
+        XCTAssertEqual(DarwinLibProcReader.executableBasename("node"), "node")
+        XCTAssertEqual(DarwinLibProcReader.executableBasename("/"), "")
+    }
+
+    func testProductionCandidateFilterCoversSupportedAgentsAndDemoChildren() async throws {
+        let expected = [
+            "agent-browser", "agent-fixture", "chrome", "chromium", "codex", "hermes", "node",
+            "openclaw", "python",
+        ]
+        XCTAssertEqual(ProcessObserver.productionCandidateBasenames, Set(expected))
+        let records =
+            expected.enumerated().map { index, basename in
+                LibProcRecord(
+                    uid: 501,
+                    pid: Int32(100 + index),
+                    parentPID: basename == "agent-browser" ? 101 : 1,
+                    startSeconds: 1_768_000_000,
+                    startMicroseconds: UInt64(index),
+                    executablePath: "/fixture/\(basename)",
+                    commandName: basename,
+                    residentBytes: 65_536,
+                    userNanos: 0,
+                    systemNanos: 0,
+                    workingDirectory: "/Users/test/Project"
+                )
+            } + [record(pid: 999, executable: "/fixture/unrelated")]
+
+        let rows = try await ProcessObserver(reader: FakeLibProcReader(records: records)).scan()
+
+        XCTAssertEqual(rows.map(\.commandName), expected)
+        XCTAssertEqual(rows.first { $0.commandName == "agent-browser" }?.parentPID, 101)
+        XCTAssertFalse(rows.contains { $0.identity.pid == 999 })
+    }
+
     func testProcessObserverUsesMicrosecondStartTimeAndNeverReadsArguments() async throws {
         let reader = FakeLibProcReader(records: [
             .init(
@@ -29,6 +79,10 @@ final class ProcessObserverTests: XCTestCase {
         )
         XCTAssertEqual(rows[0].identity.pid, 42)
         XCTAssertEqual(rows[0].commandName, "codex")
+        XCTAssertEqual(
+            rows[0].resourceID.rawValue,
+            "process:38761ded0929e68753c94189aed9b1c4d369ae46071f08a397514aaf346d9ac0"
+        )
         XCTAssertEqual(
             reader.requestedFields,
             [.bsdInfo, .taskInfo, .executablePath, .workingDirectory]

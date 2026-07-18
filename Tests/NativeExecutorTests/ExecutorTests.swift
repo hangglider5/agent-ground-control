@@ -280,12 +280,21 @@ final class ExecutorTests: XCTestCase {
         let identity = ExecutorFixtures.identity
         let reader = StubIdentityReader(identity: identity)
         let sender = LockedSignalSender(result: 0)
-        let executor = SignalExecutor(reader: reader, signalSender: sender, uid: identity.uid)
+        let waiter = LockedIdentityWaiter()
+        let executor = SignalExecutor(
+            reader: reader,
+            signalSender: sender,
+            uid: identity.uid,
+            waitForExit: { identity in
+                waiter.record(identity)
+            }
+        )
 
         let result = await executor.execute(.terminate(identity: identity))
 
         XCTAssertTrue(result.succeeded)
         XCTAssertEqual(sender.calls(), [.init(pid: identity.pid, signal: SIGTERM)])
+        XCTAssertEqual(waiter.identities(), [identity])
     }
 
     func testSignalExecutorRejectsPIDReuseMissingProcessAndOtherUser() async {
@@ -486,6 +495,17 @@ private final class LockedSignalSender: SignalSending, @unchecked Sendable {
     }
 
     func calls() -> [RecordingSignalSender.Call] { lock.withLock { recorded } }
+}
+
+private final class LockedIdentityWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [ProcessIdentity] = []
+
+    func record(_ identity: ProcessIdentity) {
+        lock.withLock { recorded.append(identity) }
+    }
+
+    func identities() -> [ProcessIdentity] { lock.withLock { recorded } }
 }
 
 private actor SerialRecordingExecutor: OperationExecuting {

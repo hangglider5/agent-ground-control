@@ -6,6 +6,21 @@ import XCTest
 @testable import Persistence
 
 final class PrivacyAuditTests: PersistenceTestCase {
+    func testPrivacyValidatorReusesPrecompiledRegexObjectsAcrossValidations() throws {
+        let before = PersistencePrivacyValidator.regexObjectIdentitiesForTesting
+
+        try PersistencePrivacyValidator.validate(PersistenceFixtures.snapshot())
+        try PersistencePrivacyValidator.validate(
+            PersistenceFixtures.snapshotWithCapabilityMessage(
+                "openclaw observer unavailable; retryable"
+            )
+        )
+        let after = PersistencePrivacyValidator.regexObjectIdentitiesForTesting
+
+        XCTAssertEqual(before.count, 8)
+        XCTAssertEqual(after, before)
+    }
+
     func testModeledSensitiveValuesAreRejectedBeforeAnyPersistence() async throws {
         let paths = try makePaths()
         let store = try GroundControlStore(paths: paths, clock: TestClock(now: PersistenceFixtures.now))

@@ -71,6 +71,48 @@ final class PortParserTests: XCTestCase {
         XCTAssertEqual(rows.map(\.ownerPID), [120, nil, 777])
     }
 
+    func testLaunchdObserverUsesCompactBoundedArgvOnlyListRequest() async throws {
+        let arguments = ["list"]
+        let runner = FakeCommandRunner(results: [
+            CommandKey(executable: "/bin/launchctl", arguments: arguments): .success(
+                .success("120\t0\tai.openclaw.gateway\n")
+            )
+        ])
+
+        let rows = try await LaunchdObserver(runner: runner, uid: 501).scan()
+
+        XCTAssertEqual(rows.map(\.label), ["ai.openclaw.gateway"])
+        XCTAssertEqual(runner.requests[0].arguments, arguments)
+        XCTAssertEqual(runner.requests[0].timeout, .seconds(1))
+        XCTAssertEqual(runner.requests[0].maximumOutputBytes, 512 * 1_024)
+    }
+
+    func testLaunchdParserTokenizesOnlyLinesThatCanContainSupportedLabels() {
+        let unrelated =
+            (0..<10_000).map { "\($0) 0 com.example.service-\($0)" }
+            + ["1 0 prefix-ai.openclaw.embedded"]
+        let supported = [
+            "120 0 ai.openclaw.gateway",
+            "- 0 ai.openclaw.work",
+            "777 0 io.github.hangglider5.agent-ground-control.agentd",
+        ]
+        var tokenizedLineCount = 0
+
+        let rows = LaunchdObserver.parsePrint(
+            (unrelated + supported).joined(separator: "\n"),
+            onTokenizedLine: { tokenizedLineCount += 1 }
+        )
+
+        XCTAssertEqual(tokenizedLineCount, supported.count + 1)
+        XCTAssertEqual(
+            rows.map(\.label),
+            [
+                "ai.openclaw.gateway",
+                "ai.openclaw.work",
+                "io.github.hangglider5.agent-ground-control.agentd",
+            ])
+    }
+
     func testWorktreeObserverDeduplicatesRootsAndChecksPorcelainV2() async throws {
         let root = "/Users/test/Project"
         let statusArguments = ["-C", root, "status", "--porcelain=v2", "-z", "--untracked-files=normal"]

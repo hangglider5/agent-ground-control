@@ -129,9 +129,9 @@ let package = Package(
         .testTarget(
             name: "IntegrationTests",
             dependencies: [
-                "AgentDaemonCore", "AgentCtlCore", "DemoLab", "GroundControlModel",
+                "AgentDaemonCore", "AgentAdapters", "AgentCtlCore", "DemoLab", "GroundControlModel",
                 "ActionPlanner", "NativeExecutor", "Persistence", "RuntimeObserver",
-                "OwnershipGraph", "RuleEngine", "SystemSupport", "LocalProtocol",
+                "OwnershipGraph", "RuleEngine", "SystemSupport", "LocalProtocol", "GroundControlUI",
             ]
         ),
     ],
