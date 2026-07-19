@@ -7,6 +7,69 @@ import XCTest
 @testable import LocalProtocol
 
 final class UnixSocketTests: XCTestCase {
+    func testMissingSocketIsOrdinaryDaemonUnavailableNotUntrustedPath() throws {
+        let paths = try makePaths()
+        defer { try? FileManager.default.removeItem(at: paths.databaseURL.deletingLastPathComponent()) }
+
+        XCTAssertThrowsError(try UnixSocketConnection.connect(to: paths.socketURL)) { error in
+            XCTAssertEqual(error as? UnixSocketError, .daemonUnavailable)
+            XCTAssertNotEqual(error as? UnixSocketError, .untrustedExistingPath)
+        }
+    }
+
+    func testSocketLookupErrorsPreserveUnavailableAndFailClosedSemantics() {
+        XCTAssertEqual(socketPathError(for: ENOENT), .daemonUnavailable)
+        XCTAssertEqual(socketPathError(for: EACCES), .untrustedExistingPath)
+        XCTAssertEqual(socketPathError(for: ELOOP), .untrustedExistingPath)
+        XCTAssertEqual(socketPathError(for: EIO), .systemCallFailed)
+    }
+
+    func testClientRejectsExistingRegularAndSymlinkSocketPathsAsUntrusted() throws {
+        let regularPaths = try makePaths()
+        defer {
+            try? FileManager.default.removeItem(
+                at: regularPaths.databaseURL.deletingLastPathComponent()
+            )
+        }
+        FileManager.default.createFile(
+            atPath: regularPaths.socketURL.path,
+            contents: Data("not a socket".utf8)
+        )
+        XCTAssertThrowsError(
+            try UnixSocketConnection.connect(to: regularPaths.socketURL)
+        ) { error in
+            XCTAssertEqual(error as? UnixSocketError, .untrustedExistingPath)
+        }
+
+        let symlinkPaths = try makePaths()
+        defer {
+            try? FileManager.default.removeItem(
+                at: symlinkPaths.databaseURL.deletingLastPathComponent()
+            )
+        }
+        let target = symlinkPaths.runtimeDirectoryURL.appendingPathComponent("target")
+        FileManager.default.createFile(atPath: target.path, contents: Data())
+        try FileManager.default.createSymbolicLink(
+            at: symlinkPaths.socketURL,
+            withDestinationURL: target
+        )
+        XCTAssertThrowsError(
+            try UnixSocketConnection.connect(to: symlinkPaths.socketURL)
+        ) { error in
+            XCTAssertEqual(error as? UnixSocketError, .untrustedExistingPath)
+        }
+    }
+
+    func testSocketMetadataWithWrongOwnerRemainsUntrusted() {
+        let metadata = SocketPathMetadata(mode: S_IFSOCK | 0o600, ownerUID: getuid() + 1)
+
+        XCTAssertThrowsError(
+            try validateTrustedSocketMetadata(metadata, currentUID: getuid())
+        ) { error in
+            XCTAssertEqual(error as? UnixSocketError, .untrustedExistingPath)
+        }
+    }
+
     func testSocketDirectoryAndFileArePrivateAndCleanupRemovesOwnSocket() async throws {
         let paths = try makePaths()
         let server = try DaemonServer(socketURL: paths.socketURL)

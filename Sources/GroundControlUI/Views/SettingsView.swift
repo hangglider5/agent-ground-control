@@ -1,6 +1,7 @@
 import SwiftUI
 
 public struct SettingsView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var model: AppModel
     @State private var resetPhrase = ""
 
@@ -14,6 +15,9 @@ public struct SettingsView: View {
                 LabeledContent("Connection", value: connectionDescription)
                 LabeledContent("LaunchAgent", value: launchAgentDescription)
                 launchAgentControls
+                if let failure = model.launchAgentFailure {
+                    Text(failure.message).foregroundStyle(.red)
+                }
             }
 
             Section("Local data") {
@@ -49,7 +53,10 @@ public struct SettingsView: View {
         .formStyle(.grouped)
         .padding(24)
         .navigationTitle("Settings")
-        .task { model.refreshLaunchAgentStatus() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            await model.refreshLaunchAgentStatus()
+        }
     }
 
     @ViewBuilder
@@ -61,10 +68,12 @@ public struct SettingsView: View {
             }
         case .requiresApproval:
             Button("Open Login Items settings") { model.openLaunchAgentApprovalSettings() }
-        case .notRegistered:
-            Button("Enable automatic daemon startup") { model.registerLaunchAgent() }
+        case .notRegistered, .registrationRecordMissing:
+            if let title = model.launchAgentStatus.settingsPresentation.registrationActionTitle {
+                Button(title) { model.registerLaunchAgent() }
+            }
         case .notFound:
-            Text("The packaged LaunchAgent will be available after installation.")
+            Text("The installed app is missing its packaged LaunchAgent resources. Reinstall the app.")
                 .foregroundStyle(.secondary)
         }
     }
@@ -78,11 +87,6 @@ public struct SettingsView: View {
     }
 
     private var launchAgentDescription: String {
-        switch model.launchAgentStatus {
-        case .notRegistered: "Not registered"
-        case .enabled: "Enabled"
-        case .requiresApproval: "Approval required"
-        case .notFound: "Packaged service not found"
-        }
+        model.launchAgentStatus.settingsPresentation.description
     }
 }

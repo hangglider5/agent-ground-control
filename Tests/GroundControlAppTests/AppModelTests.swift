@@ -10,6 +10,18 @@ import Testing
 @MainActor
 struct AppModelTests {
     @Test
+    func daemonUnavailableUsesStableHumanConnectionReason() async {
+        let model = AppModel(
+            client: DaemonUnavailableClient(),
+            startsImmediately: false
+        )
+
+        await model.refresh()
+
+        #expect(model.connectionState == .disconnected(reason: "Daemon unavailable"))
+    }
+
+    @Test
     func refreshProjectsRunsAndFindingsWithoutDiscardingCanonicalResources() async {
         let snapshot = RuntimeSnapshot.fixture(
             runs: [.fixture(id: "run-1", displayName: "Hermes research")],
@@ -641,6 +653,16 @@ private final class LifecycleClient: DaemonClientProtocol, @unchecked Sendable {
                 }
             }
         }
+    }
+}
+
+private struct DaemonUnavailableClient: DaemonClientProtocol {
+    func send(_ body: RequestBody) async throws -> WireResponse {
+        throw UnixSocketError.daemonUnavailable
+    }
+
+    func events() -> AsyncThrowingStream<WireEvent, Error> {
+        AsyncThrowingStream { $0.finish() }
     }
 }
 

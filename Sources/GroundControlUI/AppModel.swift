@@ -111,11 +111,13 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var isResettingLocalData = false
     @Published public private(set) var settingsFailure: WireFailure?
     @Published public private(set) var launchAgentStatus: LaunchAgentStatus
+    @Published public private(set) var launchAgentFailure: WireFailure?
     public let databaseURL: URL?
 
     private let client: any DaemonClientProtocol
     private let clock: any Clock
     private let launchAgentManager: LaunchAgentManager
+    private let launchAgentRefreshDeferral: @MainActor () async -> Void
     private var subscriptionTask: Task<Void, Never>?
     private var ageDeadlineTask: Task<Void, Never>?
     private var countdownTask: Task<Void, Never>?
@@ -132,11 +134,15 @@ public final class AppModel: ObservableObject {
         clock: any Clock = SystemClock(),
         databaseURL: URL? = nil,
         launchAgentManager: LaunchAgentManager = LaunchAgentManager(),
+        launchAgentRefreshDeferral: @escaping @MainActor () async -> Void = {
+            await Task.yield()
+        },
         startsImmediately: Bool = true
     ) {
         self.client = client
         self.clock = clock
         self.launchAgentManager = launchAgentManager
+        self.launchAgentRefreshDeferral = launchAgentRefreshDeferral
         launchAgentStatus = launchAgentManager.status
         self.databaseURL = databaseURL
         if startsImmediately {
@@ -166,6 +172,7 @@ public final class AppModel: ObservableObject {
         demoState = .idle
         isResettingLocalData = false
         settingsFailure = nil
+        launchAgentFailure = nil
         refreshRequested = false
         releaseRefreshCompletionWaiters()
     }
@@ -518,33 +525,40 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func refreshLaunchAgentStatus() {
+    public func refreshLaunchAgentStatus() async {
+        let generation = lifecycleGeneration
+        await launchAgentRefreshDeferral()
+        guard !Task.isCancelled, acceptsUpdates(from: generation) else { return }
+        updateLaunchAgentStatus()
+    }
+
+    private func updateLaunchAgentStatus() {
         launchAgentStatus = launchAgentManager.status
     }
 
     public func registerLaunchAgent() {
-        settingsFailure = nil
+        launchAgentFailure = nil
         do {
             try launchAgentManager.register()
-            refreshLaunchAgentStatus()
+            updateLaunchAgentStatus()
         } catch {
-            settingsFailure = Self.wireFailure(from: error)
-            refreshLaunchAgentStatus()
+            launchAgentFailure = Self.wireFailure(from: error)
+            updateLaunchAgentStatus()
         }
     }
 
     public func unregisterLaunchAgent() async {
         guard !isStopped else { return }
         let generation = lifecycleGeneration
-        settingsFailure = nil
+        launchAgentFailure = nil
         do {
             try await launchAgentManager.unregister()
             guard acceptsUpdates(from: generation) else { return }
-            refreshLaunchAgentStatus()
+            updateLaunchAgentStatus()
         } catch {
             guard acceptsUpdates(from: generation) else { return }
-            settingsFailure = Self.wireFailure(from: error)
-            refreshLaunchAgentStatus()
+            launchAgentFailure = Self.wireFailure(from: error)
+            updateLaunchAgentStatus()
         }
     }
 
@@ -1013,6 +1027,9 @@ public final class AppModel: ObservableObject {
         }
         if case AppModelError.disconnected(let reason) = error {
             return reason
+        }
+        if error as? UnixSocketError == .daemonUnavailable {
+            return "Daemon unavailable"
         }
         return String(describing: error)
     }

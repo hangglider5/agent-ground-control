@@ -3,6 +3,7 @@ import Foundation
 
 public enum UnixSocketError: Error, Equatable, Sendable {
     case invalidRuntimeDirectory
+    case daemonUnavailable
     case untrustedExistingPath
     case pathChanged
     case alreadyRunning
@@ -58,7 +59,7 @@ public final class UnixSocketConnection: @unchecked Sendable {
                     Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 }
             }
-            guard result == 0 else { throw UnixSocketError.systemCallFailed }
+            guard result == 0 else { throw socketPathError(for: errno) }
             return UnixSocketConnection(configuredDescriptor: descriptor)
         } catch {
             _ = Darwin.close(descriptor)
@@ -355,15 +356,43 @@ private func validateSocketPath(_ url: URL) throws {
     _ = try trustedSocketIdentity(url)
 }
 
-private func trustedSocketIdentity(_ url: URL) throws -> SocketIdentity {
-    var info = stat()
-    guard lstat(url.path, &info) == 0,
-        info.st_mode & S_IFMT == S_IFSOCK,
-        info.st_uid == getuid()
+struct SocketPathMetadata: Equatable {
+    let mode: mode_t
+    let ownerUID: uid_t
+}
+
+func validateTrustedSocketMetadata(
+    _ metadata: SocketPathMetadata,
+    currentUID: uid_t
+) throws {
+    guard metadata.mode & S_IFMT == S_IFSOCK,
+        metadata.ownerUID == currentUID
     else {
         throw UnixSocketError.untrustedExistingPath
     }
+}
+
+private func trustedSocketIdentity(_ url: URL) throws -> SocketIdentity {
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else {
+        throw socketPathError(for: errno)
+    }
+    try validateTrustedSocketMetadata(
+        SocketPathMetadata(mode: info.st_mode, ownerUID: info.st_uid),
+        currentUID: getuid()
+    )
     return SocketIdentity(device: info.st_dev, inode: info.st_ino)
+}
+
+func socketPathError(for errorNumber: Int32) -> UnixSocketError {
+    switch errorNumber {
+    case ENOENT:
+        .daemonUnavailable
+    case EACCES, ELOOP:
+        .untrustedExistingPath
+    default:
+        .systemCallFailed
+    }
 }
 
 private func trustedLockIdentity(_ url: URL) -> SocketIdentity? {
