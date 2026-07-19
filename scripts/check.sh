@@ -88,13 +88,85 @@ owned_process_status() {
         return 1
     fi
     ppid="$(/bin/ps -o ppid= -p "$pid" 2>/dev/null | /usr/bin/awk '{print $1}')"
-    [ "$ppid" = "$$" ] || return 2
+    if [ "$ppid" != "$$" ]; then
+        state="$(/bin/ps -o state= -p "$pid" 2>/dev/null \
+            | /usr/bin/awk '{print $1}')"
+        if [ -z "$state" ] || [[ "$state" == Z* ]]; then
+            return 1
+        fi
+        return 2
+    fi
     start="$(/bin/ps -o lstart= -p "$pid" 2>/dev/null \
         | /usr/bin/awk '{$1=$1; print}')"
     txt_identity="$(process_txt_identity "$pid")"
+    if [ -z "$recorded_identity" ] \
+        || [ "$start|$txt_identity" != "$recorded_identity" ]
+    then
+        state="$(/bin/ps -o state= -p "$pid" 2>/dev/null \
+            | /usr/bin/awk '{print $1}')"
+        if [ -z "$state" ] || [[ "$state" == Z* ]]; then
+            return 1
+        fi
+        return 2
+    fi
+    return 0
+}
+
+post_signal_identity_status() {
+    local recorded_identity="$1"
+    local current_ppid="$2"
+    local current_start="$3"
+    local current_txt_identity="$4"
+    local recorded_start="${recorded_identity%%|*}"
+    local recorded_txt_identity="${recorded_identity#*|}"
+
     [ -n "$recorded_identity" ] \
-        && [ "$start|$txt_identity" = "$recorded_identity" ] \
+        && [ "$recorded_start" != "$recorded_identity" ] \
+        && [ -n "$recorded_txt_identity" ] \
+        && [ "$current_ppid" = "$$" ] \
+        && [ -n "$current_start" ] \
+        && [ "$current_start" = "$recorded_start" ] \
         || return 2
+    if [ -n "$current_txt_identity" ] \
+        && [ "$current_txt_identity" != "$recorded_txt_identity" ]
+    then
+        return 2
+    fi
+    return 0
+}
+
+post_signal_owned_process_status() {
+    local pid="$1"
+    local recorded_identity="$2"
+    local ppid
+    local start
+    local state
+    local status
+    local txt_identity
+
+    state="$(/bin/ps -o state= -p "$pid" 2>/dev/null | /usr/bin/awk '{print $1}')"
+    if [ -z "$state" ] || [[ "$state" == Z* ]]; then
+        return 1
+    fi
+    ppid="$(/bin/ps -o ppid= -p "$pid" 2>/dev/null | /usr/bin/awk '{print $1}')"
+    start="$(/bin/ps -o lstart= -p "$pid" 2>/dev/null \
+        | /usr/bin/awk '{$1=$1; print}')"
+    txt_identity="$(process_txt_identity "$pid")"
+    if post_signal_identity_status \
+        "$recorded_identity" "$ppid" "$start" "$txt_identity"
+    then
+        status=0
+    else
+        status=$?
+    fi
+    if [ "$status" -ne 0 ]; then
+        state="$(/bin/ps -o state= -p "$pid" 2>/dev/null \
+            | /usr/bin/awk '{print $1}')"
+        if [ -z "$state" ] || [[ "$state" == Z* ]]; then
+            return 1
+        fi
+        return 2
+    fi
     return 0
 }
 
@@ -102,14 +174,18 @@ wait_for_owned_process() {
     local pid="$1"
     local recorded_identity="$2"
     local label="$3"
-    local state
+    local status
     for _ in {1..100}; do
-        state="$(/bin/ps -o state= -p "$pid" 2>/dev/null | /usr/bin/awk '{print $1}')"
-        if [ -z "$state" ] || [[ "$state" == Z* ]]; then
+        if post_signal_owned_process_status "$pid" "$recorded_identity"; then
+            status=0
+        else
+            status=$?
+        fi
+        if [ "$status" -eq 1 ]; then
             wait "$pid" 2>/dev/null || true
             return 0
         fi
-        if ! owned_process_status "$pid" "$recorded_identity"; then
+        if [ "$status" -ne 0 ]; then
             echo "release gate cleanup refused changed $label identity for PID $pid" >&2
             return 1
         fi
@@ -123,17 +199,24 @@ terminate_owned_process() {
     local pid="$1"
     local recorded_identity="$2"
     local label="$3"
-    local state
+    local status
 
-    state="$(/bin/ps -o state= -p "$pid" 2>/dev/null | /usr/bin/awk '{print $1}')"
-    if [ -z "$state" ] || [[ "$state" == Z* ]]; then
+    if owned_process_status "$pid" "$recorded_identity"; then
+        status=0
+    else
+        status=$?
+    fi
+    if [ "$status" -eq 1 ]; then
         wait "$pid" 2>/dev/null || true
         return 0
     fi
-    if ! owned_process_status "$pid" "$recorded_identity"; then
+    if [ "$status" -ne 0 ]; then
         echo "release gate cleanup refused unowned or changed $label PID $pid" >&2
         return 1
     fi
+    # macOS does not expose a pidfd-style process handle here. This exact
+    # pre-signal revalidation narrows PID-reuse risk, but PID lookup plus kill
+    # is still best effort and cannot provide an atomic handle guarantee.
     /bin/kill -TERM "$pid" >/dev/null 2>&1 \
         || {
             echo "release gate cleanup could not TERM owned $label PID $pid" >&2
@@ -416,6 +499,95 @@ run_idle_cleanup_self_test() {
     fail "idle cleanup self-test TERM was not delivered"
 }
 
+idle_cleanup_harness_output_is_clean() {
+    local output="$1"
+
+    ! /usr/bin/grep -q '^release gate cleanup ' "$output"
+}
+
+run_idle_cleanup_harness_self_test() {
+    local app_pid
+    local child_status
+    local daemon_pid
+    local output="$PERFORMANCE_LOG"
+    local root
+    local runtime="${TMPDIR%/}/agent-ground-control-$(/usr/bin/id -u)"
+    local self_test_line
+    local self_test_line_count
+    local state
+
+    if /usr/bin/env \
+        -u AGC_CHECK_IDLE_CLEANUP_HARNESS_SELF_TEST \
+        -u AGC_CHECK_IDLE_PID_REUSE_SELF_TEST \
+        -u AGC_CHECK_IDLE_EXIT_RACE_SELF_TEST \
+        -u AGC_CHECK_IDLE_POST_SIGNAL_IDENTITY_SELF_TEST \
+        -u AGC_CHECK_IDLE_TIMEOUT_SELF_TEST \
+        -u AGC_CHECK_IDLE_CLEANUP_PREFIX_SELF_TEST \
+        AGC_CHECK_IDLE_CLEANUP_SELF_TEST=1 \
+        "$SCRIPT_DIRECTORY/check.sh" >"$output" 2>&1
+    then
+        child_status=0
+    else
+        child_status=$?
+    fi
+    /bin/cat "$output"
+    [ "$child_status" -eq 143 ] \
+        || fail "idle cleanup harness expected nested exit 143, got $child_status"
+    if ! idle_cleanup_harness_output_is_clean "$output"; then
+        fail "idle cleanup harness observed a nested cleanup error"
+    fi
+
+    self_test_line_count="$(
+        /usr/bin/grep -c '^IDLE_SELF_TEST root=' "$output" || true
+    )"
+    [ "$self_test_line_count" -eq 1 ] \
+        || fail "idle cleanup harness expected one nested identity line"
+    self_test_line="$(
+        /usr/bin/grep '^IDLE_SELF_TEST root=' "$output" || true
+    )"
+    root="${self_test_line#IDLE_SELF_TEST root=}"
+    root="${root%% app_pid=*}"
+    app_pid="${self_test_line#* app_pid=}"
+    app_pid="${app_pid%% daemon_pid=*}"
+    daemon_pid="${self_test_line##* daemon_pid=}"
+
+    case "$root" in
+        /private/tmp/agc-idle-interrupt.*) ;;
+        *) fail "idle cleanup harness parsed an unexpected root" ;;
+    esac
+    [[ "$app_pid" =~ ^[0-9]+$ ]] \
+        || fail "idle cleanup harness parsed an invalid App PID"
+    [[ "$daemon_pid" =~ ^[0-9]+$ ]] \
+        || fail "idle cleanup harness parsed an invalid agentd PID"
+
+    state="$(/bin/ps -o state= -p "$app_pid" 2>/dev/null \
+        | /usr/bin/awk '{print $1}' || true)"
+    [ -z "$state" ] \
+        || fail "idle cleanup harness found the nested App PID"
+    state="$(/bin/ps -o state= -p "$daemon_pid" 2>/dev/null \
+        | /usr/bin/awk '{print $1}' || true)"
+    [ -z "$state" ] \
+        || fail "idle cleanup harness found the nested agentd PID"
+    [ ! -e "$root" ] \
+        || fail "idle cleanup harness found the nested data root"
+    [ ! -e "$runtime/agentd.sock" ] \
+        || fail "idle cleanup harness found the nested Unix socket"
+
+    echo "IDLE_CLEANUP_HARNESS_SELF_TEST PASS root=$root app_pid=$app_pid daemon_pid=$daemon_pid"
+}
+
+run_idle_cleanup_prefix_self_test() {
+    local output="$PERFORMANCE_LOG"
+
+    /usr/bin/printf '%s\n' \
+        'IDLE_SELF_TEST root=/private/tmp/agc-idle-interrupt.example app_pid=1 daemon_pid=2' \
+        'release gate cleanup future unenumerated failure' >"$output"
+    if idle_cleanup_harness_output_is_clean "$output"; then
+        fail "idle cleanup prefix self-test accepted a cleanup error"
+    fi
+    echo "IDLE_CLEANUP_PREFIX_SELF_TEST PASS"
+}
+
 run_idle_pid_reuse_self_test() {
     local pid_file
     local helper_pid
@@ -444,6 +616,98 @@ run_idle_pid_reuse_self_test() {
     wait "$helper_pid" 2>/dev/null || true
     /bin/rm -f "$pid_file"
     echo "IDLE_PID_REUSE_SELF_TEST PASS unrelated_pid=$unrelated_pid"
+}
+
+run_idle_exit_race_self_test() {
+    local continue_pid
+    local owned_pid
+    local owned_identity
+    local state
+
+    /bin/sleep 30 &
+    owned_pid=$!
+    owned_identity="$(
+        capture_owned_process_identity "$owned_pid" "/bin/sleep"
+    )" || fail "idle exit-race self-test process identity was not captured"
+
+    /bin/kill -STOP "$owned_pid"
+    for _ in {1..100}; do
+        state="$(/bin/ps -o state= -p "$owned_pid" 2>/dev/null \
+            | /usr/bin/awk '{print $1}')"
+        [[ "$state" == T* ]] && break
+        /bin/sleep 0.01
+    done
+    [[ "$state" == T* ]] \
+        || fail "idle exit-race self-test process did not stop"
+    /bin/kill -TERM "$owned_pid"
+
+    process_txt_identity() {
+        return 0
+    }
+    (
+        /bin/sleep 0.2
+        /bin/kill -CONT "$owned_pid" 2>/dev/null || true
+    ) &
+    continue_pid=$!
+
+    if ! wait_for_owned_process \
+        "$owned_pid" "$owned_identity" "exit-race self-test"
+    then
+        /bin/kill -CONT "$owned_pid" 2>/dev/null || true
+        wait "$continue_pid" 2>/dev/null || true
+        wait "$owned_pid" 2>/dev/null || true
+        fail "idle exit-race self-test rejected missing teardown txt identity"
+    fi
+    wait "$continue_pid" 2>/dev/null || true
+    echo "IDLE_EXIT_RACE_SELF_TEST PASS owned_pid=$owned_pid"
+}
+
+run_idle_post_signal_identity_self_test() {
+    local changed_start="Mon Jan  1 00:00:01 2001"
+    local expected_txt="0x1000011:42|/tmp/expected-agentd"
+    local recorded_start="Mon Jan  1 00:00:00 2001"
+    local recorded_identity="$recorded_start|$expected_txt"
+    local status
+
+    post_signal_identity_status \
+        "$recorded_identity" "$$" "$recorded_start" "" \
+        || fail "post-signal identity self-test rejected missing txt"
+    post_signal_identity_status \
+        "$recorded_identity" "$$" "$recorded_start" "$expected_txt" \
+        || fail "post-signal identity self-test rejected exact txt"
+
+    if post_signal_identity_status \
+        "$recorded_identity" "$(( $$ + 1 ))" "$recorded_start" ""
+    then
+        status=0
+    else
+        status=$?
+    fi
+    [ "$status" -eq 2 ] \
+        || fail "post-signal identity self-test accepted changed ppid"
+
+    if post_signal_identity_status \
+        "$recorded_identity" "$$" "$changed_start" ""
+    then
+        status=0
+    else
+        status=$?
+    fi
+    [ "$status" -eq 2 ] \
+        || fail "post-signal identity self-test accepted changed lstart"
+
+    if post_signal_identity_status \
+        "$recorded_identity" "$$" "$recorded_start" \
+        "0x1000011:43|/tmp/changed-agentd"
+    then
+        status=0
+    else
+        status=$?
+    fi
+    [ "$status" -eq 2 ] \
+        || fail "post-signal identity self-test accepted changed txt"
+
+    echo "IDLE_POST_SIGNAL_IDENTITY_SELF_TEST PASS"
 }
 
 run_idle_timeout_self_test() {
@@ -495,11 +759,27 @@ run_idle_timeout_self_test() {
     echo "IDLE_TIMEOUT_SELF_TEST PASS owned_pid=$owned_pid"
 }
 
+if [ "${AGC_CHECK_IDLE_CLEANUP_HARNESS_SELF_TEST:-0}" = "1" ]; then
+    run_idle_cleanup_harness_self_test
+    exit 0
+fi
+if [ "${AGC_CHECK_IDLE_CLEANUP_PREFIX_SELF_TEST:-0}" = "1" ]; then
+    run_idle_cleanup_prefix_self_test
+    exit 0
+fi
 if [ "${AGC_CHECK_IDLE_CLEANUP_SELF_TEST:-0}" = "1" ]; then
     run_idle_cleanup_self_test
 fi
 if [ "${AGC_CHECK_IDLE_PID_REUSE_SELF_TEST:-0}" = "1" ]; then
     run_idle_pid_reuse_self_test
+    exit 0
+fi
+if [ "${AGC_CHECK_IDLE_EXIT_RACE_SELF_TEST:-0}" = "1" ]; then
+    run_idle_exit_race_self_test
+    exit 0
+fi
+if [ "${AGC_CHECK_IDLE_POST_SIGNAL_IDENTITY_SELF_TEST:-0}" = "1" ]; then
+    run_idle_post_signal_identity_self_test
     exit 0
 fi
 if [ "${AGC_CHECK_IDLE_TIMEOUT_SELF_TEST:-0}" = "1" ]; then
