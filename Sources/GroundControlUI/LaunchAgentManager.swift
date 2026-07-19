@@ -30,7 +30,7 @@ public enum LaunchAgentStatus: Equatable, Sendable {
         case .registrationRecordMissing:
             LaunchAgentSettingsPresentation(
                 description: "Registration required",
-                registrationActionTitle: "Register automatic daemon startup"
+                registrationActionTitle: "Enable automatic daemon startup"
             )
         case .notFound:
             LaunchAgentSettingsPresentation(

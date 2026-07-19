@@ -25,7 +25,7 @@ struct LaunchAgentTests {
         #expect(manager.status.settingsPresentation.description == "Registration required")
         #expect(
             manager.status.settingsPresentation.registrationActionTitle
-                == "Register automatic daemon startup"
+                == "Enable automatic daemon startup"
         )
     }
 
