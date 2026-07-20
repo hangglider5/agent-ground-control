@@ -86,6 +86,7 @@ public actor ScanCoordinator {
 
     private struct ScanOutcome {
         let snapshot: RuntimeSnapshot
+        let materialSnapshot: RuntimeSnapshot
         let persistence: PersistenceOutcome
     }
 
@@ -442,8 +443,10 @@ public actor ScanCoordinator {
                     capabilityErrors: batch.capabilityErrors,
                     adapterMetadata: adapterMetadata
                 )
+                let materialSnapshot = Self.periodicMaterialSnapshot(snapshot)
                 let persistence = try await Self.persistScanResult(
                     snapshot,
+                    materialSnapshot: materialSnapshot,
                     reason: reason,
                     periodicMaterialBaseline: periodicMaterialBaseline,
                     lastRetentionAppliedAt: lastRetentionAppliedAt,
@@ -451,7 +454,11 @@ public actor ScanCoordinator {
                     clock: clock
                 )
                 logger.info("scan_completed")
-                return ScanOutcome(snapshot: snapshot, persistence: persistence)
+                return ScanOutcome(
+                    snapshot: snapshot,
+                    materialSnapshot: materialSnapshot,
+                    persistence: persistence
+                )
             } catch {
                 logger.error("scan_failed")
                 throw error
@@ -579,7 +586,7 @@ public actor ScanCoordinator {
                 if let appliedAt = outcome.persistence.retentionAppliedAt {
                     lastRetentionAppliedAt = appliedAt
                 }
-                updatePeriodicMaterialState(outcome.snapshot)
+                updatePeriodicMaterialState(materialSnapshot: outcome.materialSnapshot)
                 await eventPublisher(.snapshotChanged(outcome.snapshot.id))
             }
             return outcome.snapshot
@@ -590,7 +597,12 @@ public actor ScanCoordinator {
     }
 
     private func updatePeriodicMaterialState(_ snapshot: RuntimeSnapshot) {
-        let materialSnapshot = Self.periodicMaterialSnapshot(snapshot)
+        updatePeriodicMaterialState(
+            materialSnapshot: Self.periodicMaterialSnapshot(snapshot)
+        )
+    }
+
+    private func updatePeriodicMaterialState(materialSnapshot: RuntimeSnapshot) {
         periodicMaterialIsStable = periodicMaterialSnapshot == materialSnapshot
         periodicMaterialSnapshot = materialSnapshot
     }
@@ -720,13 +732,13 @@ public actor ScanCoordinator {
 
     private static func persistScanResult(
         _ snapshot: RuntimeSnapshot,
+        materialSnapshot: RuntimeSnapshot,
         reason: ScanReason,
         periodicMaterialBaseline: RuntimeSnapshot?,
         lastRetentionAppliedAt: Date?,
         store: any GroundControlStoring,
         clock: any Clock
     ) async throws -> PersistenceOutcome {
-        let materialSnapshot = periodicMaterialSnapshot(snapshot)
         let isStablePeriodic =
             reason == .periodic && periodicMaterialBaseline == materialSnapshot
         guard isStablePeriodic else {

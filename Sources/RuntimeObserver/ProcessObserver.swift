@@ -119,10 +119,11 @@ public final class DarwinLibProcReader: LibProcReading, @unchecked Sendable {
         }
 
         var records: [LibProcRecord] = []
+        var executableBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         var omittedForPermission = 0
         for pid in processIDs.prefix(Int(count)) where pid > 0 {
             do {
-                if let record = try read(pid: pid) {
+                if let record = try read(pid: pid, executableBuffer: &executableBuffer) {
                     records.append(record)
                 }
             } catch LibProcReadError.permissionDenied {
@@ -137,17 +138,17 @@ public final class DarwinLibProcReader: LibProcReading, @unchecked Sendable {
         return records
     }
 
-    private func read(pid: pid_t) throws -> LibProcRecord? {
-        var executableBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    private func read(
+        pid: pid_t,
+        executableBuffer: inout [CChar]
+    ) throws -> LibProcRecord? {
+        Self.prepareExecutablePathBuffer(&executableBuffer)
         lock.withLock { pathReadCount += 1 }
         let pathLength = executableBuffer.withUnsafeMutableBytes { buffer in
             proc_pidpath(pid, buffer.baseAddress, UInt32(buffer.count))
         }
         guard pathLength > 0 else { try throwCurrentProcessError() }
-        let executablePath = String(
-            decoding: executableBuffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) },
-            as: UTF8.self
-        )
+        let executablePath = Self.decodeExecutablePath(executableBuffer)
         if let candidateExecutableBasenames,
             !candidateExecutableBasenames.contains(
                 Self.executableBasename(executablePath).lowercased()
@@ -216,8 +217,24 @@ public final class DarwinLibProcReader: LibProcReading, @unchecked Sendable {
         }
     }
 
+    static func prepareExecutablePathBuffer(_ buffer: inout [CChar]) {
+        buffer[0] = 0
+    }
+
+    static func decodeExecutablePath(_ buffer: [CChar]) -> String {
+        buffer.withUnsafeBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else { return "" }
+            return baseAddress.withMemoryRebound(to: UInt8.self, capacity: buffer.count) {
+                String(decodingCString: $0, as: UTF8.self)
+            }
+        }
+    }
+
     static func executableBasename(_ path: String) -> String {
-        path.split(separator: "/", omittingEmptySubsequences: true).last.map(String.init) ?? ""
+        guard let end = path.lastIndex(where: { $0 != "/" }) else { return "" }
+        let prefix = path[...end]
+        guard let separator = prefix.lastIndex(of: "/") else { return String(prefix) }
+        return String(path[path.index(after: separator)...end])
     }
 }
 
@@ -240,18 +257,32 @@ public actor ProcessObserver: ProcessObserving {
 
     private let reader: any LibProcReading
     private let clock: any Clock
+    private let resourceIDFactory: @Sendable (ProcessIdentity) -> ResourceID
     private var previousSamples: [String: PreviousSample] = [:]
+    private var resourceIDs: [String: ResourceID] = [:]
 
     public init(clock: any Clock = SystemClock()) {
         reader = DarwinLibProcReader(
             candidateExecutableBasenames: Self.productionCandidateBasenames
         )
         self.clock = clock
+        resourceIDFactory = Self.resourceID(for:)
     }
 
     public init(reader: any LibProcReading, clock: any Clock = SystemClock()) {
         self.reader = reader
         self.clock = clock
+        resourceIDFactory = Self.resourceID(for:)
+    }
+
+    init(
+        reader: any LibProcReading,
+        clock: any Clock,
+        resourceIDFactory: @escaping @Sendable (ProcessIdentity) -> ResourceID
+    ) {
+        self.reader = reader
+        self.clock = clock
+        self.resourceIDFactory = resourceIDFactory
     }
 
     public func scan() async throws -> [ProcessObservation] {
@@ -262,6 +293,7 @@ public actor ProcessObserver: ProcessObserving {
             )
         }
         var nextSamples: [String: PreviousSample] = [:]
+        var nextResourceIDs: [String: ResourceID] = [:]
         let observations = records.map { record in
             let key = record.identity.stableKey
             let cpuPercent: Double
@@ -279,9 +311,13 @@ public actor ProcessObserver: ProcessObserving {
                 observedAt: observedAt,
                 nanoseconds: record.userSystemNanoseconds
             )
+            let resourceID =
+                resourceIDs[key] ?? nextResourceIDs[key]
+                ?? resourceIDFactory(record.identity)
+            nextResourceIDs[key] = resourceID
             return ProcessObservation(
                 identity: record.identity,
-                resourceID: Self.resourceID(for: record.identity),
+                resourceID: resourceID,
                 parentPID: record.parentPID,
                 commandName: record.commandName,
                 cpuPercent: cpuPercent,
@@ -290,6 +326,7 @@ public actor ProcessObserver: ProcessObserving {
             )
         }
         previousSamples = nextSamples
+        resourceIDs = nextResourceIDs
         return observations.sorted { $0.identity.pid < $1.identity.pid }
     }
 

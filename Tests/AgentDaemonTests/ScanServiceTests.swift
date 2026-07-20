@@ -398,6 +398,14 @@ final class ScanServiceTests: XCTestCase {
             ]
         )
         XCTAssertEqual(storedChanged?.id, changed.id)
+
+        await order.reset()
+        let stable = try await coordinator.scanNow(reason: .periodic)
+        let stableOrder = await order.values
+        let storedStable = await store.persistedSnapshot
+
+        XCTAssertEqual(stableOrder, ["publish:\(stable.id.rawValue)"])
+        XCTAssertEqual(storedStable?.id, changed.id)
     }
 
     func testManualScanPersistsEvenWhenMaterialSnapshotIsUnchanged() async throws {

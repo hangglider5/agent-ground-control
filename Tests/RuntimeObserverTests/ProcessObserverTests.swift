@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 
+@testable import GroundControlModel
 @testable import RuntimeObserver
 @testable import SystemSupport
 
@@ -23,6 +24,20 @@ final class ProcessObserverTests: XCTestCase {
         XCTAssertEqual(DarwinLibProcReader.executableBasename("/tmp/missing/agent-browser"), "agent-browser")
         XCTAssertEqual(DarwinLibProcReader.executableBasename("node"), "node")
         XCTAssertEqual(DarwinLibProcReader.executableBasename("/"), "")
+        XCTAssertEqual(DarwinLibProcReader.executableBasename("/usr/local/bin/codex/"), "codex")
+        XCTAssertEqual(DarwinLibProcReader.executableBasename("//usr//local///bin///node//"), "node")
+    }
+
+    func testReusableExecutablePathBufferDecodesCurrentCStringWithoutOldTail() {
+        var buffer = [CChar](repeating: 0, count: 64)
+        writeCString("/previously/longer/path", to: &buffer)
+        XCTAssertEqual(DarwinLibProcReader.decodeExecutablePath(buffer), "/previously/longer/path")
+
+        DarwinLibProcReader.prepareExecutablePathBuffer(&buffer)
+        XCTAssertEqual(DarwinLibProcReader.decodeExecutablePath(buffer), "")
+
+        writeCString("/tmp/codex", to: &buffer)
+        XCTAssertEqual(DarwinLibProcReader.decodeExecutablePath(buffer), "/tmp/codex")
     }
 
     func testProductionCandidateFilterCoversSupportedAgentsAndDemoChildren() async throws {
@@ -124,6 +139,65 @@ final class ProcessObserverTests: XCTestCase {
         XCTAssertEqual(first[0].resourceID, second[0].resourceID)
     }
 
+    func testProcessObserverCachesResourceIDOnlyForUnchangedIdentity() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let reader = FakeLibProcReader(records: [record(pid: 42, executable: "/usr/bin/codex")])
+        let factory = ResourceIDFactorySpy()
+        let observer = ProcessObserver(
+            reader: reader,
+            clock: clock,
+            resourceIDFactory: factory.make
+        )
+
+        let first = try await observer.scan()
+        clock.advance(by: .seconds(1))
+        let second = try await observer.scan()
+
+        XCTAssertEqual(factory.callCount, 1)
+        XCTAssertEqual(first[0].resourceID, second[0].resourceID)
+    }
+
+    func testProcessObserverRehashesChangedIdentityAndEvictsAbsentIdentity() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let reader = FakeLibProcReader(records: [record(pid: 42, executable: "/usr/bin/codex")])
+        let factory = ResourceIDFactorySpy()
+        let observer = ProcessObserver(
+            reader: reader,
+            clock: clock,
+            resourceIDFactory: factory.make
+        )
+
+        let first = try await observer.scan()
+        reader.replace(records: [
+            LibProcRecord(
+                uid: 501,
+                pid: 42,
+                parentPID: 1,
+                startSeconds: 1_768_000_001,
+                startMicroseconds: 123_456,
+                executablePath: "/usr/bin/codex",
+                commandName: "codex",
+                residentBytes: 65_536,
+                userNanos: 0,
+                systemNanos: 0,
+                workingDirectory: "/Users/test/Project"
+            )
+        ])
+        clock.advance(by: .seconds(1))
+        let changed = try await observer.scan()
+
+        reader.replace(records: [])
+        clock.advance(by: .seconds(1))
+        _ = try await observer.scan()
+        reader.replace(records: [record(pid: 42, executable: "/usr/bin/codex")])
+        clock.advance(by: .seconds(1))
+        let reappeared = try await observer.scan()
+
+        XCTAssertEqual(factory.callCount, 3)
+        XCTAssertNotEqual(first[0].resourceID, changed[0].resourceID)
+        XCTAssertNotEqual(changed[0].resourceID, reappeared[0].resourceID)
+    }
+
     private func record(
         pid: Int32,
         executable: String,
@@ -143,5 +217,29 @@ final class ProcessObserverTests: XCTestCase {
             systemNanos: systemNanos,
             workingDirectory: "/Users/test/Project"
         )
+    }
+
+    private func writeCString(_ string: String, to buffer: inout [CChar]) {
+        let bytes = Array(string.utf8) + [0]
+        for (index, byte) in bytes.enumerated() {
+            buffer[index] = CChar(bitPattern: byte)
+        }
+    }
+}
+
+private final class ResourceIDFactorySpy: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextID = 0
+
+    var callCount: Int {
+        lock.withLock { nextID }
+    }
+
+    func make(_ identity: ProcessIdentity) -> ResourceID {
+        let identifier = lock.withLock { () -> Int in
+            nextID += 1
+            return nextID
+        }
+        return ResourceID("test:\(identity.stableKey):\(identifier)")
     }
 }
