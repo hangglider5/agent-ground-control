@@ -6,7 +6,7 @@
 - [ ] Final app and DMG are signed with Developer ID.
 - [ ] Final app and DMG are notarized, stapled, and pass Gatekeeper assessment.
 - [ ] Clean-install packaged-app system smoke completed.
-- [ ] Login Items approval and `SMAppService` register/unregister verified on the final package.
+- [x] Login Items approval and `SMAppService` register/unregister verified on the final package.
 
 ## Product acceptance
 
@@ -31,7 +31,7 @@ Fresh packaged-idle evidence on 2026-07-20 used 300 one-second samples per run:
 - [ ] Devpost submission links, screenshots, and video URL are final.
 - [ ] `/feedback` has returned the Codex Session ID for the core implementation task.
 
-Unchecked items are remaining distribution or submission blockers. The user verified
-registration and disable flows on an installed pre-final package, but the exact final package
-still needs the clean-install and `SMAppService` register/unregister smoke before those
-distribution items can be checked.
+Unchecked items are remaining distribution or submission blockers. The final package completed
+an installed `SMAppService` register/run/unregister smoke on 2026-07-20; the detailed evidence is
+in [smappservice-smoke-2026-07-20.md](smappservice-smoke-2026-07-20.md). A clean install on a Mac
+without prior Background Task Management history remains unchecked.

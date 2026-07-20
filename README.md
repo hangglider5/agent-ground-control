@@ -20,6 +20,10 @@ non-loopback network access.
    Ground Control under **System Settings → General → Login Items** if macOS requests approval.
 5. Return to Settings and confirm that the daemon status is Enabled before starting Demo Lab.
 
+When replacing an earlier build, if Settings shows Enabled but the daemon remains unavailable,
+choose **Disable automatic daemon startup** and then enable it again. Apple recommends
+unregistering and re-registering an `SMAppService` when its helper executable changes.
+
 The local development artifact is ad-hoc signed. A public submission must be Developer ID signed,
 notarized, stapled, and verified before distribution.
 
