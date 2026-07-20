@@ -146,6 +146,25 @@ final class CommandRunnerTests: XCTestCase {
         }
     }
 
+    func testCommandRunnerReturnsOutputForExplicitlyAcceptedNonzeroExit() async throws {
+        let script =
+            "import sys; sys.stdout.write('selected'); sys.stderr.write('diagnostic'); sys.exit(1)"
+
+        let result = try await CommandRunner().run(
+            CommandRequest(
+                executable: "/usr/bin/python3",
+                arguments: ["-c", script],
+                environment: [:],
+                timeout: .seconds(1),
+                maximumOutputBytes: 1_024,
+                acceptedExitCodes: [0, 1]
+            ))
+
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertEqual(String(decoding: result.stdout, as: UTF8.self), "selected")
+        XCTAssertEqual(String(decoding: result.stderr, as: UTF8.self), "diagnostic")
+    }
+
     func testTestClockAdvanceResumesSleepWithoutWallClockDelay() async throws {
         let clock = TestClock(now: Date(timeIntervalSince1970: 100))
         let sleeper = Task {

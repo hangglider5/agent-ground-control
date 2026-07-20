@@ -6,19 +6,22 @@ public struct CommandRequest: Sendable, Hashable {
     public let environment: [String: String]
     public let timeout: Duration
     public let maximumOutputBytes: Int
+    public let acceptedExitCodes: Set<Int32>
 
     public init(
         executable: String,
         arguments: [String],
         environment: [String: String],
         timeout: Duration,
-        maximumOutputBytes: Int
+        maximumOutputBytes: Int,
+        acceptedExitCodes: Set<Int32> = [0]
     ) {
         self.executable = executable
         self.arguments = arguments
         self.environment = environment
         self.timeout = timeout
         self.maximumOutputBytes = maximumOutputBytes
+        self.acceptedExitCodes = acceptedExitCodes
     }
 }
 
@@ -268,7 +271,7 @@ private final class CommandExecution: @unchecked Sendable {
 
     private func completedResultLocked() -> Result<CommandResult, Error>? {
         guard stdoutEnded, stderrEnded, let exitCode else { return nil }
-        guard exitCode == 0 else {
+        guard request.acceptedExitCodes.contains(exitCode) else {
             return .failure(CommandRunnerError.nonZeroExit(exitCode))
         }
         return .success(CommandResult(exitCode: exitCode, stdout: stdout, stderr: stderr))
