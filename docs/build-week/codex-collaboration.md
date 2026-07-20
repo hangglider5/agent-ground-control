@@ -19,13 +19,20 @@
 - **2026-07-18 — Performance:** a real cold popover layout exceeded 200 ms; the app now preloads
   the popover hierarchy and records click-to-`popoverDidShow` with Points of Interest. Stable
   scans use a deterministic material fingerprint to back off from two to four seconds while
-  material changes return immediately to the two-second cadence. A five-minute packaged idle
+  material changes return immediately to the two-second cadence. An intermediate five-minute
   run measured agentd at 0.373667% average CPU and App + daemon at 99,303,424 bytes maximum RSS.
 - **2026-07-18 — Privacy:** acceptance expanded to a real Demo workflow, socket
   preview/confirm/receipt, DB/WAL/SHM token audit, strict literal-loopback endpoint boundaries,
   continuous `lsof` sampling, and source-surface checks.
-- **2026-07-18 — Review:** system-level `/Applications` + `SMAppService` UI smoke remained
-  unverified after the UI automation could not attach; it stays explicitly unchecked.
+- **2026-07-19 — System smoke:** the user exercised registration, verified Enabled, and then
+  disabled automatic daemon startup from an installed pre-final package. The exact final package
+  still needs the same clean-install smoke, so the distribution checklist remains unchecked.
+- **2026-07-20 — Idle efficiency:** periodic scans skip redundant snapshot persistence, port
+  discovery is scoped to observed candidate processes, stable process identities reuse resource
+  IDs, and scan-local buffers/material snapshots are reused without heuristic process filtering.
+- **2026-07-20 — Release gate:** two fresh 300-sample, five-minute packaged runs passed from
+  implementation code commit `4dfac44`. `agentd` averaged 0.454333% and 0.429667% idle CPU; App +
+  daemon peaked at 101,613,568 and 101,695,488 bytes RSS. Both DMGs were about 3.71 MB.
 
 ## How Codex and GPT-5.6 contributed
 

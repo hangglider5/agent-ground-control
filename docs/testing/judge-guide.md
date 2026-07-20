@@ -6,7 +6,7 @@ Use only the submitted DMG, shipped app, and shipped `agentctl`. Do not run Swif
 
 1. Open `Agent-Ground-Control.dmg` and drag **Agent Ground Control.app** to `/Applications`.
 2. Open the app.
-3. In **Inspector → Settings**, select **Register daemon**.
+3. In **Inspector → Settings**, select **Enable automatic daemon startup**.
 4. If macOS requests it, approve Agent Ground Control in
    **System Settings → General → Login Items**.
 5. Confirm Settings shows the daemon as Enabled and the snapshot as connected.
@@ -69,5 +69,5 @@ result, and post-action snapshot ID. Compare it with:
 
 Stop Demo Lab and confirm its fixture processes and ports disappear. In Settings, review the
 seven-day observation and thirty-day receipt retention, privacy boundary, and local-data reset.
-Leave the daemon registered for the installed product; for an evaluation-only Mac, unregister it
-before deleting the app.
+Leave automatic daemon startup enabled for the installed product. On an evaluation-only Mac,
+choose **Disable automatic daemon startup** before deleting the app.

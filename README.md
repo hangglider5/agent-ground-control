@@ -16,8 +16,8 @@ non-loopback network access.
 1. Open `dist/Agent-Ground-Control.dmg`.
 2. Drag **Agent Ground Control.app** to `/Applications`.
 3. Open the app from `/Applications`.
-4. Open **Inspector → Settings**, choose **Register daemon**, and approve Agent Ground Control
-   under **System Settings → General → Login Items** if macOS requests approval.
+4. Open **Inspector → Settings**, choose **Enable automatic daemon startup**, and approve Agent
+   Ground Control under **System Settings → General → Login Items** if macOS requests approval.
 5. Return to Settings and confirm that the daemon status is Enabled before starting Demo Lab.
 
 The local development artifact is ad-hoc signed. A public submission must be Developer ID signed,
