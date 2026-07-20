@@ -75,14 +75,15 @@ final class ScanServiceTests: XCTestCase {
                 detectedVersion: nil
             ),
         ])
-        let store = FakeStore(saveFailure: nil, order: OrderRecorder())
+        let clock = TestClock(now: observedAt)
+        let store = FakeStore(saveFailure: nil, order: OrderRecorder(), clock: clock)
         let coordinator = ScanCoordinator(
             scanner: FixedBatchScanner(batch),
             adapterCoordinator: adapters,
             graphBuilder: GraphBuilder(),
             ruleEvaluator: RuleEngine.default,
             store: store,
-            clock: TestClock(now: observedAt),
+            clock: clock,
             eventPublisher: { _ in }
         )
 
@@ -324,13 +325,14 @@ final class ScanServiceTests: XCTestCase {
 
     func testWarmScansUsePublishedCurrentSnapshotWithoutReloadingStore() async throws {
         let order = OrderRecorder()
-        let store = FakeStore(saveFailure: nil, order: order)
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let store = FakeStore(saveFailure: nil, order: order, clock: clock)
         let coordinator = ScanCoordinator(
             scanner: ImmediateScanner(),
             graphBuilder: FakeGraphBuilder(runs: []),
             ruleEvaluator: FakeRuleEvaluator(),
             store: store,
-            clock: TestClock(now: Date(timeIntervalSince1970: 100)),
+            clock: clock,
             eventPublisher: { _ in }
         )
 
@@ -339,6 +341,470 @@ final class ScanServiceTests: XCTestCase {
 
         let latestSnapshotCallCount = await store.latestSnapshotCallCount
         XCTAssertEqual(latestSnapshotCallCount, 1)
+    }
+
+    func testStablePeriodicScanSkipsSnapshotSaveButPublishesAndRefreshesHeartbeat()
+        async throws
+    {
+        let harness = Harness()
+        let coordinator = harness.coordinator()
+        let persisted = try await coordinator.scanNow(reason: .manual)
+        await harness.order.reset()
+
+        let heartbeat = try await coordinator.scanNow(reason: .periodic)
+
+        let order = await harness.order.values
+        let stored = await harness.store.persistedSnapshot
+        let latest = try await coordinator.latestSnapshot()
+        XCTAssertNotEqual(heartbeat.id, persisted.id)
+        XCTAssertEqual(stored?.id, persisted.id)
+        XCTAssertEqual(latest?.id, heartbeat.id)
+        XCTAssertEqual(latest?.observedAt, Date(timeIntervalSince1970: 2))
+        XCTAssertEqual(order, ["publish:\(heartbeat.id.rawValue)"])
+    }
+
+    func testMaterialPeriodicScanStillPersistsBeforePublishing() async throws {
+        let scanner = ImmediateScanner()
+        let rules = MutableFindingRuleEvaluator([makeFinding(id: "finding:before")])
+        let order = OrderRecorder()
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let store = FakeStore(saveFailure: nil, order: order, clock: clock)
+        let coordinator = ScanCoordinator(
+            scanner: scanner,
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: rules,
+            store: store,
+            clock: clock,
+            eventPublisher: { event in
+                if case .snapshotChanged(let id) = event {
+                    await order.append("publish:\(id.rawValue)")
+                }
+            }
+        )
+        _ = try await coordinator.scanNow(reason: .manual)
+        await order.reset()
+        rules.setFindings([makeFinding(id: "finding:after")])
+
+        let changed = try await coordinator.scanNow(reason: .periodic)
+        let changedOrder = await order.values
+        let storedChanged = await store.persistedSnapshot
+
+        XCTAssertEqual(
+            changedOrder,
+            [
+                "save:\(changed.id.rawValue)",
+                "retention",
+                "publish:\(changed.id.rawValue)",
+            ]
+        )
+        XCTAssertEqual(storedChanged?.id, changed.id)
+    }
+
+    func testManualScanPersistsEvenWhenMaterialSnapshotIsUnchanged() async throws {
+        let harness = Harness()
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        await harness.order.reset()
+
+        let refreshed = try await coordinator.scanNow(reason: .manual)
+        let refreshedOrder = await harness.order.values
+        let storedRefreshed = await harness.store.persistedSnapshot
+
+        XCTAssertEqual(
+            refreshedOrder,
+            [
+                "save:\(refreshed.id.rawValue)",
+                "retention",
+                "publish:\(refreshed.id.rawValue)",
+            ]
+        )
+        XCTAssertEqual(storedRefreshed?.id, refreshed.id)
+    }
+
+    func testStablePeriodicRetentionRunsAtOneHourExactlyAndOnlyOnce() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(clock: clock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        await harness.order.reset()
+
+        clock.advance(by: .seconds(3_599))
+        let beforeDeadline = try await coordinator.scanNow(reason: .periodic)
+        let beforeDeadlineOrder = await harness.order.values
+        XCTAssertEqual(
+            beforeDeadlineOrder,
+            ["publish:\(beforeDeadline.id.rawValue)"]
+        )
+
+        await harness.order.reset()
+        clock.advance(by: .seconds(1))
+        let atDeadline = try await coordinator.scanNow(reason: .periodic)
+        let atDeadlineOrder = await harness.order.values
+        XCTAssertEqual(
+            atDeadlineOrder,
+            ["retention", "publish:\(atDeadline.id.rawValue)"]
+        )
+
+        await harness.order.reset()
+        let afterApplied = try await coordinator.scanNow(reason: .periodic)
+        let afterAppliedOrder = await harness.order.values
+        XCTAssertEqual(
+            afterAppliedOrder,
+            ["publish:\(afterApplied.id.rawValue)"]
+        )
+    }
+
+    func testStablePeriodicRetentionFailureFailsScanWithoutCorruptingCurrentSnapshot()
+        async throws
+    {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(clock: clock)
+        let coordinator = harness.coordinator()
+        let initial = try await coordinator.scanNow(reason: .manual)
+        clock.advance(by: .seconds(3_600))
+        await harness.order.reset()
+        await harness.store.setRetentionFailure(TestFailure.expected)
+
+        do {
+            _ = try await coordinator.scanNow(reason: .periodic)
+            XCTFail("Expected retention failure")
+        } catch {
+            XCTAssertEqual(error as? TestFailure, .expected)
+        }
+
+        let failedOrder = await harness.order.values
+        let latestAfterFailure = try await coordinator.latestSnapshot()
+        let storedAfterFailure = await harness.store.persistedSnapshot
+        XCTAssertEqual(failedOrder, ["retention"])
+        XCTAssertEqual(latestAfterFailure?.id, initial.id)
+        XCTAssertEqual(storedAfterFailure?.id, initial.id)
+
+        await harness.order.reset()
+        await harness.store.setRetentionFailure(nil)
+        let retry = try await coordinator.scanNow(reason: .periodic)
+        let retryOrder = await harness.order.values
+        let latestAfterRetry = try await coordinator.latestSnapshot()
+        XCTAssertEqual(
+            retryOrder,
+            ["retention", "publish:\(retry.id.rawValue)"]
+        )
+        XCTAssertEqual(latestAfterRetry?.id, retry.id)
+    }
+
+    func testStableDueCheckUsesOneCoordinatorClockSample() async throws {
+        let clock = ReadCountingClock(now: Date(timeIntervalSince1970: 100))
+        let storeClock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(clock: clock, storeClock: storeClock)
+        let coordinator = harness.coordinator()
+
+        _ = try await coordinator.scanNow(reason: .manual)
+        XCTAssertEqual(clock.nowReadCount, 0)
+
+        clock.advance(by: .seconds(3_600))
+        storeClock.advance(by: .seconds(3_600))
+        _ = try await coordinator.scanNow(reason: .periodic)
+        XCTAssertEqual(clock.nowReadCount, 1)
+    }
+
+    func testDismissalAndPostResetInstallEachUseOneClockSample() async throws {
+        let finding = makeFinding(id: "finding:single-clock-sample")
+        let initial = RuntimeSnapshot(
+            id: SnapshotID("snapshot:clock-initial"),
+            observedAt: Date(timeIntervalSince1970: 50),
+            runs: [],
+            resources: [],
+            edges: [],
+            findings: [finding],
+            capabilityErrors: []
+        )
+        let dismissalClock = ReadCountingClock(now: Date(timeIntervalSince1970: 100))
+        let dismissalHarness = Harness(
+            initialSnapshot: initial,
+            clock: dismissalClock,
+            storeClock: TestClock(now: Date(timeIntervalSince1970: 1_000))
+        )
+
+        _ = try await dismissalHarness.coordinator().dismissFinding(finding.id)
+        XCTAssertEqual(dismissalClock.nowReadCount, 1)
+
+        let installClock = ReadCountingClock(now: Date(timeIntervalSince1970: 200))
+        let installHarness = Harness(
+            clock: installClock,
+            storeClock: TestClock(now: Date(timeIntervalSince1970: 2_000))
+        )
+        _ = try await installHarness.coordinator().installEmptySnapshotAfterDataReset()
+        XCTAssertEqual(installClock.nowReadCount, 1)
+    }
+
+    func testSnapshotSaveUsesStoreRetentionTimestampAsTheNextDeadline() async throws {
+        let coordinatorClock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let storeClock = TestClock(now: Date(timeIntervalSince1970: 1_000))
+        let harness = Harness(clock: coordinatorClock, storeClock: storeClock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        await harness.order.reset()
+
+        coordinatorClock.advance(by: .seconds(3_600))
+        let beforeStoreDeadline = try await coordinator.scanNow(reason: .periodic)
+        let beforeStoreDeadlineOrder = await harness.order.values
+        XCTAssertEqual(
+            beforeStoreDeadlineOrder,
+            ["publish:\(beforeStoreDeadline.id.rawValue)"]
+        )
+
+        await harness.order.reset()
+        coordinatorClock.advance(by: .seconds(900))
+        storeClock.advance(by: .seconds(3_600))
+        let atStoreDeadline = try await coordinator.scanNow(reason: .periodic)
+        let atStoreDeadlineOrder = await harness.order.values
+        XCTAssertEqual(
+            atStoreDeadlineOrder,
+            ["retention", "publish:\(atStoreDeadline.id.rawValue)"]
+        )
+    }
+
+    func testPostResetInstallUsesStoreRetentionTimestampAsTheNextDeadline() async throws {
+        let coordinatorClock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let storeClock = TestClock(now: Date(timeIntervalSince1970: 1_000))
+        let harness = Harness(clock: coordinatorClock, storeClock: storeClock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.installEmptySnapshotAfterDataReset()
+        await harness.order.reset()
+
+        coordinatorClock.advance(by: .seconds(3_600))
+        let beforeStoreDeadline = try await coordinator.scanNow(reason: .periodic)
+        let beforeStoreDeadlineOrder = await harness.order.values
+
+        XCTAssertEqual(
+            beforeStoreDeadlineOrder,
+            ["publish:\(beforeStoreDeadline.id.rawValue)"]
+        )
+    }
+
+    func testDismissalUsesStoreRetentionTimestampAsTheNextDeadline() async throws {
+        let finding = makeFinding(id: "finding:authoritative-store-time")
+        let initial = RuntimeSnapshot(
+            id: SnapshotID("snapshot:authoritative-dismissal"),
+            observedAt: Date(timeIntervalSince1970: 50),
+            runs: [],
+            resources: [],
+            edges: [],
+            findings: [finding],
+            capabilityErrors: []
+        )
+        let coordinatorClock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let storeClock = TestClock(now: Date(timeIntervalSince1970: 1_000))
+        let order = OrderRecorder()
+        let store = FakeStore(
+            saveFailure: nil,
+            initialSnapshot: initial,
+            order: order,
+            clock: storeClock
+        )
+        let rules = MutableFindingRuleEvaluator([finding])
+        let coordinator = ScanCoordinator(
+            scanner: ImmediateScanner(),
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: rules,
+            store: store,
+            clock: coordinatorClock,
+            eventPublisher: { event in
+                if case .snapshotChanged(let id) = event {
+                    await order.append("publish:\(id.rawValue)")
+                }
+            }
+        )
+        _ = try await coordinator.dismissFinding(finding.id)
+        var dismissed = finding
+        dismissed.dismissed = true
+        rules.setFindings([dismissed])
+        await order.reset()
+
+        coordinatorClock.advance(by: .seconds(3_600))
+        let beforeStoreDeadline = try await coordinator.scanNow(reason: .periodic)
+        let beforeStoreDeadlineOrder = await order.values
+
+        XCTAssertEqual(
+            beforeStoreDeadlineOrder,
+            ["publish:\(beforeStoreDeadline.id.rawValue)"]
+        )
+    }
+
+    func testBackwardClockJumpRunsRetentionImmediatelyThenReanchorsWithoutRepeating()
+        async throws
+    {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 1_000))
+        let harness = Harness(clock: clock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        await harness.order.reset()
+        clock.advance(by: .seconds(-1))
+
+        let afterRollback = try await coordinator.scanNow(reason: .periodic)
+        let afterRollbackOrder = await harness.order.values
+        XCTAssertEqual(
+            afterRollbackOrder,
+            ["retention", "publish:\(afterRollback.id.rawValue)"]
+        )
+
+        await harness.order.reset()
+        let afterReanchor = try await coordinator.scanNow(reason: .periodic)
+        let afterReanchorOrder = await harness.order.values
+        XCTAssertEqual(
+            afterReanchorOrder,
+            ["publish:\(afterReanchor.id.rawValue)"]
+        )
+    }
+
+    func testFirstPeriodicScanPersistsWhenOnlyTheStoreHasABaseline() async throws {
+        let initial = RuntimeSnapshot(
+            id: SnapshotID("snapshot:persisted-baseline"),
+            observedAt: Date(timeIntervalSince1970: 50),
+            runs: [],
+            resources: [],
+            edges: [],
+            findings: [],
+            capabilityErrors: []
+        )
+        let harness = Harness(initialSnapshot: initial)
+        let coordinator = harness.coordinator()
+
+        let firstPeriodic = try await coordinator.scanNow(reason: .periodic)
+        let order = await harness.order.values
+        let persistedID = await harness.store.persistedSnapshot?.id
+
+        XCTAssertEqual(
+            order,
+            [
+                "save:\(firstPeriodic.id.rawValue)",
+                "retention",
+                "publish:\(firstPeriodic.id.rawValue)",
+            ]
+        )
+        XCTAssertEqual(persistedID, firstPeriodic.id)
+    }
+
+    func testConcurrentStablePeriodicRetentionCoalescesPersistenceAndPublishing() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let scanner = ImmediateScanner()
+        let order = OrderRecorder()
+        let store = GatedRetentionStore(order: order, clock: clock)
+        let coordinator = ScanCoordinator(
+            scanner: scanner,
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: FakeRuleEvaluator(),
+            store: store,
+            clock: clock,
+            eventPublisher: { event in
+                if case .snapshotChanged(let id) = event {
+                    await order.append("publish:\(id.rawValue)")
+                }
+            }
+        )
+        _ = try await coordinator.scanNow(reason: .manual)
+        await order.reset()
+        clock.advance(by: .seconds(3_600))
+
+        let first = Task { try await coordinator.scanNow(reason: .periodic) }
+        try await waitUntil { await store.retentionCallCount == 1 }
+        let overlapping = Task { try await coordinator.scanNow(reason: .periodic) }
+        try await Task.sleep(for: .milliseconds(20))
+        let scannerCallCount = await scanner.callCount
+        let retentionCallCount = await store.retentionCallCount
+
+        XCTAssertEqual(scannerCallCount, 2)
+        XCTAssertEqual(retentionCallCount, 1)
+
+        await store.resumeRetention()
+        let firstSnapshot = try await first.value
+        let overlappingSnapshot = try await overlapping.value
+        let latestSnapshot = try await coordinator.latestSnapshot()
+        let finalOrder = await order.values
+
+        XCTAssertEqual(firstSnapshot.id, overlappingSnapshot.id)
+        XCTAssertEqual(latestSnapshot?.id, firstSnapshot.id)
+        XCTAssertEqual(
+            finalOrder,
+            [
+                "retention",
+                "publish:\(firstSnapshot.id.rawValue)",
+            ]
+        )
+    }
+
+    func testPostResetInstallRestartsRetentionDeadline() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let harness = Harness(clock: clock)
+        let coordinator = harness.coordinator()
+        _ = try await coordinator.scanNow(reason: .manual)
+        clock.advance(by: .seconds(1_800))
+
+        try await coordinator.prepareForDataReset()
+        try await harness.store.resetLocalData()
+        _ = try await coordinator.installEmptySnapshotAfterDataReset()
+        await harness.order.reset()
+
+        clock.advance(by: .seconds(1_800))
+        let beforeRestartedDeadline = try await coordinator.scanNow(reason: .periodic)
+        let beforeRestartedDeadlineOrder = await harness.order.values
+        XCTAssertEqual(
+            beforeRestartedDeadlineOrder,
+            ["publish:\(beforeRestartedDeadline.id.rawValue)"]
+        )
+
+        await harness.order.reset()
+        clock.advance(by: .seconds(1_800))
+        let atRestartedDeadline = try await coordinator.scanNow(reason: .periodic)
+        let atRestartedDeadlineOrder = await harness.order.values
+        XCTAssertEqual(
+            atRestartedDeadlineOrder,
+            ["retention", "publish:\(atRestartedDeadline.id.rawValue)"]
+        )
+    }
+
+    func testDismissalRestartsRetentionDeadline() async throws {
+        let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let finding = makeFinding(id: "finding:retention-deadline")
+        let rules = MutableFindingRuleEvaluator([finding])
+        let scanner = ImmediateScanner()
+        let order = OrderRecorder()
+        let store = FakeStore(saveFailure: nil, order: order, clock: clock)
+        let coordinator = ScanCoordinator(
+            scanner: scanner,
+            graphBuilder: FakeGraphBuilder(runs: []),
+            ruleEvaluator: rules,
+            store: store,
+            clock: clock,
+            eventPublisher: { event in
+                if case .snapshotChanged(let id) = event {
+                    await order.append("publish:\(id.rawValue)")
+                }
+            }
+        )
+        _ = try await coordinator.scanNow(reason: .manual)
+        clock.advance(by: .seconds(1_800))
+        _ = try await coordinator.dismissFinding(finding.id)
+        var dismissedFinding = finding
+        dismissedFinding.dismissed = true
+        rules.setFindings([dismissedFinding])
+        await order.reset()
+
+        clock.advance(by: .seconds(1_800))
+        let beforeRestartedDeadline = try await coordinator.scanNow(reason: .periodic)
+        let beforeRestartedDeadlineOrder = await order.values
+        XCTAssertEqual(
+            beforeRestartedDeadlineOrder,
+            ["publish:\(beforeRestartedDeadline.id.rawValue)"]
+        )
+
+        await order.reset()
+        clock.advance(by: .seconds(1_800))
+        let atRestartedDeadline = try await coordinator.scanNow(reason: .periodic)
+        let atRestartedDeadlineOrder = await order.values
+        XCTAssertEqual(
+            atRestartedDeadlineOrder,
+            ["retention", "publish:\(atRestartedDeadline.id.rawValue)"]
+        )
     }
 
     func testAtomicRealStoreFailureKeepsScanDiskAndCoordinatorAtPriorWithoutPublishing()
@@ -554,7 +1020,7 @@ final class ScanServiceTests: XCTestCase {
             scanner: scanner,
             graphBuilder: FakeGraphBuilder(runs: []),
             ruleEvaluator: FixedFindingRuleEvaluator(finding: makeFinding(id: "finding:active")),
-            store: FakeStore(saveFailure: nil, order: OrderRecorder()),
+            store: FakeStore(saveFailure: nil, order: OrderRecorder(), clock: clock),
             clock: clock,
             eventPublisher: { _ in }
         )
@@ -584,7 +1050,7 @@ final class ScanServiceTests: XCTestCase {
             scanner: scanner,
             graphBuilder: FakeGraphBuilder(runs: []),
             ruleEvaluator: rules,
-            store: FakeStore(saveFailure: nil, order: OrderRecorder()),
+            store: FakeStore(saveFailure: nil, order: OrderRecorder(), clock: clock),
             clock: clock,
             eventPublisher: { _ in }
         )
@@ -688,8 +1154,8 @@ final class ScanServiceTests: XCTestCase {
     func testRuntimeCanStopAndRemoveSocketWhileInitialScanIsSuspended() async throws {
         let paths = try daemonTestPaths()
         let scanner = GatedScanner()
-        let store = FakeStore(saveFailure: nil, order: OrderRecorder())
         let clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        let store = FakeStore(saveFailure: nil, order: OrderRecorder(), clock: clock)
         let coordinator = ScanCoordinator(
             scanner: scanner,
             graphBuilder: FakeGraphBuilder(runs: []),
@@ -861,7 +1327,8 @@ private final class Harness: @unchecked Sendable {
         graphRuns: [AgentRun] = [],
         storeFailure: Error? = nil,
         initialSnapshot: RuntimeSnapshot? = nil,
-        clock: any Clock = TestClock(now: Date(timeIntervalSince1970: 100))
+        clock: any Clock = TestClock(now: Date(timeIntervalSince1970: 100)),
+        storeClock: (any Clock)? = nil
     ) {
         self.scanner = scanner ?? ImmediateScanner()
         self.graphRuns = graphRuns
@@ -869,7 +1336,8 @@ private final class Harness: @unchecked Sendable {
         store = FakeStore(
             saveFailure: storeFailure,
             initialSnapshot: initialSnapshot,
-            order: order
+            order: order,
+            clock: storeClock ?? clock
         )
     }
 
@@ -1067,27 +1535,33 @@ private actor FakeStore: GroundControlStoring {
     private let saveFailure: Error?
     private var retentionFailure: Error?
     private let order: OrderRecorder
+    private let clock: any Clock
     private(set) var latestSnapshotCallCount = 0
+    var persistedSnapshot: RuntimeSnapshot? { snapshot }
     init(
         saveFailure: Error?,
         initialSnapshot: RuntimeSnapshot? = nil,
-        order: OrderRecorder
+        order: OrderRecorder,
+        clock: any Clock = SystemClock()
     ) {
         self.saveFailure = saveFailure
         snapshot = initialSnapshot
         self.order = order
+        self.clock = clock
     }
     func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws {
         if let saveFailure { throw saveFailure }
         self.snapshot = snapshot
         await order.append("save:\(snapshot.id.rawValue)")
     }
-    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws {
+    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws -> Date {
+        let now = clock.now
         if let saveFailure { throw saveFailure }
         await order.append("save:\(snapshot.id.rawValue)")
         await order.append("retention")
         if let retentionFailure { throw retentionFailure }
         self.snapshot = snapshot
+        return now
     }
     func latestSnapshot() async throws -> RuntimeSnapshot? {
         latestSnapshotCallCount += 1
@@ -1096,12 +1570,14 @@ private actor FakeStore: GroundControlStoring {
     func savePlanMetadata(_: PlanEnvelope) async throws {}
     func saveReceipt(_: ActionReceipt) async throws {}
     func listReceipts(limit _: Int) async throws -> [ActionReceipt] { [] }
-    func applyRetention() async throws {
+    func applyRetention() async throws -> Date {
+        let now = clock.now
         await order.append("retention")
         if let retentionFailure { throw retentionFailure }
+        return now
     }
     func setRetentionFailure(_ error: Error?) { retentionFailure = error }
-    func resetLocalData() async throws {}
+    func resetLocalData() async throws { snapshot = nil }
 }
 
 private actor GatedLatestStore: GroundControlStoring {
@@ -1110,8 +1586,9 @@ private actor GatedLatestStore: GroundControlStoring {
     private(set) var latestSnapshotCallCount = 0
 
     func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws { self.snapshot = snapshot }
-    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws {
+    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws -> Date {
         self.snapshot = snapshot
+        return Date()
     }
 
     func latestSnapshot() async throws -> RuntimeSnapshot? {
@@ -1130,8 +1607,52 @@ private actor GatedLatestStore: GroundControlStoring {
     func savePlanMetadata(_: PlanEnvelope) async throws {}
     func saveReceipt(_: ActionReceipt) async throws {}
     func listReceipts(limit _: Int) async throws -> [ActionReceipt] { [] }
-    func applyRetention() async throws {}
+    func applyRetention() async throws -> Date { Date() }
     func resetLocalData() async throws {}
+}
+
+private actor GatedRetentionStore: GroundControlStoring {
+    private var snapshot: RuntimeSnapshot?
+    private var retentionContinuation: CheckedContinuation<Void, Never>?
+    private(set) var retentionCallCount = 0
+    private let order: OrderRecorder
+    private let clock: any Clock
+
+    init(order: OrderRecorder, clock: any Clock) {
+        self.order = order
+        self.clock = clock
+    }
+
+    func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws {
+        self.snapshot = snapshot
+    }
+
+    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws -> Date {
+        self.snapshot = snapshot
+        return clock.now
+    }
+
+    func latestSnapshot() async throws -> RuntimeSnapshot? { snapshot }
+    func savePlanMetadata(_: PlanEnvelope) async throws {}
+    func saveReceipt(_: ActionReceipt) async throws {}
+    func listReceipts(limit _: Int) async throws -> [ActionReceipt] { [] }
+
+    func applyRetention() async throws -> Date {
+        let appliedAt = clock.now
+        retentionCallCount += 1
+        await order.append("retention")
+        await withCheckedContinuation { continuation in
+            retentionContinuation = continuation
+        }
+        return appliedAt
+    }
+
+    func resumeRetention() {
+        retentionContinuation?.resume()
+        retentionContinuation = nil
+    }
+
+    func resetLocalData() async throws { snapshot = nil }
 }
 
 private actor OrderRecorder {
@@ -1139,6 +1660,43 @@ private actor OrderRecorder {
     var values: [String] { storage }
     func append(_ value: String) { storage.append(value) }
     func reset() { storage.removeAll() }
+}
+
+private final class ReadCountingClock: Clock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var wallTime: Date
+    private var reads = 0
+
+    init(now: Date) {
+        wallTime = now
+    }
+
+    var now: Date {
+        lock.withLock {
+            reads += 1
+            return wallTime
+        }
+    }
+
+    var nowReadCount: Int {
+        lock.withLock { reads }
+    }
+
+    func sleep(for _: Duration) async throws {}
+
+    func advance(by duration: Duration) {
+        lock.withLock {
+            wallTime.addTimeInterval(duration.timeIntervalForTests)
+        }
+    }
+}
+
+private extension Duration {
+    var timeIntervalForTests: TimeInterval {
+        let components = self.components
+        return TimeInterval(components.seconds)
+            + TimeInterval(components.attoseconds) / 1_000_000_000_000_000_000
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

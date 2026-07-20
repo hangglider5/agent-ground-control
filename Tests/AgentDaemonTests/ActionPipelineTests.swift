@@ -1142,14 +1142,15 @@ private actor PipelineStore: GroundControlStoring {
     }
 
     func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws { snapshotValue = snapshot }
-    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws {
+    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws -> Date {
         snapshotValue = snapshot
+        return Date()
     }
     func latestSnapshot() async throws -> RuntimeSnapshot? { snapshotValue }
     func savePlanMetadata(_ envelope: PlanEnvelope) async throws { savedPlan = envelope }
     func saveReceipt(_ receipt: ActionReceipt) async throws { receipts.append(receipt) }
     func listReceipts(limit: Int) async throws -> [ActionReceipt] { Array(receipts.prefix(limit)) }
-    func applyRetention() async throws {}
+    func applyRetention() async throws -> Date { Date() }
     func resetLocalData() async throws {
         resetCount += 1
         resetStarted = true

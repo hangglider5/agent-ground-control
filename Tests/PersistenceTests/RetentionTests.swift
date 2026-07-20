@@ -37,7 +37,7 @@ final class RetentionTests: PersistenceTestCase {
         failure.enable()
 
         do {
-            try await store.saveSnapshotApplyingRetention(attempted)
+            _ = try await store.saveSnapshotApplyingRetention(attempted)
             XCTFail("Expected the injected transaction failure")
         } catch {
             XCTAssertEqual(error as? SnapshotTransactionFailure, .expected)
@@ -78,9 +78,10 @@ final class RetentionTests: PersistenceTestCase {
         )
         let current = PersistenceFixtures.snapshot(id: "snapshot:current")
 
-        try await store.saveSnapshotApplyingRetention(current)
+        let retentionAppliedAt = try await store.saveSnapshotApplyingRetention(current)
 
         XCTAssertEqual(clock.readCount, 1)
+        XCTAssertEqual(retentionAppliedAt, PersistenceFixtures.now)
         XCTAssertEqual(
             try SQLiteProbe.texts(paths.databaseURL, "SELECT id FROM snapshots ORDER BY id"),
             [current.id.rawValue]
@@ -110,7 +111,7 @@ final class RetentionTests: PersistenceTestCase {
                 observedAt: clock.now.addingTimeInterval(-7 * 86_400 - 0.001)
             ))
 
-        try await store.applyRetention()
+        _ = try await store.applyRetention()
 
         XCTAssertEqual(
             try SQLiteProbe.texts(paths.databaseURL, "SELECT id FROM snapshots ORDER BY id"),
@@ -137,7 +138,7 @@ final class RetentionTests: PersistenceTestCase {
             PersistenceFixtures.receipt(id: "receipt:just-older", createdAt: older)
         )
 
-        try await store.applyRetention()
+        _ = try await store.applyRetention()
 
         XCTAssertEqual(
             try SQLiteProbe.texts(paths.databaseURL, "SELECT id FROM plan_metadata ORDER BY id"),
@@ -154,9 +155,10 @@ final class RetentionTests: PersistenceTestCase {
         let clock = CountingClock(now: PersistenceFixtures.now)
         let store = try GroundControlStore(paths: paths, clock: clock)
 
-        try await store.applyRetention()
+        let retentionAppliedAt = try await store.applyRetention()
 
         XCTAssertEqual(clock.readCount, 1)
+        XCTAssertEqual(retentionAppliedAt, PersistenceFixtures.now)
     }
 }
 

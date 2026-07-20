@@ -81,7 +81,27 @@ private final class LeaseCancellationFlag: @unchecked Sendable {
 public actor ScanCoordinator {
     private struct InFlight {
         let id: UUID
-        let task: Task<RuntimeSnapshot, Error>
+        let task: Task<ScanOutcome, Error>
+    }
+
+    private struct ScanOutcome {
+        let snapshot: RuntimeSnapshot
+        let persistence: PersistenceOutcome
+    }
+
+    private enum PersistenceOutcome {
+        case snapshotSaved(retentionAppliedAt: Date)
+        case retentionOnly(appliedAt: Date)
+        case skipped
+
+        var retentionAppliedAt: Date? {
+            switch self {
+            case .snapshotSaved(let appliedAt), .retentionOnly(let appliedAt):
+                appliedAt
+            case .skipped:
+                nil
+            }
+        }
     }
 
     private struct LeaseWaiter {
@@ -110,6 +130,7 @@ public actor ScanCoordinator {
     private var currentSnapshot: RuntimeSnapshot?
     private var periodicMaterialSnapshot: RuntimeSnapshot?
     private var periodicMaterialIsStable = false
+    private var lastRetentionAppliedAt: Date?
     private var periodicTask: Task<Void, Never>?
     private var periodicGeneration: UUID?
     private var periodicInterval: Duration?
@@ -341,9 +362,12 @@ public actor ScanCoordinator {
         let graphBuilder = self.graphBuilder
         let ruleEvaluator = self.ruleEvaluator
         let store = self.store
+        let clock = self.clock
         let logger = self.logger
         let currentSnapshot = self.currentSnapshot
-        let task = Task<RuntimeSnapshot, Error> {
+        let periodicMaterialBaseline = self.periodicMaterialSnapshot
+        let lastRetentionAppliedAt = self.lastRetentionAppliedAt
+        let task = Task<ScanOutcome, Error> {
             logger.info("scan_started")
             do {
                 let previous =
@@ -418,9 +442,16 @@ public actor ScanCoordinator {
                     capabilityErrors: batch.capabilityErrors,
                     adapterMetadata: adapterMetadata
                 )
-                try await Self.persistSnapshot(snapshot, to: store)
+                let persistence = try await Self.persistScanResult(
+                    snapshot,
+                    reason: reason,
+                    periodicMaterialBaseline: periodicMaterialBaseline,
+                    lastRetentionAppliedAt: lastRetentionAppliedAt,
+                    store: store,
+                    clock: clock
+                )
                 logger.info("scan_completed")
-                return snapshot
+                return ScanOutcome(snapshot: snapshot, persistence: persistence)
             } catch {
                 logger.error("scan_failed")
                 throw error
@@ -448,6 +479,7 @@ public actor ScanCoordinator {
         else {
             throw ScanCoordinatorError.findingNotFound
         }
+        let now = clock.now
         let findings = previous.findings.map { finding -> Finding in
             guard finding.id == findingID else { return finding }
             var dismissed = finding
@@ -455,7 +487,7 @@ public actor ScanCoordinator {
             return dismissed
         }
         let snapshot = try Self.canonicalSnapshot(
-            observedAt: clock.now,
+            observedAt: now,
             runs: previous.runs,
             resources: previous.resources,
             edges: previous.edges,
@@ -463,7 +495,7 @@ public actor ScanCoordinator {
             capabilityErrors: previous.capabilityErrors,
             adapterMetadata: previous.adapterMetadata
         )
-        try await Self.persistSnapshot(snapshot, to: store)
+        lastRetentionAppliedAt = try await Self.persistSnapshot(snapshot, to: store)
         currentSnapshot = snapshot
         updatePeriodicMaterialState(snapshot)
         await eventPublisher(.snapshotChanged(snapshot.id))
@@ -477,11 +509,13 @@ public actor ScanCoordinator {
         currentSnapshot = nil
         periodicMaterialSnapshot = nil
         periodicMaterialIsStable = false
+        lastRetentionAppliedAt = nil
     }
 
     public func installEmptySnapshotAfterDataReset() async throws -> RuntimeSnapshot {
+        let now = clock.now
         let snapshot = try Self.canonicalSnapshot(
-            observedAt: clock.now,
+            observedAt: now,
             runs: [],
             resources: [],
             edges: [],
@@ -489,7 +523,7 @@ public actor ScanCoordinator {
             capabilityErrors: [],
             adapterMetadata: []
         )
-        try await Self.persistSnapshot(snapshot, to: store)
+        lastRetentionAppliedAt = try await Self.persistSnapshot(snapshot, to: store)
         currentSnapshot = snapshot
         updatePeriodicMaterialState(snapshot)
         await eventPublisher(.snapshotChanged(snapshot.id))
@@ -538,14 +572,17 @@ public actor ScanCoordinator {
 
     private func awaitAndFinish(_ running: InFlight) async throws -> RuntimeSnapshot {
         do {
-            let snapshot = try await running.task.value
+            let outcome = try await running.task.value
             if inFlight?.id == running.id {
                 inFlight = nil
-                currentSnapshot = snapshot
-                updatePeriodicMaterialState(snapshot)
-                await eventPublisher(.snapshotChanged(snapshot.id))
+                currentSnapshot = outcome.snapshot
+                if let appliedAt = outcome.persistence.retentionAppliedAt {
+                    lastRetentionAppliedAt = appliedAt
+                }
+                updatePeriodicMaterialState(outcome.snapshot)
+                await eventPublisher(.snapshotChanged(outcome.snapshot.id))
             }
-            return snapshot
+            return outcome.snapshot
         } catch {
             if inFlight?.id == running.id { inFlight = nil }
             throw error
@@ -675,8 +712,38 @@ public actor ScanCoordinator {
     private static func persistSnapshot(
         _ snapshot: RuntimeSnapshot,
         to store: any GroundControlStoring
-    ) async throws {
+    ) async throws -> Date {
         try await store.saveSnapshotApplyingRetention(snapshot)
+    }
+
+    private static let retentionInterval: TimeInterval = 60 * 60
+
+    private static func persistScanResult(
+        _ snapshot: RuntimeSnapshot,
+        reason: ScanReason,
+        periodicMaterialBaseline: RuntimeSnapshot?,
+        lastRetentionAppliedAt: Date?,
+        store: any GroundControlStoring,
+        clock: any Clock
+    ) async throws -> PersistenceOutcome {
+        let materialSnapshot = periodicMaterialSnapshot(snapshot)
+        let isStablePeriodic =
+            reason == .periodic && periodicMaterialBaseline == materialSnapshot
+        guard isStablePeriodic else {
+            let appliedAt = try await persistSnapshot(snapshot, to: store)
+            return .snapshotSaved(retentionAppliedAt: appliedAt)
+        }
+
+        let now = clock.now
+        let retentionIsDue =
+            lastRetentionAppliedAt.map {
+                let elapsed = now.timeIntervalSince($0)
+                return elapsed < 0 || elapsed >= retentionInterval
+            } ?? true
+        guard retentionIsDue else { return .skipped }
+
+        let appliedAt = try await store.applyRetention()
+        return .retentionOnly(appliedAt: appliedAt)
     }
 
     private static func capabilityError(_ result: AdapterProbeResult) -> CapabilityError? {

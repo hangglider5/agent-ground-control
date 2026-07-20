@@ -4,12 +4,12 @@ import SystemSupport
 
 public protocol GroundControlStoring: Actor {
     func saveSnapshot(_ snapshot: RuntimeSnapshot) async throws
-    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws
+    func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws -> Date
     func latestSnapshot() async throws -> RuntimeSnapshot?
     func savePlanMetadata(_ envelope: PlanEnvelope) async throws
     func saveReceipt(_ receipt: ActionReceipt) async throws
     func listReceipts(limit: Int) async throws -> [ActionReceipt]
-    func applyRetention() async throws
+    func applyRetention() async throws -> Date
     func resetLocalData() async throws
 }
 
@@ -144,7 +144,7 @@ public actor GroundControlStore: GroundControlStoring {
         }
     }
 
-    public func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws {
+    public func saveSnapshotApplyingRetention(_ snapshot: RuntimeSnapshot) async throws -> Date {
         try PersistencePrivacyValidator.validate(snapshot)
         let payload = try JSONEncoder.groundControl.encode(snapshot)
         let now = clock.now
@@ -154,6 +154,7 @@ public actor GroundControlStore: GroundControlStoring {
             try Self.applyRetention(now: now, to: database)
             try hooks.beforeSnapshotCommit()
         }
+        return now
     }
 
     public func latestSnapshot() async throws -> RuntimeSnapshot? {
@@ -245,12 +246,13 @@ public actor GroundControlStore: GroundControlStoring {
         }
     }
 
-    public func applyRetention() async throws {
+    public func applyRetention() async throws -> Date {
         let now = clock.now
         let database = try requireDatabase()
         try database.transaction {
             try Self.applyRetention(now: now, to: database)
         }
+        return now
     }
 
     private static func writeSnapshot(

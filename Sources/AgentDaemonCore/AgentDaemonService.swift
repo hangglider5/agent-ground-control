@@ -378,7 +378,7 @@ extension DemoController: DemoControlling {}
 
 private actor UnavailableStore: GroundControlStoring {
     func saveSnapshot(_: RuntimeSnapshot) async throws { throw AgentDaemonServiceError.readOnly }
-    func saveSnapshotApplyingRetention(_: RuntimeSnapshot) async throws {
+    func saveSnapshotApplyingRetention(_: RuntimeSnapshot) async throws -> Date {
         throw AgentDaemonServiceError.readOnly
     }
     func latestSnapshot() async throws -> RuntimeSnapshot? { throw AgentDaemonServiceError.readOnly }
@@ -387,6 +387,6 @@ private actor UnavailableStore: GroundControlStoring {
     func listReceipts(limit _: Int) async throws -> [ActionReceipt] {
         throw AgentDaemonServiceError.readOnly
     }
-    func applyRetention() async throws { throw AgentDaemonServiceError.readOnly }
+    func applyRetention() async throws -> Date { throw AgentDaemonServiceError.readOnly }
     func resetLocalData() async throws { throw AgentDaemonServiceError.readOnly }
 }
