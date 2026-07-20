@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -euo pipefail
+umask 077
 
 usage() {
     echo "Usage: $0 --configuration debug|release --output <directory>" >&2
@@ -333,11 +334,23 @@ for PRODUCT in GroundControlApp agentd agentctl agent-fixture; do
 done
 
 APP="$STAGING_DIRECTORY/Agent Ground Control.app"
+# The transaction and compiler scratch stay behind the private 0700 transaction
+# root. Everything assembled from here is a public distribution artifact.
+umask 022
 /bin/mkdir -p \
     "$APP/Contents/MacOS" \
     "$APP/Contents/Resources" \
     "$APP/Contents/Library/LaunchAgents" \
     "$STAGING_DIRECTORY/bin"
+/bin/chmod 0755 \
+    "$STAGING_DIRECTORY" \
+    "$STAGING_DIRECTORY/bin" \
+    "$APP" \
+    "$APP/Contents" \
+    "$APP/Contents/MacOS" \
+    "$APP/Contents/Resources" \
+    "$APP/Contents/Library" \
+    "$APP/Contents/Library/LaunchAgents"
 
 /usr/bin/ditto "$BIN_DIRECTORY/GroundControlApp" "$APP/Contents/MacOS/GroundControlApp"
 /usr/bin/ditto "$BIN_DIRECTORY/agentd" "$APP/Contents/Resources/agentd"
@@ -348,6 +361,9 @@ APP="$STAGING_DIRECTORY/Agent Ground Control.app"
     Packaging/LaunchAgents/io.github.hangglider5.agent-ground-control.agentd.plist \
     "$APP/Contents/Library/LaunchAgents/io.github.hangglider5.agent-ground-control.agentd.plist"
 
+/bin/chmod 0644 \
+    "$APP/Contents/Info.plist" \
+    "$APP/Contents/Library/LaunchAgents/io.github.hangglider5.agent-ground-control.agentd.plist"
 /bin/chmod 0755 \
     "$APP/Contents/MacOS/GroundControlApp" \
     "$APP/Contents/Resources/agentd" \
@@ -381,6 +397,9 @@ else
     /usr/bin/codesign --force --options runtime \
         --entitlements Packaging/AgentGroundControl.entitlements --sign "$SIGN_IDENTITY" "$APP"
 fi
+
+/bin/chmod 0755 "$APP/Contents/_CodeSignature"
+/bin/chmod 0644 "$APP/Contents/_CodeSignature/CodeResources"
 
 /usr/bin/ditto "$APP/Contents/Resources/agentctl" "$STAGING_DIRECTORY/bin/agentctl"
 /bin/chmod 0755 "$STAGING_DIRECTORY/bin/agentctl"

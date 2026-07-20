@@ -322,6 +322,12 @@ require_equal() {
     [ "$actual" = "$expected" ] || fail "$label: expected '$expected', got '$actual'"
 }
 
+require_mode() {
+    local path="$1"
+    local expected="$2"
+    require_equal "$(/usr/bin/stat -f%Lp "$path")" "$expected" "mode for $path"
+}
+
 metric_from_log() {
     local name="$1"
     /usr/bin/awk -F= -v metric="$name" \
@@ -821,6 +827,26 @@ LAUNCH_AGENT="$APP/Contents/Library/LaunchAgents/io.github.hangglider5.agent-gro
 
 echo "[5/12] signatures, plists, modes, and entitlements"
 /usr/bin/codesign --verify --deep --strict "$APP"
+for directory in \
+    "dist" \
+    "dist/bin" \
+    "$APP" \
+    "$APP/Contents" \
+    "$APP/Contents/MacOS" \
+    "$APP/Contents/Resources" \
+    "$APP/Contents/Library" \
+    "$APP/Contents/Library/LaunchAgents" \
+    "$APP/Contents/_CodeSignature"
+do
+    require_mode "$directory" 755
+done
+for ordinary_file in \
+    "$APP/Contents/Info.plist" \
+    "$LAUNCH_AGENT" \
+    "$APP/Contents/_CodeSignature/CodeResources"
+do
+    require_mode "$ordinary_file" 644
+done
 for executable in \
     "$APP/Contents/MacOS/GroundControlApp" \
     "$APP/Contents/Resources/agentd" \
@@ -830,6 +856,7 @@ for executable in \
     "dist/bin/agentctl"
 do
     [ -x "$executable" ] || fail "required executable is missing: $executable"
+    require_mode "$executable" 755
     /usr/bin/codesign --verify --strict "$executable"
 done
 /usr/bin/plutil -lint \
@@ -907,6 +934,32 @@ Applications' "DMG root layout"
     && require_equal "$(/usr/bin/readlink "$DMG_MOUNT/Applications")" "/Applications" \
         "DMG Applications link"
 /usr/bin/codesign --verify --deep --strict "$DMG_MOUNT/Agent Ground Control.app"
+MOUNTED_APP="$DMG_MOUNT/Agent Ground Control.app"
+for directory in \
+    "$MOUNTED_APP" \
+    "$MOUNTED_APP/Contents" \
+    "$MOUNTED_APP/Contents/MacOS" \
+    "$MOUNTED_APP/Contents/Resources" \
+    "$MOUNTED_APP/Contents/Library" \
+    "$MOUNTED_APP/Contents/Library/LaunchAgents" \
+    "$MOUNTED_APP/Contents/_CodeSignature"
+do
+    require_mode "$directory" 755
+done
+require_mode "$MOUNTED_APP/Contents/Info.plist" 644
+require_mode \
+    "$MOUNTED_APP/Contents/Library/LaunchAgents/io.github.hangglider5.agent-ground-control.agentd.plist" \
+    644
+require_mode "$MOUNTED_APP/Contents/_CodeSignature/CodeResources" 644
+for executable in \
+    "$MOUNTED_APP/Contents/MacOS/GroundControlApp" \
+    "$MOUNTED_APP/Contents/Resources/agentd" \
+    "$MOUNTED_APP/Contents/Resources/agentctl" \
+    "$MOUNTED_APP/Contents/Resources/agent-fixture" \
+    "$MOUNTED_APP/Contents/Resources/agent-browser"
+do
+    require_mode "$executable" 755
+done
 /usr/bin/hdiutil detach -quiet "$DMG_MOUNT"
 DMG_ATTACHED=0
 

@@ -131,6 +131,38 @@ final class PackageLayoutTests: XCTestCase {
         let app = try PackageFixture.build()
         defer { app.removeOutput() }
 
+        for directory in [
+            "",
+            "Contents",
+            "Contents/MacOS",
+            "Contents/Resources",
+            "Contents/Library",
+            "Contents/Library/LaunchAgents",
+            "Contents/_CodeSignature",
+        ] {
+            XCTAssertEqual(try app.mode(directory), 0o755, directory)
+        }
+        for file in [
+            "Contents/Info.plist",
+            "Contents/Library/LaunchAgents/"
+                + "io.github.hangglider5.agent-ground-control.agentd.plist",
+            "Contents/_CodeSignature/CodeResources",
+        ] {
+            XCTAssertEqual(try app.mode(file), 0o644, file)
+        }
+        for executable in [
+            "Contents/MacOS/GroundControlApp",
+            "Contents/Resources/agentd",
+            "Contents/Resources/agentctl",
+            "Contents/Resources/agent-fixture",
+            "Contents/Resources/agent-browser",
+        ] {
+            XCTAssertEqual(try app.mode(executable), 0o755, executable)
+        }
+        XCTAssertEqual(try app.outputMode(""), 0o755)
+        XCTAssertEqual(try app.outputMode("bin"), 0o755)
+        XCTAssertEqual(try app.outputMode("bin/agentctl"), 0o755)
+
         XCTAssertTrue(app.exists("Contents/MacOS/GroundControlApp"))
         XCTAssertTrue(app.exists("Contents/Resources/agentd"))
         XCTAssertTrue(app.exists("Contents/Resources/agentctl"))
@@ -550,7 +582,7 @@ private enum PackageFixture {
         let result = try ScriptRunner.run(
             executable: URL(fileURLWithPath: "/bin/bash"),
             arguments: [
-                script.path,
+                "-c", "umask 077; exec \"$@\"", "agc-package-test", script.path,
                 "--configuration", "debug",
                 "--output", output.path,
             ],
@@ -983,6 +1015,43 @@ private enum DMGVerifier {
             "Agent Ground Control.app",
             isDirectory: true
         )
+        for directory in [
+            "",
+            "Contents",
+            "Contents/MacOS",
+            "Contents/Resources",
+            "Contents/Library",
+            "Contents/Library/LaunchAgents",
+            "Contents/_CodeSignature",
+        ] {
+            let url = directory.isEmpty ? mountedApp : mountedApp.appendingPathComponent(directory)
+            XCTAssertEqual(try posixMode(at: url), 0o755, directory)
+        }
+        for file in [
+            "Contents/Info.plist",
+            "Contents/Library/LaunchAgents/"
+                + "io.github.hangglider5.agent-ground-control.agentd.plist",
+            "Contents/_CodeSignature/CodeResources",
+        ] {
+            XCTAssertEqual(
+                try posixMode(at: mountedApp.appendingPathComponent(file)),
+                0o644,
+                file
+            )
+        }
+        for executable in [
+            "Contents/MacOS/GroundControlApp",
+            "Contents/Resources/agentd",
+            "Contents/Resources/agentctl",
+            "Contents/Resources/agent-fixture",
+            "Contents/Resources/agent-browser",
+        ] {
+            XCTAssertEqual(
+                try posixMode(at: mountedApp.appendingPathComponent(executable)),
+                0o755,
+                executable
+            )
+        }
         let appSignature = try ScriptRunner.run(
             executable: URL(fileURLWithPath: "/usr/bin/codesign"),
             arguments: ["--verify", "--deep", "--strict", mountedApp.path],
@@ -1263,6 +1332,14 @@ private struct PackagedApp {
         FileManager.default.fileExists(atPath: output.appendingPathComponent(path).path)
     }
 
+    func mode(_ path: String) throws -> Int {
+        try mode(at: path.isEmpty ? root : root.appendingPathComponent(path))
+    }
+
+    func outputMode(_ path: String) throws -> Int {
+        try mode(at: path.isEmpty ? output : output.appendingPathComponent(path))
+    }
+
     func transactionResidue() throws -> [String] {
         let prefix = ".\(output.lastPathComponent).stage."
         return try FileManager.default.contentsOfDirectory(
@@ -1386,6 +1463,15 @@ private struct PackagedApp {
         )
         return try XCTUnwrap(object as? [String: Any])
     }
+
+    private func mode(at url: URL) throws -> Int {
+        try posixMode(at: url)
+    }
+}
+
+private func posixMode(at url: URL) throws -> Int {
+    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+    return try XCTUnwrap(attributes[.posixPermissions] as? NSNumber).intValue & 0o7777
 }
 
 private func availableLoopbackPort() throws -> UInt16 {
