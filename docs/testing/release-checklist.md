@@ -10,7 +10,7 @@
 
 ## Product acceptance
 
-- [x] Full warning-as-error release gate passes twice from implementation code commit `4dfac44`.
+- [x] Full warning-as-error release gate passes twice from final distribution commit `db33b80`.
 - [x] Codex, OpenClaw, and Hermes capability/fallback labels are visible and truthful.
 - [x] Demo Lab complete-suite teardown leaves no fixture process, port, socket, or temp root.
 - [x] Privacy persistence acceptance and sanitized runtime network evidence pass.
@@ -19,10 +19,10 @@
 
 Fresh packaged-idle evidence on 2026-07-20 used 300 one-second samples per run:
 
-- Pass 1: agentd average CPU 0.454333%, combined peak RSS 101,613,568 bytes,
-  DMG 3,708,915 bytes (`05b4a030…b63fd`).
-- Pass 2: agentd average CPU 0.429667%, combined peak RSS 101,695,488 bytes,
-  DMG 3,708,860 bytes (`bb50e7fc…a52fd`).
+- Pass 1: agentd average CPU 0.374333%, combined peak RSS 96,796,672 bytes,
+  DMG 3,708,912 bytes (`b49de38a…87019`).
+- Pass 2: agentd average CPU 0.385667%, combined peak RSS 99,811,328 bytes,
+  DMG 3,708,923 bytes (`83d621ce…14d0b`).
 
 ## Submission
 

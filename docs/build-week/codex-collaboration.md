@@ -30,14 +30,19 @@
 - **2026-07-20 — Idle efficiency:** periodic scans skip redundant snapshot persistence, port
   discovery is scoped to observed candidate processes, stable process identities reuse resource
   IDs, and scan-local buffers/material snapshots are reused without heuristic process filtering.
-- **2026-07-20 — Release gate:** two fresh 300-sample, five-minute packaged runs passed from
-  implementation code commit `4dfac44`. `agentd` averaged 0.454333% and 0.429667% idle CPU; App +
-  daemon peaked at 101,613,568 and 101,695,488 bytes RSS. Both DMGs were about 3.71 MB.
+- **2026-07-20 — Distribution modes:** an independent review found that the private packaging
+  umask leaked into public artifacts. The packager now keeps its transaction private while
+  emitting `0755` directories/executables and `0644` ordinary files; raw App and mounted-DMG
+  modes are exact release-gate requirements.
+- **2026-07-20 — Release gate:** two fresh 300-sample, five-minute packaged runs passed from final
+  distribution commit `db33b80`. `agentd` averaged 0.374333% and 0.385667% idle CPU; App + daemon
+  peaked at 96,796,672 and 99,811,328 bytes RSS. Both DMGs were about 3.71 MB.
 - **2026-07-20 — Final system smoke:** the exact final helper registered and ran from
   `/Applications`, exposed a private `0600` socket, and returned `connected: true` through the
   shipped CLI. An updated executable initially encountered a stale BTM/LWCR record; a deliberate
-  unregister/re-register created a fresh record, after which original `0700` bundle permissions
-  passed a controlled helper restart. Final unregister removed the job, process, and socket.
+  unregister/re-register created a fresh record. The final `db33b80` package then repeated the
+  full run/unregister proof with public distribution modes. Final unregister removed the job,
+  process, and socket.
 
 ## How Codex and GPT-5.6 contributed
 
