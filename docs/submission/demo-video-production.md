@@ -87,13 +87,19 @@ The requested 14-second opening uses only restrained vector nodes and the sequen
 resources remained → evidence graph → safety gate → product promise.” It intentionally contains
 no fake UI, terminal output, metrics, logos, or generated audio.
 
-### HeyGen option
+### HeyGen narration asset
 
-Use only if the real-capture assembly needs a human or narrated closing bridge. The best matching
-available landscape style is **OS X** (`16:9`); avoid the portrait iOS style and VHS effects. A
-stock presenter is not required. If used, keep the insert under ten seconds and restrict it to the
-Codex/GPT-5.6 build contribution—not a product demonstration. Generate only after approving the
-rough cut so it does not introduce a second visual or vocal identity unnecessarily.
+The approved narration was synthesized as a voice-only WAV with the understated **Smooth Dev**
+English voice. No avatar or generated product UI is used.
+
+- Local file: `dist/video/agent-ground-control-heygen-voiceover.wav`
+- Duration: 155.193469 seconds
+- SHA-256: `6ced77c5ac22049d29e7a774e818488312b5b48eba284610686632a7478f4235`
+
+The duration fits the 2:45–2:55 edit when narration begins over the VideoZero opening and the
+final title card holds after the last spoken line. If the voice sounds less credible than a clean
+human read in the rough cut, replace it; do not mix two narrator identities. A stock presenter is
+not required and should not be added.
 
 ## Export acceptance
 
