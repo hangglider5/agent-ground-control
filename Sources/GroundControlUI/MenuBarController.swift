@@ -9,6 +9,7 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
     private let model: AppModel
     private let statusItem: NSStatusItem
     private let popover: NSPopover
+    private let terminateApplication: @MainActor () -> Void
     private let signposter = OSSignposter(
         subsystem: "io.github.hangglider5.agent-ground-control",
         category: "popover"
@@ -17,8 +18,12 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
     private var popoverInteractiveInterval: OSSignpostIntervalState?
     private var subscriptions: Set<AnyCancellable> = []
 
-    public init(model: AppModel) {
+    public init(
+        model: AppModel,
+        terminateApplication: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
+    ) {
         self.model = model
+        self.terminateApplication = terminateApplication
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         popover = NSPopover()
         super.init()
@@ -52,6 +57,10 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
 
     func closeInspector() {
         inspectorController?.close()
+    }
+
+    func quit() {
+        terminateApplication()
     }
 
     @objc private func togglePopover(_ sender: Any?) {
@@ -92,6 +101,9 @@ public final class MenuBarController: NSObject, NSPopoverDelegate, NSWindowDeleg
                     guard let self else { return }
                     self.model.inspectFinding(finding)
                     self.showInspector()
+                },
+                onQuit: { [weak self] in
+                    self?.quit()
                 }
             )
         )

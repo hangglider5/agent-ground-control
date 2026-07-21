@@ -180,6 +180,23 @@ struct AppModelTests {
     }
 
     @Test
+    func quitUsesInjectedApplicationTerminationHandler() {
+        _ = NSApplication.shared
+        let model = AppModel(
+            client: FakeDaemonClient(snapshot: .fixture()),
+            startsImmediately: false
+        )
+        var quitRequested = false
+        let controller = MenuBarController(model: model) {
+            quitRequested = true
+        }
+
+        controller.quit()
+
+        #expect(quitRequested)
+    }
+
+    @Test
     func popoverRunPreviewIsBoundedSoAttentionRemainsVisible() async {
         let runs = (0..<6).map {
             AgentRun.fixture(id: "run-\($0)", displayName: "Run \($0)")

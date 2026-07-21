@@ -195,7 +195,12 @@ final class PerformancePrivacyTests: XCTestCase {
             )
         )
         let model = AppModel(client: client, startsImmediately: false)
-        let view = PopoverView(model: model, onOpenInspector: { _ in }, onInspectFinding: { _ in })
+        let view = PopoverView(
+            model: model,
+            onOpenInspector: { _ in },
+            onInspectFinding: { _ in },
+            onQuit: {}
+        )
         let controller = NSHostingController(rootView: view)
         controller.loadView()
         controller.view.frame = NSRect(x: 0, y: 0, width: 390, height: 620)
