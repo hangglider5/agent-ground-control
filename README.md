@@ -20,7 +20,9 @@ notarized production release. It is the exact package exercised by the release g
 installed-app smoke test. Verify its SHA-256 against the checksum published with the GitHub
 Release before opening it.
 
-1. Open `dist/Agent-Ground-Control.dmg`.
+1. Download `Agent-Ground-Control.dmg` and `SHA256SUMS` from the
+   [Build Week GitHub Release](https://github.com/hangglider5/agent-ground-control/releases/tag/v0.1.0-build-week),
+   then open the DMG.
 2. Drag **Agent Ground Control.app** to `/Applications`.
 3. Open the app from `/Applications`.
 4. If macOS says that the developer cannot be verified, choose **Done**, open **System Settings →

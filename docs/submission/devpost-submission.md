@@ -205,15 +205,20 @@ and source-build instructions are provided in the repository.
 
 ## Submission links and required fields
 
-- Public repository: `[PUBLIC_GITHUB_REPOSITORY_URL]`
-- GitHub Release / evaluation DMG: `[GITHUB_RELEASE_URL]`
+- Public repository: <https://github.com/hangglider5/agent-ground-control>
+- GitHub Release / evaluation DMG:
+  <https://github.com/hangglider5/agent-ground-control/releases/tag/v0.1.0-build-week>
 - Evaluation DMG SHA-256:
   `83d621ce867eb93faecb2632535ee3c79a7eda3e8fe7b6fe00c23823fdc14d0b`
 - Demo video (public, under three minutes, with audio): `[PUBLIC_YOUTUBE_VIDEO_URL]`
-- Installation and judge guide: `[PUBLIC_JUDGE_GUIDE_URL]`
-- Test and release evidence: `[PUBLIC_RELEASE_CHECKLIST_URL]`
-- Architecture image: `[PUBLIC_ARCHITECTURE_IMAGE_URL]`
-- Codex collaboration record: `[PUBLIC_CODEX_COLLABORATION_URL]`
+- Installation and judge guide:
+  <https://github.com/hangglider5/agent-ground-control/blob/main/docs/testing/judge-guide.md>
+- Test and release evidence:
+  <https://github.com/hangglider5/agent-ground-control/blob/main/docs/testing/release-checklist.md>
+- Architecture image:
+  <https://raw.githubusercontent.com/hangglider5/agent-ground-control/main/assets/design/agent-ground-control/architecture-v2.png>
+- Codex collaboration record:
+  <https://github.com/hangglider5/agent-ground-control/blob/main/docs/build-week/codex-collaboration.md>
 - Codex `/feedback` Session ID: `[PASTE_THE_REAL_FEEDBACK_SESSION_ID_HERE]`
 
 Do not substitute a task UUID, thread URL, or invented value for the `/feedback` Session ID. Run
