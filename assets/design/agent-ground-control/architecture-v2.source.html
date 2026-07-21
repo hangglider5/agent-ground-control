@@ -1,0 +1,259 @@
+<div id="ground-control-architecture-v2">
+  <style>
+    #ground-control-architecture-v2 .toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 1rem;
+    }
+    #ground-control-architecture-v2 .toolbar-copy { min-width: 16rem; flex: 1; }
+    #ground-control-architecture-v2 .save-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+    #ground-control-architecture-v2 .save-button {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      padding: 0.5rem 0.75rem;
+      font: inherit;
+      cursor: pointer;
+    }
+    #ground-control-architecture-v2 .save-button:hover { border-color: var(--accent); }
+    #ground-control-architecture-v2 .principles {
+      display: flex;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+      margin-bottom: 1rem;
+    }
+    #ground-control-architecture-v2 .principle {
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.35rem 0.7rem;
+      color: var(--text-secondary);
+      background: var(--bg-secondary);
+      font-size: 0.82rem;
+    }
+    #ground-control-architecture-v2 .diagram-shell {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 0.75rem;
+      margin-bottom: 1.25rem;
+    }
+    #ground-control-architecture-v2 svg { display: block; width: 100%; height: auto; }
+    #ground-control-architecture-v2 .arch-bg { fill: var(--bg-secondary); }
+    #ground-control-architecture-v2 .lane { fill: var(--bg-primary); stroke: var(--border); stroke-width: 1.5; }
+    #ground-control-architecture-v2 .node { fill: var(--bg-secondary); stroke: var(--border); stroke-width: 1.5; }
+    #ground-control-architecture-v2 .node-accent { fill: var(--selected-bg); stroke: var(--accent); stroke-width: 2; }
+    #ground-control-architecture-v2 .node-safe { fill: color-mix(in srgb, var(--success) 12%, var(--bg-secondary)); stroke: var(--success); stroke-width: 2; }
+    #ground-control-architecture-v2 .node-warn { fill: color-mix(in srgb, var(--warning) 12%, var(--bg-secondary)); stroke: var(--warning); stroke-width: 2; }
+    #ground-control-architecture-v2 .node-muted { fill: var(--bg-primary); stroke: var(--text-tertiary); stroke-width: 1.5; }
+    #ground-control-architecture-v2 .node-optional { fill: var(--bg-primary); stroke: var(--text-tertiary); stroke-width: 1.5; stroke-dasharray: 6 5; }
+    #ground-control-architecture-v2 .boundary { fill: none; stroke: var(--warning); stroke-width: 2; stroke-dasharray: 7 6; }
+    #ground-control-architecture-v2 .edge { fill: none; stroke: var(--text-tertiary); stroke-width: 2; marker-end: url(#arrow-v2); }
+    #ground-control-architecture-v2 .edge-control { fill: none; stroke: var(--accent); stroke-width: 2.5; marker-end: url(#arrow-accent-v2); }
+    #ground-control-architecture-v2 .edge-dashed { fill: none; stroke: var(--text-tertiary); stroke-width: 1.8; stroke-dasharray: 6 5; marker-end: url(#arrow-v2); }
+    #ground-control-architecture-v2 .title { fill: var(--text-primary); font: 600 19px system-ui, -apple-system, sans-serif; }
+    #ground-control-architecture-v2 .lane-title { fill: var(--text-secondary); font: 600 13px system-ui, -apple-system, sans-serif; letter-spacing: 1px; }
+    #ground-control-architecture-v2 .node-title { fill: var(--text-primary); font: 600 15px system-ui, -apple-system, sans-serif; }
+    #ground-control-architecture-v2 .node-copy { fill: var(--text-secondary); font: 400 12px system-ui, -apple-system, sans-serif; }
+    #ground-control-architecture-v2 .tiny { fill: var(--text-secondary); font: 400 11px system-ui, -apple-system, sans-serif; }
+    #ground-control-architecture-v2 .warning-copy { fill: var(--warning); font: 600 12px system-ui, -apple-system, sans-serif; }
+    #ground-control-architecture-v2 .options { margin-top: 1rem; }
+    @media (max-width: 640px) {
+      #ground-control-architecture-v2 .diagram-shell { overflow-x: auto; }
+      #ground-control-architecture-v2 svg { min-width: 900px; }
+    }
+  </style>
+
+  <div class="toolbar">
+    <div class="toolbar-copy">
+      <h2>修订架构：不复制 Codex UI，运行时不依赖 LLM</h2>
+      <p class="subtitle">产品 UI 管任务；Ground Control 管机器。核心完全确定性、离线可用。</p>
+    </div>
+    <div class="save-actions" aria-label="保存修订架构图">
+      <button class="save-button" type="button" onclick="downloadGroundControlArchitectureV2('svg')">保存 SVG</button>
+      <button class="save-button" type="button" onclick="downloadGroundControlArchitectureV2('png')">保存 PNG</button>
+    </div>
+  </div>
+
+  <div class="principles" aria-label="产品原则">
+    <span class="principle">No API key</span>
+    <span class="principle">No account</span>
+    <span class="principle">No transcript collection</span>
+    <span class="principle">Offline core</span>
+    <span class="principle">Unknown never auto-cleans</span>
+  </div>
+
+  <div class="diagram-shell">
+    <svg id="architecture-svg-v2" viewBox="0 0 1240 780" role="img" aria-labelledby="architecture-title-v2 architecture-desc-v2">
+      <title id="architecture-title-v2">Agent Ground Control revised architecture without runtime LLM dependency</title>
+      <desc id="architecture-desc-v2">Existing agent product interfaces remain responsible for subagent lists and logs. Ground Control reads only identity metadata plus macOS runtime evidence, builds a deterministic resource graph, classifies health and leftovers, and provides safe local actions through a menu bar app and CLI. An optional user-triggered export to an installed Codex client is outside the core and has no execution authority.</desc>
+      <defs>
+        <marker id="arrow-v2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--text-tertiary)" />
+        </marker>
+        <marker id="arrow-accent-v2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent)" />
+        </marker>
+      </defs>
+      <rect class="arch-bg" x="0" y="0" width="1240" height="780" rx="16" />
+
+      <rect class="lane" x="25" y="45" width="1190" height="150" rx="16" />
+      <text class="lane-title" x="50" y="76">AGENT PRODUCT CONTROL PLANE — EXISTING UI OWNS THIS</text>
+      <text class="title" x="50" y="105">任务、子 Agent、状态摘要与日志</text>
+
+      <rect class="node-muted" x="50" y="125" width="215" height="50" rx="11" />
+      <text class="node-title" x="74" y="155">Codex UI</text>
+      <text class="tiny" x="145" y="155">Subagents · task logs</text>
+      <rect class="node-muted" x="290" y="125" width="215" height="50" rx="11" />
+      <text class="node-title" x="314" y="155">OpenClaw UI</text>
+      <text class="tiny" x="407" y="155">profiles · gateway</text>
+      <rect class="node-muted" x="530" y="125" width="215" height="50" rx="11" />
+      <text class="node-title" x="554" y="155">Hermes UI</text>
+      <text class="tiny" x="631" y="155">sessions · tools</text>
+      <rect class="node-warn" x="815" y="116" width="365" height="68" rx="12" />
+      <text class="node-title" x="840" y="144">明确不做</text>
+      <text class="node-copy" x="840" y="165">不重建子 Agent 列表 · 不展示 transcript · 不做 token dashboard</text>
+
+      <path class="boundary" d="M 25 218 L 1215 218" />
+      <text class="warning-copy" x="455" y="211">GROUND CONTROL 只跨过边界读取最少身份信息，不复制日志内容</text>
+
+      <rect class="lane" x="25" y="240" width="355" height="485" rx="16" />
+      <text class="lane-title" x="50" y="272">MACHINE RUNTIME TRUTH</text>
+      <text class="title" x="50" y="301">macOS 只读证据</text>
+
+      <rect class="node" x="50" y="326" width="305" height="118" rx="13" />
+      <text class="node-title" x="75" y="357">Native Observers</text>
+      <text class="node-copy" x="75" y="383">进程树 · parent · cwd · CPU · RSS</text>
+      <text class="node-copy" x="75" y="407">监听端口 · launchd service · open files</text>
+      <text class="node-copy" x="75" y="431">Git worktree · dirty 状态 · 生命周期时间</text>
+
+      <rect class="node" x="50" y="470" width="305" height="156" rx="13" />
+      <text class="node-title" x="75" y="501">Identity-only Adapters</text>
+      <text class="node-copy" x="75" y="527">Codex：thread / turn / app-server ID</text>
+      <text class="node-copy" x="75" y="551">OpenClaw：gateway / launchd label / profile</text>
+      <text class="node-copy" x="75" y="575">Hermes：session ID / JSON-RPC / browser ID</text>
+      <text class="tiny" x="75" y="603">读取标识符与健康端点；不保存 prompt、回复或完整日志</text>
+
+      <rect class="node-muted" x="50" y="650" width="305" height="52" rx="11" />
+      <text class="node-title" x="75" y="680">Generic Fallback</text>
+      <text class="node-copy" x="195" y="680">未知 Agent 只显示系统资源</text>
+
+      <path class="edge" d="M 380 386 C 420 386, 420 404, 455 404" />
+      <path class="edge" d="M 380 548 C 420 548, 420 460, 455 460" />
+
+      <rect class="lane" x="410" y="240" width="390" height="485" rx="16" />
+      <text class="lane-title" x="435" y="272">DETERMINISTIC CORE</text>
+      <text class="title" x="435" y="301">归因、判断与冲突检测</text>
+
+      <rect class="node-accent" x="455" y="345" width="300" height="155" rx="14" />
+      <text class="node-title" x="480" y="378">Resource Ownership Graph</text>
+      <text class="node-copy" x="480" y="405">Agent Run → process / MCP / browser</text>
+      <text class="node-copy" x="480" y="429">→ port / service / worktree</text>
+      <text class="node-copy" x="480" y="453">每条边都有来源、时间和置信度</text>
+      <text class="node-copy" x="480" y="477">同一资源可暴露跨 Agent 所有权冲突</text>
+
+      <path class="edge" d="M 605 500 L 605 530" />
+      <rect class="node" x="455" y="530" width="300" height="140" rx="14" />
+      <text class="node-title" x="480" y="562">Rule Engine</text>
+      <text class="node-copy" x="480" y="588">Active · Idle · Unhealthy · Orphaned · Unknown</text>
+      <text class="node-copy" x="480" y="612">Findings：端口冲突 · 僵尸子树 · dirty worktree</text>
+      <text class="node-copy" x="480" y="636">规则版本化、可测试、同样输入得到同样结果</text>
+      <text class="tiny" x="480" y="657">没有模型判断路径</text>
+
+      <path class="edge" d="M 800 430 C 840 430, 840 350, 875 350" />
+      <path class="edge-control" d="M 800 600 C 840 600, 840 570, 875 570" />
+
+      <rect class="lane" x="830" y="240" width="385" height="485" rx="16" />
+      <text class="lane-title" x="855" y="272">LOCAL SURFACES &amp; CONTROL</text>
+      <text class="title" x="855" y="301">看机器、处理机器</text>
+
+      <rect class="node" x="875" y="326" width="305" height="118" rx="14" />
+      <text class="node-title" x="900" y="358">Menu Bar App + agentctl</text>
+      <text class="node-copy" x="900" y="384">Agent Run 的资源占用、归属与健康</text>
+      <text class="node-copy" x="900" y="408">跨 Agent 端口 / worktree / service 冲突</text>
+      <text class="node-copy" x="900" y="432">不显示对话日志</text>
+
+      <rect class="node-safe" x="875" y="500" width="305" height="148" rx="14" />
+      <text class="node-title" x="900" y="532">Safety Gate + Native Executor</text>
+      <text class="node-copy" x="900" y="558">Preview 影响范围 → 重新验证身份</text>
+      <text class="node-copy" x="900" y="582">Active / Unknown 拒绝 → 用户确认</text>
+      <text class="node-copy" x="900" y="606">官方 control API 优先，进程信号兜底</text>
+      <text class="node-copy" x="900" y="630">本地操作收据 · 无后台自动删除</text>
+
+      <rect class="node-optional" x="875" y="670" width="305" height="38" rx="10" />
+      <text class="tiny" x="895" y="694">可选：用户主动把脱敏快照交给已安装的 Codex；核心不依赖、无执行权</text>
+      <path class="edge-dashed" d="M 1028 670 L 1028 648" />
+    </svg>
+  </div>
+
+  <div class="options">
+    <div class="option" data-choice="approve-architecture-v2" onclick="toggleSelect(this)">
+      <div class="letter">A</div>
+      <div class="content">
+        <h3>认可修订架构</h3>
+        <p>确定性离线核心；不重复 Agent UI；Codex 只作为可选手动交接。</p>
+      </div>
+    </div>
+    <div class="option" data-choice="revise-architecture-v2" onclick="toggleSelect(this)">
+      <div class="letter">B</div>
+      <div class="content">
+        <h3>仍需调整</h3>
+        <p>在终端说明需要删除或改变的部分。</p>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    async function downloadGroundControlArchitectureV2(format) {
+      const sourceSvg = document.getElementById('architecture-svg-v2');
+      const clone = sourceSvg.cloneNode(true);
+      const theme = getComputedStyle(document.documentElement);
+      const variables = [
+        '--bg-primary', '--bg-secondary', '--border', '--text-primary',
+        '--text-secondary', '--text-tertiary', '--accent', '--success',
+        '--warning', '--selected-bg'
+      ];
+      clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      clone.setAttribute('style', variables.map((name) => `${name}:${theme.getPropertyValue(name).trim()}`).join(';'));
+      const serialized = new XMLSerializer().serializeToString(clone);
+      const svgBlob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
+
+      if (format === 'svg') {
+        saveGroundControlArchitectureV2Blob(svgBlob, 'agent-ground-control-architecture-v2.svg');
+        return;
+      }
+
+      const url = URL.createObjectURL(svgBlob);
+      const image = new Image();
+      image.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 2480;
+        canvas.height = 1560;
+        const context = canvas.getContext('2d');
+        context.fillStyle = theme.getPropertyValue('--bg-secondary').trim();
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob((blob) => {
+          if (blob) saveGroundControlArchitectureV2Blob(blob, 'agent-ground-control-architecture-v2.png');
+          URL.revokeObjectURL(url);
+        }, 'image/png');
+      };
+      image.src = url;
+    }
+
+    function saveGroundControlArchitectureV2Blob(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  </script>
+</div>

@@ -1,0 +1,11 @@
+.DS_Store
+.build/
+.swiftpm/
+.superpowers/
+.worktrees/
+DerivedData/
+dist/
+artifacts/release/*
+!artifacts/release/.gitignore
+artifacts/task-9/agent-ground-control-status-dark.png
+artifacts/task-9/agent-ground-control-status-light.png

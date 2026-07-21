@@ -1,0 +1,464 @@
+<div id="ground-control-interaction-v1">
+  <style>
+    #ground-control-interaction-v1 .intro {
+      display: flex;
+      justify-content: space-between;
+      align-items: end;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 1rem;
+    }
+    #ground-control-interaction-v1 .auto-save {
+      color: var(--text-secondary);
+      font-size: 0.82rem;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.35rem 0.7rem;
+      background: var(--bg-secondary);
+    }
+    #ground-control-interaction-v1 .desktop {
+      position: relative;
+      min-height: 760px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      background:
+        radial-gradient(circle at 22% 12%, color-mix(in srgb, var(--accent) 16%, transparent) 0, transparent 35%),
+        radial-gradient(circle at 88% 78%, color-mix(in srgb, var(--success) 10%, transparent) 0, transparent 34%),
+        var(--bg-primary);
+      margin-bottom: 1.25rem;
+    }
+    #ground-control-interaction-v1 .menubar {
+      height: 34px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0 0.85rem;
+      color: var(--text-primary);
+      border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+      background: color-mix(in srgb, var(--bg-secondary) 82%, transparent);
+      backdrop-filter: blur(18px);
+      font-size: 0.78rem;
+    }
+    #ground-control-interaction-v1 .menu-left,
+    #ground-control-interaction-v1 .menu-right {
+      display: flex;
+      gap: 0.9rem;
+      align-items: center;
+    }
+    #ground-control-interaction-v1 .gc-menu-icon {
+      display: inline-flex;
+      gap: 0.38rem;
+      align-items: center;
+      font-weight: 600;
+    }
+    #ground-control-interaction-v1 .pulse {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--warning);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 20%, transparent);
+    }
+    #ground-control-interaction-v1 .window-row {
+      display: grid;
+      grid-template-columns: minmax(300px, 390px) minmax(520px, 1fr);
+      gap: 1.1rem;
+      align-items: start;
+      padding: 1.2rem;
+    }
+    #ground-control-interaction-v1 .app-window {
+      overflow: hidden;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: color-mix(in srgb, var(--bg-secondary) 94%, transparent);
+      box-shadow: 0 18px 50px color-mix(in srgb, var(--text-primary) 16%, transparent);
+      color: var(--text-primary);
+    }
+    #ground-control-interaction-v1 .window-titlebar {
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0 0.9rem;
+      border-bottom: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg-primary) 72%, var(--bg-secondary));
+    }
+    #ground-control-interaction-v1 .traffic {
+      display: flex;
+      gap: 6px;
+    }
+    #ground-control-interaction-v1 .traffic span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--text-tertiary);
+      opacity: 0.55;
+    }
+    #ground-control-interaction-v1 .window-name { font-size: 0.8rem; font-weight: 600; }
+    #ground-control-interaction-v1 .title-action {
+      font-size: 0.74rem;
+      color: var(--text-secondary);
+    }
+    #ground-control-interaction-v1 .popover-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 1rem 1rem 0.75rem;
+    }
+    #ground-control-interaction-v1 .eyebrow {
+      color: var(--text-secondary);
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+    #ground-control-interaction-v1 .headline {
+      margin-top: 0.2rem;
+      font-size: 1.15rem;
+      font-weight: 650;
+    }
+    #ground-control-interaction-v1 .summary-copy {
+      margin-top: 0.2rem;
+      color: var(--text-secondary);
+      font-size: 0.8rem;
+    }
+    #ground-control-interaction-v1 .attention-count {
+      min-width: 46px;
+      text-align: center;
+      color: var(--warning);
+      font-size: 0.78rem;
+    }
+    #ground-control-interaction-v1 .attention-count strong {
+      display: block;
+      font-size: 1.35rem;
+      line-height: 1;
+    }
+    #ground-control-interaction-v1 .section-label {
+      padding: 0.65rem 1rem 0.45rem;
+      color: var(--text-secondary);
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      border-top: 1px solid var(--border);
+    }
+    #ground-control-interaction-v1 .run-row {
+      display: grid;
+      grid-template-columns: 9px minmax(0, 1fr) auto;
+      gap: 0.7rem;
+      align-items: center;
+      padding: 0.78rem 1rem;
+      border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    }
+    #ground-control-interaction-v1 .run-row.selected {
+      background: var(--selected-bg);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    #ground-control-interaction-v1 .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+    }
+    #ground-control-interaction-v1 .status-dot.idle { background: var(--text-tertiary); }
+    #ground-control-interaction-v1 .status-dot.unhealthy { background: var(--warning); }
+    #ground-control-interaction-v1 .run-name { font-size: 0.86rem; font-weight: 620; }
+    #ground-control-interaction-v1 .run-meta {
+      margin-top: 0.18rem;
+      color: var(--text-secondary);
+      font-size: 0.72rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #ground-control-interaction-v1 .run-resource {
+      text-align: right;
+      font-size: 0.72rem;
+      color: var(--text-secondary);
+    }
+    #ground-control-interaction-v1 .run-resource strong {
+      display: block;
+      color: var(--text-primary);
+      font-size: 0.82rem;
+    }
+    #ground-control-interaction-v1 .finding-row {
+      display: flex;
+      gap: 0.65rem;
+      align-items: flex-start;
+      padding: 0.75rem 1rem;
+      border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+      font-size: 0.78rem;
+    }
+    #ground-control-interaction-v1 .finding-symbol { color: var(--warning); font-weight: 700; }
+    #ground-control-interaction-v1 .finding-copy strong { display: block; color: var(--text-primary); }
+    #ground-control-interaction-v1 .finding-copy span { color: var(--text-secondary); }
+    #ground-control-interaction-v1 .popover-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.75rem 1rem;
+      border-top: 1px solid var(--border);
+      color: var(--text-secondary);
+      font-size: 0.72rem;
+    }
+    #ground-control-interaction-v1 .linkish { color: var(--accent); font-weight: 600; }
+    #ground-control-interaction-v1 .inspector-body { display: grid; grid-template-columns: 170px minmax(0, 1fr); min-height: 612px; }
+    #ground-control-interaction-v1 .sidebar {
+      border-right: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg-primary) 70%, transparent);
+      padding: 0.7rem;
+    }
+    #ground-control-interaction-v1 .sidebar-item {
+      padding: 0.48rem 0.58rem;
+      border-radius: 7px;
+      font-size: 0.76rem;
+      color: var(--text-secondary);
+      margin-bottom: 0.2rem;
+    }
+    #ground-control-interaction-v1 .sidebar-item.active { background: var(--selected-bg); color: var(--text-primary); font-weight: 600; }
+    #ground-control-interaction-v1 .detail { padding: 1rem 1.1rem 1.2rem; }
+    #ground-control-interaction-v1 .detail-heading {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+      padding-bottom: 0.85rem;
+      border-bottom: 1px solid var(--border);
+    }
+    #ground-control-interaction-v1 .detail-title { font-size: 1.1rem; font-weight: 650; }
+    #ground-control-interaction-v1 .detail-subtitle { margin-top: 0.2rem; color: var(--text-secondary); font-size: 0.74rem; }
+    #ground-control-interaction-v1 .badge {
+      border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--border));
+      border-radius: 999px;
+      padding: 0.3rem 0.55rem;
+      color: var(--warning);
+      font-size: 0.7rem;
+    }
+    #ground-control-interaction-v1 .fact-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.75rem;
+      padding: 0.85rem 0;
+      border-bottom: 1px solid var(--border);
+    }
+    #ground-control-interaction-v1 .fact span { display: block; color: var(--text-secondary); font-size: 0.66rem; }
+    #ground-control-interaction-v1 .fact strong { display: block; margin-top: 0.18rem; font-size: 0.82rem; }
+    #ground-control-interaction-v1 .graph-title,
+    #ground-control-interaction-v1 .evidence-title { margin-top: 0.95rem; font-size: 0.78rem; font-weight: 650; }
+    #ground-control-interaction-v1 .resource-graph {
+      position: relative;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.65rem 1.2rem;
+      margin-top: 0.65rem;
+      padding: 0.8rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: color-mix(in srgb, var(--bg-primary) 68%, transparent);
+    }
+    #ground-control-interaction-v1 .resource-node {
+      position: relative;
+      padding: 0.6rem 0.7rem;
+      border-left: 3px solid var(--text-tertiary);
+      background: color-mix(in srgb, var(--bg-secondary) 88%, transparent);
+      font-size: 0.72rem;
+    }
+    #ground-control-interaction-v1 .resource-node.root { border-left-color: var(--accent); }
+    #ground-control-interaction-v1 .resource-node.problem { border-left-color: var(--warning); }
+    #ground-control-interaction-v1 .resource-node strong { display: block; font-size: 0.78rem; }
+    #ground-control-interaction-v1 .resource-node span { color: var(--text-secondary); }
+    #ground-control-interaction-v1 .evidence-list {
+      margin: 0.55rem 0 0;
+      padding: 0;
+      list-style: none;
+      font-size: 0.72rem;
+      color: var(--text-secondary);
+    }
+    #ground-control-interaction-v1 .evidence-list li {
+      padding: 0.28rem 0 0.28rem 1rem;
+      position: relative;
+    }
+    #ground-control-interaction-v1 .evidence-list li::before {
+      content: "·";
+      position: absolute;
+      left: 0.2rem;
+      color: var(--text-primary);
+    }
+    #ground-control-interaction-v1 .action-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      margin-top: 1rem;
+      padding-top: 0.85rem;
+      border-top: 1px solid var(--border);
+    }
+    #ground-control-interaction-v1 .action-note { color: var(--text-secondary); font-size: 0.7rem; }
+    #ground-control-interaction-v1 .action-buttons { display: flex; gap: 0.5rem; }
+    #ground-control-interaction-v1 .ghost-action,
+    #ground-control-interaction-v1 .primary-action {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 0.46rem 0.66rem;
+      font: inherit;
+      font-size: 0.72rem;
+    }
+    #ground-control-interaction-v1 .ghost-action { color: var(--text-primary); background: var(--bg-secondary); }
+    #ground-control-interaction-v1 .primary-action { color: var(--accent-foreground, var(--bg-primary)); background: var(--accent); border-color: var(--accent); }
+    #ground-control-interaction-v1 .flow {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.8rem;
+      padding: 0 1.2rem 1.2rem;
+    }
+    #ground-control-interaction-v1 .flow-step {
+      border-top: 2px solid var(--border);
+      padding-top: 0.6rem;
+      color: var(--text-secondary);
+      font-size: 0.72rem;
+    }
+    #ground-control-interaction-v1 .flow-step strong { display: block; color: var(--text-primary); font-size: 0.78rem; }
+    #ground-control-interaction-v1 .flow-step.active { border-color: var(--accent); }
+    #ground-control-interaction-v1 .flow-step.safe { border-color: var(--success); }
+    @media (max-width: 1050px) {
+      #ground-control-interaction-v1 .window-row { grid-template-columns: 1fr; }
+      #ground-control-interaction-v1 .desktop { min-height: 0; }
+    }
+    @media (max-width: 680px) {
+      #ground-control-interaction-v1 .inspector-body { grid-template-columns: 1fr; }
+      #ground-control-interaction-v1 .sidebar { display: none; }
+      #ground-control-interaction-v1 .fact-strip { grid-template-columns: repeat(2, 1fr); }
+      #ground-control-interaction-v1 .resource-graph { grid-template-columns: 1fr; }
+      #ground-control-interaction-v1 .flow { grid-template-columns: 1fr; }
+    }
+  </style>
+
+  <div class="intro">
+    <div>
+      <h2>交互稿：菜单栏先回答“哪里需要处理”，详情页才展开证据</h2>
+      <p class="subtitle">不复刻 Agent 的任务与日志；只把运行时归属、冲突和安全动作放在一条短路径里。</p>
+    </div>
+    <div class="auto-save">认可后自动保存 PNG + HTML 源图</div>
+  </div>
+
+  <div class="desktop" role="img" aria-label="Agent Ground Control macOS menu bar popover and run inspector interaction mockup">
+    <div class="menubar">
+      <div class="menu-left"><strong>⌘</strong><span>Finder</span><span>File</span><span>Edit</span></div>
+      <div class="menu-right"><span class="gc-menu-icon"><i class="pulse"></i>GC · 2</span><span>Wi-Fi</span><span>75%</span><span>14:57</span></div>
+    </div>
+
+    <div class="window-row">
+      <section class="app-window" aria-label="Menu bar popover">
+        <div class="popover-header">
+          <div>
+            <div class="eyebrow">Agent Ground Control</div>
+            <div class="headline">3 runtimes on this Mac</div>
+            <div class="summary-copy">17 processes · 4 services · 6 ports</div>
+          </div>
+          <div class="attention-count"><strong>2</strong>attention</div>
+        </div>
+
+        <div class="section-label">Agent Runs</div>
+        <div class="run-row">
+          <i class="status-dot"></i>
+          <div><div class="run-name">Codex · Build Week</div><div class="run-meta">Active · worktree mvp · port 5173</div></div>
+          <div class="run-resource"><strong>1.8 GB</strong>7 proc</div>
+        </div>
+        <div class="run-row">
+          <i class="status-dot idle"></i>
+          <div><div class="run-name">OpenClaw · personal</div><div class="run-meta">Idle 12m · gateway healthy</div></div>
+          <div class="run-resource"><strong>326 MB</strong>4 proc</div>
+        </div>
+        <div class="run-row selected">
+          <i class="status-dot unhealthy"></i>
+          <div><div class="run-name">Hermes · research</div><div class="run-meta">Unhealthy · 2 leftover resources</div></div>
+          <div class="run-resource"><strong>694 MB</strong>6 proc</div>
+        </div>
+
+        <div class="section-label">Needs attention</div>
+        <div class="finding-row">
+          <div class="finding-symbol">!</div>
+          <div class="finding-copy"><strong>Browser process outlived session H-18</strong><span>Chromium still owns port 9222 · idle 37m</span></div>
+        </div>
+        <div class="finding-row">
+          <div class="finding-symbol">!</div>
+          <div class="finding-copy"><strong>Port 3000 ownership conflict</strong><span>Hermes service and Codex preview both listening</span></div>
+        </div>
+
+        <div class="popover-footer"><span>Updated 4s ago</span><span class="linkish">Open Inspector →</span></div>
+      </section>
+
+      <section class="app-window" aria-label="Run inspector window">
+        <div class="window-titlebar">
+          <div class="traffic"><span></span><span></span><span></span></div>
+          <div class="window-name">Ground Control Inspector</div>
+          <div class="title-action">⌘K</div>
+        </div>
+        <div class="inspector-body">
+          <aside class="sidebar">
+            <div class="sidebar-item">Overview</div>
+            <div class="sidebar-item active">Hermes · research</div>
+            <div class="sidebar-item">Codex · Build Week</div>
+            <div class="sidebar-item">OpenClaw · personal</div>
+            <div class="sidebar-item">All Findings</div>
+            <div class="sidebar-item">Action Receipts</div>
+          </aside>
+          <main class="detail">
+            <div class="detail-heading">
+              <div><div class="detail-title">Hermes · research</div><div class="detail-subtitle">Run H-18 · started 13:42 · ~/Code/research</div></div>
+              <div class="badge">Unhealthy · 2 findings</div>
+            </div>
+
+            <div class="fact-strip">
+              <div class="fact"><span>CPU</span><strong>3.2%</strong></div>
+              <div class="fact"><span>MEMORY</span><strong>694 MB</strong></div>
+              <div class="fact"><span>PROCESSES</span><strong>6</strong></div>
+              <div class="fact"><span>WORKTREE</span><strong>Clean</strong></div>
+            </div>
+
+            <div class="graph-title">Resource ownership</div>
+            <div class="resource-graph">
+              <div class="resource-node root"><strong>Hermes run H-18</strong><span>session · ended 14:20</span></div>
+              <div class="resource-node"><strong>hermes serve</strong><span>PID 41207 · launchd</span></div>
+              <div class="resource-node"><strong>MCP browser</strong><span>PID 41311 · child link</span></div>
+              <div class="resource-node problem"><strong>Chromium</strong><span>PID 41362 · PPID 1</span></div>
+              <div class="resource-node"><strong>localhost:3000</strong><span>listen · conflict</span></div>
+              <div class="resource-node problem"><strong>localhost:9222</strong><span>listen · owner Chromium</span></div>
+            </div>
+
+            <div class="evidence-title">Why this is classified as leftover</div>
+            <ul class="evidence-list">
+              <li>Hermes session H-18 is no longer present in the session registry.</li>
+              <li>Chromium re-parented to launchd and retained browser identity H-18.</li>
+              <li>Port 9222 stayed open for 37 minutes with no active parent Run.</li>
+            </ul>
+
+            <div class="action-bar">
+              <div class="action-note">Actions always begin with a fresh preview.</div>
+              <div class="action-buttons"><button class="ghost-action" type="button">Copy agentctl command</button><button class="primary-action" type="button">Preview cleanup…</button></div>
+            </div>
+          </main>
+        </div>
+      </section>
+    </div>
+
+    <div class="flow" aria-label="Primary interaction flow">
+      <div class="flow-step active"><strong>1 · Notice</strong>菜单栏数字只代表需要处理的确定性 finding。</div>
+      <div class="flow-step"><strong>2 · Inspect evidence</strong>从 Run 展开资源归属和规则证据，不跳进对话日志。</div>
+      <div class="flow-step safe"><strong>3 · Preview then act</strong>重新扫描身份与 dirty 状态后，才允许确认执行。</div>
+    </div>
+  </div>
+
+  <div class="options">
+    <div class="option" data-choice="approve-interaction-v1" onclick="toggleSelect(this)">
+      <div class="letter">A</div>
+      <div class="content"><h3>认可这条主交互</h3><p>菜单栏概览 → Run 详情证据 → Preview cleanup；继续细化安全确认与 CLI 对称性。</p></div>
+    </div>
+    <div class="option" data-choice="revise-interaction-v1" onclick="toggleSelect(this)">
+      <div class="letter">B</div>
+      <div class="content"><h3>需要调整信息层级</h3><p>在终端指出过重、缺失或仍像 Agent UI 的部分。</p></div>
+    </div>
+  </div>
+</div>
