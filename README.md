@@ -16,8 +16,10 @@ non-loopback network access.
 ## Install the Build Week evaluation DMG
 
 The submitted DMG is an **ad-hoc signed evaluation build**, not a Developer ID-signed or
-notarized production release. It is the exact package exercised by the release gate and final
-installed-app smoke test. Verify its SHA-256 against the checksum published with the GitHub
+notarized production release. It is the exact package exercised by the final release gate. The
+packaged service lifecycle also passed an installed register/run/unregister qualification smoke;
+a clean-install smoke on a Mac with no prior Background Task Management history remains a
+production follow-up. Verify the DMG's SHA-256 against the checksum published with the GitHub
 Release before opening it.
 
 1. Download `Agent-Ground-Control.dmg` and `SHA256SUMS` from the
@@ -82,7 +84,7 @@ agentctl data reset --confirm [--json]
 ## Demo Lab
 
 Demo Lab needs no Codex, OpenClaw, or Hermes account. In **Inspector → Demo Lab**, choose
-**Start complete suite**. It creates inert local resources for:
+**Start simulated suite**. It creates inert local resources for:
 
 - an orphan browser;
 - two Runs claiming one loopback port;
@@ -111,8 +113,8 @@ The app and CLI are projections of the same daemon snapshot and canonical Action
 cannot bypass the daemon safety gate. `Unknown`, active, shared, ambiguous, heuristic,
 PID-reused, stale-plan, and dirty-worktree cases cannot mutate anything. Eligible cleanup uses a
 fresh plan, a 30-second single-use token, identity revalidation, graceful `SIGTERM`, a post-action
-scan, and an immutable receipt. Agent Ground Control never uses `SIGKILL` and never deletes
-worktrees or files.
+scan, and an immutable receipt. Cleanup actions never use `SIGKILL`, delete user files or
+worktrees, or edit agent configuration.
 
 ## Privacy: deliberately no runtime LLM
 

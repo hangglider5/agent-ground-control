@@ -17,192 +17,141 @@ See what your coding agents left running—and clean it up safely from a native 
 
 Developer Tools
 
-## The problem
+## About the project
 
-Heavy users of Codex, OpenClaw, Hermes Agent, and local automation accumulate more than chat
-history. Agent runs can leave browsers, preview servers, port listeners, LaunchAgents, child
-processes, and Git worktrees behind. Each agent UI can explain its own tasks, but none provides a
-single machine-level answer to three questions: Which run owns this resource? Is it still needed?
-Can I stop it without damaging shared work or a dirty worktree?
+Paste the sections below, through **What's next**, into Devpost's **About the project** field.
 
-Today, answering those questions means reconstructing ownership by hand with Activity Monitor,
-`ps`, `lsof`, `launchctl`, and Git. That is slow, error-prone, and particularly risky when several
-agents are active at once.
+## Why I built it
+
+While running several coding-agent sessions on one Mac, I kept hitting a gap their UIs were not
+designed to answer: a task may be finished, but which processes, ports, browser helpers, services,
+or worktrees are still active—and which run owns them?
+
+Answering that by hand means piecing together Activity Monitor, `ps`, `lsof`, `launchctl`, and
+Git. It is slow, and a wrong guess can stop shared work or touch a dirty worktree. I wanted one
+machine-level view that could show its evidence and be conservative enough to control what it
+found.
 
 ## What it does
 
-Agent Ground Control is a macOS-first menu bar app, inspector, CLI, and unprivileged per-user
-daemon. It observes same-user local processes, loopback ports, LaunchAgents, browser helpers, and
-Git worktrees, then correlates them into a deterministic Resource Ownership Graph organized by
-agent run.
+Agent Ground Control is a native macOS menu-bar app and CLI that reconstructs ownership from
+local evidence. It combines process ancestry, loopback-port ownership, LaunchAgent state,
+browser helpers, worktree state, and narrowly scoped agent identity signals. When the evidence is
+incomplete, it says **Unknown** instead of guessing.
 
-It surfaces evidence-backed findings such as:
+It can surface an orphan browser, a shared-port conflict, a stale local service, ambiguous
+ownership, or a dirty worktree that must block cleanup. The app and `agentctl` CLI show the same
+snapshots, findings, plans, and receipts.
 
-- a browser process that outlived its run;
-- two runs contending for the same loopback port;
-- a stale local service;
-- ambiguous or incomplete ownership evidence;
-- a dirty worktree that must block cleanup.
+Cleanup is intentionally conservative. Every eligible action starts with a preview and a
+30-second single-use token. At confirmation time the daemon checks the machine again, sends
+graceful `SIGTERM` only if identity and ownership still match, performs a post-action scan, and
+stores an immutable receipt. Cleanup actions never use `SIGKILL`, delete user files or worktrees,
+or edit agent configuration.
 
-The native app and `agentctl` CLI show the same snapshots, findings, plans, and receipts. Cleanup
-is deliberately conservative: the daemon creates a preview, checks blockers, issues a 30-second
-single-use confirmation token, revalidates process identity and ownership, sends graceful
-`SIGTERM`, performs a post-action scan, and records an immutable receipt. Unknown, active,
-shared, ambiguous, stale-plan, PID-reused, and dirty-worktree cases cannot mutate anything. The
-product never uses `SIGKILL` and never deletes files or worktrees.
+The included Demo Lab creates real but local fixtures for an orphan browser, a port conflict, a
+dirty worktree, and an adapter timeout. Judges can try detection, refusal, preview, cleanup, and
+receipts without an agent account, API key, or rebuild.
 
-The included Demo Lab creates inert local scenarios so judges can exercise detection, refusal,
-safe cleanup, UI/CLI parity, and receipts without installing or signing in to Codex, OpenClaw, or
-Hermes.
+## How I built it
 
-## How we built it
+The submitted build is native Swift for macOS 14 or later on Apple Silicon. An unprivileged
+per-user daemon collects read-only macOS evidence and feeds an evidence graph plus deterministic
+rules. One safety gate serves both the SwiftUI/AppKit app and CLI over a private Unix socket.
+SQLite stores privacy-reduced summaries and action receipts locally.
 
-The application is implemented as a lean native Swift system for macOS 14 or later on Apple
-Silicon:
+Codex, OpenClaw, and Hermes adapters can add identity evidence only through supported, trusted
+local surfaces. An adapter timeout or changed interface degrades that adapter to Unknown; it does
+not disable native observation or another adapter.
 
-1. An unprivileged `agentd` observes macOS process identity, parent-child relationships,
-   loopback listeners, user LaunchAgents, browsers, and Git worktrees.
-2. Capability-limited Codex, OpenClaw, and Hermes adapters enrich identity when a supported,
-   trusted local interface is available. Each adapter has a deadline and circuit breaker; its
-   failure never disables native observation.
-3. A provenance-bearing ownership graph feeds versioned deterministic rules.
-4. The action planner creates immutable previews and blockers; the executor revalidates every
-   identity before acting.
-5. SQLite stores privacy-reduced snapshots, findings, plans, and receipts locally.
-6. A SwiftUI/AppKit menu bar app and the `agentctl` CLI communicate with the daemon through
-   versioned NDJSON over a user-private `0600` Unix-domain socket.
+The package has no Electron runtime, web dashboard, root helper, kernel extension, system
+extension, cloud backend, or analytics service.
 
-The package contains five small native executables and no Electron runtime, local web UI, cloud
-backend, root helper, kernel extension, or system extension. A clean independent run completed
-397 XCTest cases plus 67 Swift Testing cases with zero failures, including 22 package-layout
-checks. The release gate also covers warning-free release builds, privacy/network surfaces, real
-Demo Lab behavior, exact artifact modes, idle CPU/RSS, and the DMG size ceiling.
+## How I used Codex and GPT-5.6
 
-## How Codex and GPT-5.6 helped
+Codex was my engineering workspace and multi-agent coordinator. I used it to explore the codebase
+and upstream agent interfaces, edit Swift modules, run builds and tests, and delegate independent
+spec, safety, performance, and packaging reviews. GPT-5.6 supplied the reasoning inside those
+Codex sessions: comparing product directions, challenging the fail-closed architecture,
+implementing test-first changes, investigating failures, and checking that fixes still matched
+the written design.
 
-Codex and GPT-5.6 were development collaborators rather than runtime dependencies. They helped
-research the public behavior and supported local interfaces of the three agent products, compare
-product directions, refine the safety architecture, divide the implementation into test-first
-tasks, implement native modules, run independent spec and code-review passes, investigate
-packaging and ServiceManagement failures, profile the daemon, and turn measured evidence into a
-repeatable release gate.
+The most useful late catch happened after the unit tests were already green. The installed
+LaunchAgent started the daemon in a context where `CommandLine.arguments[0]` could be relative,
+so Demo Lab could not find its sibling executable inside the app bundle. Codex traced the failure
+to executable-path discovery; the fix uses the kernel-reported executable path and adds a
+regression test before rebuilding the submitted DMG.
 
-The multi-agent workflow was especially useful for adversarial review: implementation agents,
-spec reviewers, code-quality reviewers, performance auditors, and packaging reviewers worked
-from the same explicit design and acceptance criteria. Findings were resolved and retested before
-the final artifact was produced.
+Codex and GPT-5.6 are core build tools for this project, not runtime dependencies.
 
-## Runtime AI and privacy clarification
+## Why the runtime is deterministic
 
-Agent Ground Control intentionally calls no LLM at runtime. Resource attribution and cleanup
-eligibility are operating-system facts, so deterministic versioned rules are safer, faster,
-cheaper, inspectable, and reproducible. The shipped app requires no model API, API key, agent
-account, cloud service, analytics service, or non-loopback network access.
+Process identity, port ownership, and worktree state are facts macOS can expose directly. I
+wanted the cleanup decision to be inspectable, reproducible, and able to refuse incomplete
+evidence. The shipped app therefore calls no LLM and requires no model key. It does not persist
+prompts, responses, reasoning, message history, environment variables, file contents,
+confirmation tokens, or raw adapter payloads.
 
-It does not persist prompts, responses, reasoning, message history, token usage, environment
-variables, secrets, file contents, stdout/stderr, confirmation tokens, or raw adapter payloads.
-Observation summaries are retained for seven days and plans/receipts for thirty days, with an
-explicit local-data reset.
+The submitted Demo Lab runs locally with no agent login or internet connection. Observation
+summaries are retained for seven days and plans and receipts for thirty days, with an explicit
+local-data reset.
 
-## Challenges we ran into
+## What was hard
 
-### Proving ownership without reading conversations
+The first challenge was ownership without reading conversations. A process name is not enough,
+so the graph combines start identity, ancestry, loopback listeners, service state, workspace
+evidence, and trusted adapter signals. Treating Unknown as a real product state was the key: if
+ownership cannot be proved, Ground Control shows the missing evidence and does nothing.
 
-The useful question is not merely which processes exist, but which run owns each process, port,
-service, browser, or worktree. We had to combine process start identity, ancestry, loopback port
-ownership, service state, workspace evidence, and narrowly scoped adapter identity while never
-falling back to transcripts or generated guesses. This led to a first-class Unknown safety state:
-insufficient evidence is visible, but never actionable.
+The second challenge was time-of-check versus time-of-use. A safe preview can become unsafe a
+second later. Plans therefore expire, tokens are single-use, and confirmation performs fresh
+PID/start-time, ownership, port, run-state, and worktree checks.
 
-### Making cleanup genuinely safe
+The third challenge was packaging a real per-user daemon. Code that worked from SwiftPM behaved
+differently from `/Applications` under ServiceManagement. That forced me to test the actual app
+bundle and DMG, including executable discovery, signatures, permissions, registration, teardown,
+and residue—not just `.build` products.
 
-A preview is not enough if the machine changes before confirmation. Plans therefore expire,
-tokens are single-use, and confirmation performs fresh PID/start-time, ownership, port,
-worktree, and run-state checks. Stale or changed evidence invalidates the action rather than
-attempting a best guess.
+## Validation
 
-### Shipping a real per-user daemon on macOS
+The submitted evaluation build passed 397 XCTest cases and 67 Swift Testing cases with zero
+failures, including 22 package-layout checks. The release gate also exercises the packaged Demo
+Lab, privacy persistence, runtime network surfaces, artifact permissions, daemon teardown, and
+the exact mounted DMG layout.
 
-`SMAppService`, Background Task Management records, app replacement, nested code signatures,
-DMG permissions, and LaunchAgent lifecycle produced failures that unit tests alone could not
-expose. One final-system test found a stale BTM/LWCR registration after the helper executable
-changed; unregistering and registering the updated service fixed it. A separate review found a
-private packaging `umask` leaking into public artifact modes. Both cases became documented,
-repeatable checks.
+In a five-minute qualification run against the submitted DMG, `agentd` averaged 0.327% CPU across
+300 one-second samples; app plus daemon peak RSS was 95,895,552 bytes; and the DMG was 3,717,702
+bytes (3.72 MB).
 
-### Staying lightweight while scanning real machine state
+## What I learned
 
-We profiled real packaged five-minute runs, eliminated redundant snapshot persistence, scoped
-port discovery to observed candidate processes, and reused stable scan allocations. In the clean
-final-artifact run, `agentd` averaged 0.327000% CPU across 300 one-second samples, combined
-app-plus-daemon peak RSS was 95,895,552 bytes, and the DMG was 3,717,702 bytes.
+Codex was most valuable at build time: it let me explore, implement, review, and retest much
+faster. At runtime, exact process identity and ownership are easier to audit when the decision
+path is deterministic. The most important product lesson was that **Unknown is useful**. A tool
+that controls machine resources should make missing evidence visible and decline to act.
 
-## Accomplishments that we're proud of
+## Try it
 
-- A working native menu bar app and CLI backed by one canonical daemon safety gate.
-- Deterministic, provenance-bearing cross-agent resource attribution without ingesting agent
-  conversations.
-- Preview/revalidate/confirm/post-scan/receipt semantics that fail closed under ambiguity,
-  PID reuse, worktree changes, and adapter failure.
-- A no-account Demo Lab that exercises real observers, graph construction, rules, planning,
-  execution, and persistence rather than injecting mock findings into the UI.
-- A privacy boundary with no runtime LLM, cloud account, root access, analytics upload, or
-  non-loopback traffic.
-- A complete warning-as-error final-artifact release gate and a 3.72 MB evaluation DMG.
+The Build Week DMG is an **ad-hoc-signed evaluation app**, not a Developer ID-signed or
+Apple-notarized production release. It supports **macOS 14 or later on Apple Silicon**. After
+verifying the published SHA-256, macOS may require **System Settings → Privacy & Security → Open
+Anyway** on first launch.
 
-## What we learned
-
-The most important lesson was that adding an LLM is not automatically the most responsible way
-to build an AI-era developer tool. Codex and GPT-5.6 were powerful engineering collaborators,
-while the shipped decision path remained classical native software because OS state benefits
-from exact identities, explicit invariants, and reproducible results.
-
-We also learned to treat Unknown as a product feature rather than a missing result; to design the
-CLI and UI as equal projections of one safety authority; and to include installed-system smoke
-tests, artifact permission checks, and long-running performance evidence in the definition of
-done for a macOS utility.
+Drag the app to `/Applications`, open **Inspector → Settings**, enable automatic daemon startup,
+then start the simulated suite in **Demo Lab**. The repository includes a ten-minute no-rebuild
+judge guide covering installation, refusal, one eligible cleanup, receipts, and teardown.
 
 ## What's next
 
-- Developer ID signing, notarization, stapling, and Gatekeeper verification for a normal public
-  direct-download release.
-- A clean-install smoke test on a Mac with no prior Background Task Management history.
-- Broader hardware support and validation, including Intel only after it can be supported
-  honestly.
-- Carefully versioned adapter support as Codex, OpenClaw, and Hermes expose additional stable
-  identity-only local interfaces.
-- More evidence-backed findings and safe native control mechanisms, while preserving the rule
-  that Unknown and shared resources are never automatically cleaned up.
-- Community feedback on which abandoned local resources create the most friction in real
-  multi-agent workflows.
+I want to add more evidence-backed findings and carefully versioned identity adapters without
+weakening the rule that Unknown and shared resources are never automatically cleaned up. A
+normal public release also needs Developer ID signing, notarization, broader hardware validation,
+and a clean-install test on a Mac with no prior Background Task Management history.
 
-## Built with
+## Devpost Built With field
 
-- Swift 6 and Swift Package Manager
-- SwiftUI and AppKit
-- macOS ServiceManagement (`SMAppService`)
-- Unix-domain sockets and NDJSON
-- SQLite
-- macOS process, launchd, networking, and filesystem APIs
-- XCTest and shell-based release gates
-- Codex and GPT-5.6
-- Git and GitHub
-
-Suggested Devpost tags: `Swift`, `SwiftUI`, `AppKit`, `macOS`, `CLI`, `SQLite`, `Codex`,
-`GPT-5.6`, `Developer Tools`, `Agent Tools`, `Privacy`, `Open Source`.
-
-## Evaluation build and installation disclosure
-
-The Build Week DMG contains an **ad-hoc-signed evaluation app**, not a Developer ID-signed or
-Apple-notarized production release. It supports **macOS 14 or later on Apple Silicon**. Judges can
-run the submitted DMG without rebuilding, but macOS may require one explicit confirmation in
-**System Settings → Privacy & Security → Open Anyway** after the checksum is verified. A future
-general-public build is planned for Developer ID signing and notarization.
-
-After opening the app from `/Applications`, select **Inspector → Settings → Enable automatic
-daemon startup** and approve the Login Item if macOS asks. Demo Lab requires no agent account,
-API key, model API, or internet connection. Full installation, Gatekeeper, demo, CLI, teardown,
-and source-build instructions are provided in the repository.
+`SwiftUI`, `AppKit`, `SQLite`, `Codex`, `GPT-5.6`, `Swift 6`, `Swift Package Manager`,
+`SMAppService`, `Unix-domain sockets`, `XCTest`, `GitHub`
 
 ## Submission links and required fields
 
