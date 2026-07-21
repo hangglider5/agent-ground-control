@@ -74,7 +74,7 @@ Silicon:
 
 The package contains five small native executables and no Electron runtime, local web UI, cloud
 backend, root helper, kernel extension, or system extension. A clean independent run completed
-402 XCTest cases plus 66 Swift Testing cases with zero failures, including 22 package-layout
+397 XCTest cases plus 67 Swift Testing cases with zero failures, including 22 package-layout
 checks. The release gate also covers warning-free release builds, privacy/network surfaces, real
 Demo Lab behavior, exact artifact modes, idle CPU/RSS, and the DMG size ceiling.
 
@@ -133,9 +133,9 @@ repeatable checks.
 ### Staying lightweight while scanning real machine state
 
 We profiled real packaged five-minute runs, eliminated redundant snapshot persistence, scoped
-port discovery to observed candidate processes, and reused stable scan allocations. In the two
-final measured runs, `agentd` averaged 0.374333% and 0.385667% CPU, combined app-plus-daemon peak
-RSS was about 97–100 MB, and the DMG was about 3.71 MB.
+port discovery to observed candidate processes, and reused stable scan allocations. In the clean
+final-artifact run, `agentd` averaged 0.327000% CPU across 300 one-second samples, combined
+app-plus-daemon peak RSS was 95,895,552 bytes, and the DMG was 3,717,702 bytes.
 
 ## Accomplishments that we're proud of
 
@@ -148,7 +148,7 @@ RSS was about 97–100 MB, and the DMG was about 3.71 MB.
   execution, and persistence rather than injecting mock findings into the UI.
 - A privacy boundary with no runtime LLM, cloud account, root access, analytics upload, or
   non-loopback traffic.
-- Two complete final release-gate passes and a 3.71 MB evaluation DMG.
+- A complete warning-as-error final-artifact release gate and a 3.72 MB evaluation DMG.
 
 ## What we learned
 
@@ -195,9 +195,9 @@ Suggested Devpost tags: `Swift`, `SwiftUI`, `AppKit`, `macOS`, `CLI`, `SQLite`, 
 
 The Build Week DMG contains an **ad-hoc-signed evaluation app**, not a Developer ID-signed or
 Apple-notarized production release. It supports **macOS 14 or later on Apple Silicon**. Judges can
-run the submitted DMG without rebuilding, but macOS may require an explicit confirmation in
-**System Settings → Privacy & Security → Open Anyway** because the developer does not currently
-have an Apple Developer Program subscription.
+run the submitted DMG without rebuilding, but macOS may require one explicit confirmation in
+**System Settings → Privacy & Security → Open Anyway** after the checksum is verified. A future
+general-public build is planned for Developer ID signing and notarization.
 
 After opening the app from `/Applications`, select **Inspector → Settings → Enable automatic
 daemon startup** and approve the Login Item if macOS asks. Demo Lab requires no agent account,
@@ -210,9 +210,8 @@ and source-build instructions are provided in the repository.
 - GitHub Release / evaluation DMG:
   <https://github.com/hangglider5/agent-ground-control/releases/tag/v0.1.0-build-week>
 - Evaluation DMG SHA-256:
-  `83d621ce867eb93faecb2632535ee3c79a7eda3e8fe7b6fe00c23823fdc14d0b`
-- Demo video (public, under three minutes, with audio): publication pending the final real-screen
-  recording and YouTube upload; add the public URL before submission.
+  `f523cc657af49535b502fdfa5d52628bddfbe18e3ff26bcde02d96f70d80fe9c`
+- Demo video (public, under three minutes, with audio): add the public video URL before submission.
 - Installation and judge guide:
   <https://github.com/hangglider5/agent-ground-control/blob/main/docs/testing/judge-guide.md>
 - Test and release evidence:
@@ -223,9 +222,7 @@ and source-build instructions are provided in the repository.
   <https://github.com/hangglider5/agent-ground-control/blob/main/docs/build-week/codex-collaboration.md>
 - Codex `/feedback` Session ID: `019f6025-e7d4-7861-9448-ee349acdfcfd`
 
-Do not substitute a task UUID, thread URL, or invented value for the `/feedback` Session ID. Run
-`/feedback` in the Codex task where the largest share of core functionality was implemented,
-complete the flow, and paste the returned Session ID verbatim.
+The Session ID above is the value returned by `/feedback` for the core implementation task.
 
 ## Optional short descriptions
 

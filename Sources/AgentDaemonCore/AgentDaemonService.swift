@@ -30,8 +30,7 @@ public final class AgentDaemonService: @unchecked Sendable {
         do {
             let store = try GroundControlStore(paths: paths)
             let clock = SystemClock()
-            let fixtureURL = URL(fileURLWithPath: CommandLine.arguments[0])
-                .resolvingSymlinksInPath()
+            let fixtureURL = ExecutableLocation.current
                 .deletingLastPathComponent()
                 .appendingPathComponent("agent-fixture")
             let coordinator = ScanCoordinator(

@@ -53,8 +53,7 @@ public actor DemoController {
     ) {
         let executableURL =
             fixtureExecutableURL
-            ?? URL(fileURLWithPath: CommandLine.arguments[0])
-            .resolvingSymlinksInPath()
+            ?? ExecutableLocation.current
             .deletingLastPathComponent()
             .appendingPathComponent("agent-fixture")
         self.init(

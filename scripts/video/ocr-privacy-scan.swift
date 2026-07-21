@@ -48,6 +48,10 @@ let prohibitedPatterns: [(label: String, expression: String)] = [
     ("unrelated FastGPT content", #"(?i)FastGPT|xinglin-fastgpt"#),
     ("unrelated messaging app", #"(?i)微信|WeChat|Feishu|Lark"#),
     ("unrelated system utility", #"(?i)Activity Monitor|All Processes"#),
+    (
+        "unrelated Codex chrome",
+        #"(?i)\bOutputs\b|\bSubagents\b|Approve for me|\bSources\b\s*$|5\.6\s+(Sol|Terra)"#
+    ),
 ]
 
 var findings: [String] = []
