@@ -221,8 +221,7 @@ and source-build instructions are provided in the repository.
   <https://raw.githubusercontent.com/hangglider5/agent-ground-control/main/assets/design/agent-ground-control/architecture-v2.png>
 - Codex collaboration record:
   <https://github.com/hangglider5/agent-ground-control/blob/main/docs/build-week/codex-collaboration.md>
-- Codex `/feedback` Session ID: generate it from the primary implementation task and add it
-  verbatim before submission.
+- Codex `/feedback` Session ID: `019f6025-e7d4-7861-9448-ee349acdfcfd`
 
 Do not substitute a task UUID, thread URL, or invented value for the `/feedback` Session ID. Run
 `/feedback` in the Codex task where the largest share of core functionality was implemented,
