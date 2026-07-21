@@ -25,6 +25,19 @@ scripts/video/preflight.sh
 
 The preflight fails until automatic daemon startup is enabled and the shipped CLI connects.
 
+## Cover the desktop
+
+The recording backdrop is a local, non-interactive desktop-layer window. It covers wallpaper and
+desktop icons without obscuring normal App windows or reading any desktop content:
+
+```bash
+scripts/video/show-backdrop.sh
+scripts/video/hide-backdrop.sh
+```
+
+The source SVG and rendered PNG live in `assets/submission/`. The backdrop is defense in depth;
+recording must still use a tightly cropped, reviewed region rather than the full display.
+
 ## Review and record one region
 
 Coordinates use macOS points. Retina output is normally twice the point dimensions. Example for
