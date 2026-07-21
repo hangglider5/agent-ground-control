@@ -44,6 +44,8 @@ Demo Lab.
 
 See `docs/testing/judge-guide.md` for the ten-minute no-rebuild walkthrough.
 
+Source code is licensed under Apache-2.0.
+
 ## What Codex and GPT-5.6 contributed
 
 Codex with GPT-5.6 helped research upstream agent behavior, refine the product and safety

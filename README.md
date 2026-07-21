@@ -170,3 +170,7 @@ The approved sources of truth are the
 [implementation plan](docs/superpowers/plans/2026-07-15-agent-ground-control-mvp.md).
 The dated collaboration record is
 [docs/build-week/codex-collaboration.md](docs/build-week/codex-collaboration.md).
+
+## License
+
+Agent Ground Control is available under the [Apache License 2.0](LICENSE).
