@@ -36,7 +36,7 @@ required for the deterministic Demo Lab.
 
 1. Drag the app from the DMG to `/Applications` and open it.
 2. In **Inspector → Settings**, enable automatic daemon startup.
-3. In **Demo Lab**, start the complete suite.
+3. In **Demo Lab**, choose **Start simulated suite**.
 4. Inspect the orphan-browser evidence and dirty-worktree refusal.
 5. Compare the UI cleanup preview with the shipped `agentctl` CLI.
 6. Confirm one eligible cleanup and inspect its immutable receipt.

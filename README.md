@@ -53,7 +53,7 @@ dist/bin/agentctl status --json
 
 ## Uninstall the evaluation build
 
-1. In **Demo Lab**, stop the complete suite if it is running.
+1. In **Demo Lab**, choose **Stop simulated suite** if it is running.
 2. In **Inspector → Settings**, choose **Disable automatic daemon startup** and confirm that the
    LaunchAgent is not registered.
 3. To remove stored snapshots, findings, plans, and receipts, use **Settings → Reset local data**
