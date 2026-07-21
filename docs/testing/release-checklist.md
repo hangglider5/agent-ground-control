@@ -26,12 +26,14 @@ Fresh final-artifact packaged-idle evidence on 2026-07-21 used 300 one-second sa
 
 - [x] English UI and demo captions are prepared.
 - [x] Public repository URL is accessible to judges.
-- [ ] Devpost submission links, screenshots, and video URL are final.
+- [x] Public YouTube demo URL is final and embedded on the Devpost project page.
+- [ ] Devpost submission fields are final and the project is marked Submitted.
 - [x] `/feedback` returned the Codex Session ID for the core implementation task.
 
 Unchecked Developer ID, notarization, and clean-install items are production-distribution
-follow-ups, not claims made for the ad-hoc signed Build Week evaluation build. The public
-Devpost screenshots and public video URL remain submission blockers. The packaged service
+follow-ups, not claims made for the ad-hoc signed Build Week evaluation build. The final
+Devpost form and Submitted status remain submission blockers; the public 155.2-second demo is
+available at <https://youtu.be/-nUVI6abenU>. The packaged service
 lifecycle completed an installed `SMAppService` register/run/unregister smoke on 2026-07-20; the
 detailed evidence is in
 [smappservice-smoke-2026-07-20.md](smappservice-smoke-2026-07-20.md). A clean install on a Mac
