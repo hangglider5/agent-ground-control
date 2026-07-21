@@ -73,9 +73,10 @@ Silicon:
    versioned NDJSON over a user-private `0600` Unix-domain socket.
 
 The package contains five small native executables and no Electron runtime, local web UI, cloud
-backend, root helper, kernel extension, or system extension. The release gate covers 396 core
-tests, 66 app tests, 22 package-layout tests, warning-free release builds, privacy/network
-surfaces, real Demo Lab behavior, exact artifact modes, idle CPU/RSS, and the DMG size ceiling.
+backend, root helper, kernel extension, or system extension. A clean independent run completed
+402 XCTest cases plus 66 Swift Testing cases with zero failures, including 22 package-layout
+checks. The release gate also covers warning-free release builds, privacy/network surfaces, real
+Demo Lab behavior, exact artifact modes, idle CPU/RSS, and the DMG size ceiling.
 
 ## How Codex and GPT-5.6 helped
 
