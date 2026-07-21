@@ -5,15 +5,18 @@ public struct PopoverView: View {
     @ObservedObject private var model: AppModel
     private let onOpenInspector: (RunID?) -> Void
     private let onInspectFinding: (Finding) -> Void
+    private let onQuit: () -> Void
 
     public init(
         model: AppModel,
         onOpenInspector: @escaping (RunID?) -> Void,
-        onInspectFinding: @escaping (Finding) -> Void
+        onInspectFinding: @escaping (Finding) -> Void,
+        onQuit: @escaping () -> Void
     ) {
         self.model = model
         self.onOpenInspector = onOpenInspector
         self.onInspectFinding = onInspectFinding
+        self.onQuit = onQuit
     }
 
     public var body: some View {
@@ -175,6 +178,11 @@ public struct PopoverView: View {
                 .font(.caption)
                 .foregroundStyle(model.isSnapshotStale ? .orange : .secondary)
             Spacer()
+            Button("Quit") {
+                onQuit()
+            }
+            .keyboardShortcut("q", modifiers: .command)
+            .help("Quit Agent Ground Control")
             Button("Open Inspector") {
                 onOpenInspector(model.selectedRunID)
             }
