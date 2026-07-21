@@ -66,6 +66,11 @@ notifications, and menu-bar apps before export.
 
 ## Real-capture checklist
 
+- Use `scripts/video/preflight.sh` and the fail-closed harness in `scripts/video/README.md`.
+  Automatic capture keeps one truthful manual action: enable the daemon, then open the menu-bar
+  popover once. Codex can drive the visible Inspector after that.
+- Before every clip, run `scripts/video/review-region.sh` for the exact capture region. The local
+  Vision OCR scan must pass and the resulting PNG must also pass visual privacy review.
 - Use the submitted DMG's exact App and shipped `agentctl`, not `.build` products.
 - Set display scaling so the Inspector text remains readable after 1080p export.
 - Hide the Dock and unrelated menu-bar items; use a neutral wallpaper.
