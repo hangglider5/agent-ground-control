@@ -21,7 +21,7 @@ for the submitted test flow.
 
 ## 1:30–3:00 — Start the deterministic suite
 
-Open **Demo Lab** and choose **Start complete suite**. No Agent account, API key, or network is
+Open **Demo Lab** and choose **Start simulated suite**. No Agent account, API key, or network is
 required. Confirm that orphan browser, port conflict, dirty worktree, and Adapter timeout
 scenarios appear.
 

@@ -12,7 +12,7 @@ immutable receipt.
 
 - `Agent-Ground-Control.dmg` — macOS 14 or later, Apple Silicon
 - SHA-256:
-  `83d621ce867eb93faecb2632535ee3c79a7eda3e8fe7b6fe00c23823fdc14d0b`
+  `f523cc657af49535b502fdfa5d52628bddfbe18e3ff26bcde02d96f70d80fe9c`
 
 Verify after downloading:
 
@@ -27,10 +27,10 @@ verifying the checksum, macOS may require **System Settings → Privacy & Securi
 on first launch. The README contains the complete installation, Login Items, Demo Lab, CLI, and
 uninstall workflow.
 
-The exact package passed two complete warning-as-error release gates and an installed
-`SMAppService` register/run/unregister smoke. No Apple Developer account, agent account, API key,
-runtime LLM, root access, or non-loopback network connection is required for the deterministic
-Demo Lab.
+The exact package passed the complete warning-as-error release gate. The packaged service
+lifecycle also passed an installed `SMAppService` register/run/unregister smoke during release
+qualification. No agent account, API key, runtime LLM, root access, or network connection is
+required for the deterministic Demo Lab.
 
 ## Fast judge path
 

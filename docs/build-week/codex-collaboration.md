@@ -34,15 +34,20 @@
   umask leaked into public artifacts. The packager now keeps its transaction private while
   emitting `0755` directories/executables and `0644` ordinary files; raw App and mounted-DMG
   modes are exact release-gate requirements.
-- **2026-07-20 — Release gate:** two fresh 300-sample, five-minute packaged runs passed against the
-  final evaluation distribution snapshot. `agentd` averaged 0.374333% and 0.385667% idle CPU; App + daemon
-  peaked at 96,796,672 and 99,811,328 bytes RSS. Both DMGs were about 3.71 MB.
-- **2026-07-20 — Final system smoke:** the exact final helper registered and ran from
+- **2026-07-20 — Release qualification:** two fresh 300-sample, five-minute packaged runs passed
+  against the then-current distribution candidate. `agentd` averaged 0.374333% and 0.385667% idle
+  CPU; App + daemon peaked at 96,796,672 and 99,811,328 bytes RSS. Both DMGs were about 3.71 MB.
+- **2026-07-20 — Packaged system smoke:** the qualification helper registered and ran from
   `/Applications`, exposed a private `0600` socket, and returned `connected: true` through the
   shipped CLI. An updated executable initially encountered a stale BTM/LWCR record; a deliberate
-  unregister/re-register created a fresh record. The final evaluation package then repeated the
-  full run/unregister proof with public distribution modes. Final unregister removed the job,
+  unregister/re-register created a fresh record. The candidate package then repeated the full
+  run/unregister proof with public distribution modes. Final unregister removed the job,
   process, and socket.
+- **2026-07-21 — Final artifact:** fixed packaged Demo Lab sibling-executable discovery using the
+  kernel-reported executable path, recorded and privacy-reviewed the 155.2-second demo, and passed
+  the complete gate against the final DMG. Across 300 one-second samples, `agentd` averaged
+  0.327000% idle CPU and App + daemon peaked at 95,895,552 bytes RSS. The 3,717,702-byte DMG has
+  SHA-256 `f523cc657af49535b502fdfa5d52628bddfbe18e3ff26bcde02d96f70d80fe9c`.
 
 ## How Codex and GPT-5.6 contributed
 
@@ -61,4 +66,4 @@ Do not copy a task UUID, thread URL, or invented value into the submission.
 4. Copy the returned value verbatim into Devpost and mark the release-checklist item complete.
 5. If `/feedback` returns no Session ID, keep the item unchecked and retry from the same task.
 
-**Session ID:** pending `/feedback`.
+**Session ID:** `019f6025-e7d4-7861-9448-ee349acdfcfd`
