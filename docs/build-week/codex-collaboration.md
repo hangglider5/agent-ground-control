@@ -34,13 +34,13 @@
   umask leaked into public artifacts. The packager now keeps its transaction private while
   emitting `0755` directories/executables and `0644` ordinary files; raw App and mounted-DMG
   modes are exact release-gate requirements.
-- **2026-07-20 — Release gate:** two fresh 300-sample, five-minute packaged runs passed from final
-  distribution commit `db33b80`. `agentd` averaged 0.374333% and 0.385667% idle CPU; App + daemon
+- **2026-07-20 — Release gate:** two fresh 300-sample, five-minute packaged runs passed against the
+  final evaluation distribution snapshot. `agentd` averaged 0.374333% and 0.385667% idle CPU; App + daemon
   peaked at 96,796,672 and 99,811,328 bytes RSS. Both DMGs were about 3.71 MB.
 - **2026-07-20 — Final system smoke:** the exact final helper registered and ran from
   `/Applications`, exposed a private `0600` socket, and returned `connected: true` through the
   shipped CLI. An updated executable initially encountered a stale BTM/LWCR record; a deliberate
-  unregister/re-register created a fresh record. The final `db33b80` package then repeated the
+  unregister/re-register created a fresh record. The final evaluation package then repeated the
   full run/unregister proof with public distribution modes. Final unregister removed the job,
   process, and socket.
 

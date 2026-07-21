@@ -2,8 +2,8 @@
 
 ## Scope
 
-- Final distribution commit: `db33b8056bd740ada9c15dd06548ae3c00d09dd0`
-- Runtime implementation commit: `4dfac4469492690381183a1e269f270f7c431ffd`
+- Final distribution artifact: `Agent-Ground-Control.dmg`
+- Runtime source: final Build Week evaluation snapshot
 - Installed app:
   `/Applications/Agent Ground Control.app`
 - App executable SHA-256:
@@ -46,19 +46,19 @@ executable path, and the CLI remained connected. This proved that stale BTM/LWCR
 caused the launch failure.
 
 An independent distribution review then identified `0700` as a separate multi-user packaging
-defect. Commit `db33b80` fixed public artifact modes to `0755` for directories/executables and
+defect. The final packaging fix sets public artifact modes to `0755` for directories/executables and
 `0644` for ordinary files. Two complete release gates verified both the raw App and mounted DMG.
 
 ## Exact final-distribution proof
 
-The `db33b80` package was installed with its emitted public modes and the user selected
+The final evaluation package was installed with its emitted public modes and the user selected
 **Enable automatic daemon startup**. A new BTM UUID was created and:
 
 - `launchctl` reported `state = running`, `job state = running`, `runs = 1`, and no prior exit;
 - the helper executable vnode resolved exactly to the installed `/Applications` path;
 - the Unix socket was current-user owned with mode `0600`;
 - shipped `agentctl status --json` returned schema version 1 and `connected: true`;
-- the installed App and daemon hashes matched the second `db33b80` release-gate artifact;
+- the installed App and daemon hashes matched the second final release-gate artifact;
 - the App directory, Info plist, and daemon modes were `0755`, `0644`, and `0755`.
 
 ## Final unregister proof

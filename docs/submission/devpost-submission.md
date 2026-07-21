@@ -210,7 +210,8 @@ and source-build instructions are provided in the repository.
   <https://github.com/hangglider5/agent-ground-control/releases/tag/v0.1.0-build-week>
 - Evaluation DMG SHA-256:
   `83d621ce867eb93faecb2632535ee3c79a7eda3e8fe7b6fe00c23823fdc14d0b`
-- Demo video (public, under three minutes, with audio): `[PUBLIC_YOUTUBE_VIDEO_URL]`
+- Demo video (public, under three minutes, with audio): publication pending the final real-screen
+  recording and YouTube upload; add the public URL before submission.
 - Installation and judge guide:
   <https://github.com/hangglider5/agent-ground-control/blob/main/docs/testing/judge-guide.md>
 - Test and release evidence:
@@ -219,7 +220,8 @@ and source-build instructions are provided in the repository.
   <https://raw.githubusercontent.com/hangglider5/agent-ground-control/main/assets/design/agent-ground-control/architecture-v2.png>
 - Codex collaboration record:
   <https://github.com/hangglider5/agent-ground-control/blob/main/docs/build-week/codex-collaboration.md>
-- Codex `/feedback` Session ID: `[PASTE_THE_REAL_FEEDBACK_SESSION_ID_HERE]`
+- Codex `/feedback` Session ID: generate it from the primary implementation task and add it
+  verbatim before submission.
 
 Do not substitute a task UUID, thread URL, or invented value for the `/feedback` Session ID. Run
 `/feedback` in the Codex task where the largest share of core functionality was implemented,

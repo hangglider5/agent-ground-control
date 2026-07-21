@@ -10,7 +10,7 @@
 
 ## Product acceptance
 
-- [x] Full warning-as-error release gate passes twice from final distribution commit `db33b80`.
+- [x] Full warning-as-error release gate passes twice against the final evaluation distribution snapshot.
 - [x] Codex, OpenClaw, and Hermes capability/fallback labels are visible and truthful.
 - [x] Demo Lab complete-suite teardown leaves no fixture process, port, socket, or temp root.
 - [x] Privacy persistence acceptance and sanitized runtime network evidence pass.
