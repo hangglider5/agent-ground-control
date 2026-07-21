@@ -8,7 +8,7 @@ running.”
 
 ## 0:20–0:55 — Orphan browser detection
 
-Start the no-account Demo Lab suite. Open the orphan browser Run and point to the real inert
+Select **Start simulated suite** in the no-account Demo Lab. Open the orphan browser Run and point to the real inert
 process and its orphan Finding.
 
 ## 0:55–1:25 — Ownership evidence

@@ -3,6 +3,7 @@ import DemoLab
 import Foundation
 import GroundControlModel
 import Network
+import SystemSupport
 
 @main
 struct AgentFixtureMain {
@@ -25,10 +26,7 @@ struct AgentFixtureMain {
             port: nil
         )
 
-        let fixtureExecutableURL = URL(
-            fileURLWithPath: CommandLine.arguments[0],
-            relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        ).standardizedFileURL
+        let fixtureExecutableURL = ExecutableLocation.current
         let browserExecutableURL = fixtureExecutableURL.deletingLastPathComponent()
             .appendingPathComponent("agent-browser")
         guard FileManager.default.isExecutableFile(atPath: browserExecutableURL.path) else {
