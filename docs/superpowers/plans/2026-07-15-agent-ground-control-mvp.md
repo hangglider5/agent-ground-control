@@ -1758,7 +1758,7 @@ git commit -m "feat: close preview-confirm-cleanup loop"
 - Modifies: `ScanCoordinator` merges reduced identity observations before graph construction.
 
 **Pinned-source safety override (2026-07-16):**
-- Evidence: `/Users/kennyliang/CodexProjects/OpenAI Build Week/agent-ground-control-references/UPSTREAM_COMPATIBILITY_AUDIT.md`.
+- Evidence: the sibling reference checkout's `UPSTREAM_COMPATIBILITY_AUDIT.md`.
 - Pins: Codex `800715d201651a2a07c2706dca10400109dae3d3`; OpenClaw `a14fad5ff8091435a19c9fa2392ecd921f1bd19e`; Hermes Agent `f8b6d381e2f8e8b2cf84ac0e9e628ea062a173e3`.
 - Codex app-server is not observer-safe at the pin: initialization auto-subscribes connections to new threads, content-bearing notifications/requests cannot be fully disabled, and ordinary `clientInfo.name` mutates process-global originator metadata. The MVP must not connect or initialize it.
 - OpenClaw status JSON is nested. Only `gateway status --json --no-probe` is within the identity-only boundary, and only through a directly observed exact `openclaw` executable identity. Observed Node processes, wrappers, PATH-only candidates, general `gateway probe`, auth, SSH, and discovery are fail-closed.

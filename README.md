@@ -2,6 +2,8 @@
 
 > **See what your agents left running.**
 
+![Agent Ground Control ownership graph](assets/submission/devpost-thumbnail.png)
+
 Agent Ground Control is a macOS-first developer tool for people who run Codex, OpenClaw, and
 Hermes Agent heavily. The native menu bar app and `agentctl` CLI attribute local processes,
 loopback ports, LaunchAgents, browsers, and worktrees to agent Runs. They surface actionable
@@ -11,21 +13,32 @@ The MVP supports **macOS 14 or later on Apple Silicon**. Intel is outside the su
 It requires no root access, account, API key, model API, kernel extension, system extension, or
 non-loopback network access.
 
-## Install the DMG
+## Install the Build Week evaluation DMG
+
+The submitted DMG is an **ad-hoc signed evaluation build**, not a Developer ID-signed or
+notarized production release. It is the exact package exercised by the release gate and final
+installed-app smoke test. Verify its SHA-256 against the checksum published with the GitHub
+Release before opening it.
 
 1. Open `dist/Agent-Ground-Control.dmg`.
 2. Drag **Agent Ground Control.app** to `/Applications`.
 3. Open the app from `/Applications`.
-4. Open **Inspector → Settings**, choose **Enable automatic daemon startup**, and approve Agent
+4. If macOS says that the developer cannot be verified, choose **Done**, open **System Settings →
+   Privacy & Security**, scroll to **Security**, and choose **Open Anyway** for Agent Ground
+   Control. Authenticate and confirm **Open**. Only do this after verifying the release checksum.
+   This is [Apple's documented override path](https://support.apple.com/guide/mac-help/mh40616/mac)
+   for software from an unidentified developer.
+5. Open **Inspector → Settings**, choose **Enable automatic daemon startup**, and approve Agent
    Ground Control under **System Settings → General → Login Items** if macOS requests approval.
-5. Return to Settings and confirm that the daemon status is Enabled before starting Demo Lab.
+6. Return to Settings and confirm that the daemon status is Enabled before starting Demo Lab.
 
 When replacing an earlier build, if Settings shows Enabled but the daemon remains unavailable,
 choose **Disable automatic daemon startup** and then enable it again. Apple recommends
 unregistering and re-registering an `SMAppService` when its helper executable changes.
 
-The local development artifact is ad-hoc signed. A public submission must be Developer ID signed,
-notarized, stapled, and verified before distribution.
+The evaluation build requires no Apple Developer account and is supplied for free hackathon
+testing. A future general-public release should be Developer ID signed, notarized, stapled, and
+Gatekeeper-verified; those production-distribution credentials are not claimed here.
 
 The shipped CLI is available at either path:
 
@@ -33,6 +46,17 @@ The shipped CLI is available at either path:
 '/Applications/Agent Ground Control.app/Contents/Resources/agentctl' status --json
 dist/bin/agentctl status --json
 ```
+
+## Uninstall the evaluation build
+
+1. In **Demo Lab**, stop the complete suite if it is running.
+2. In **Inspector → Settings**, choose **Disable automatic daemon startup** and confirm that the
+   LaunchAgent is not registered.
+3. To remove stored snapshots, findings, plans, and receipts, use **Settings → Reset local data**
+   before deleting the app. This reset does not stop or delete unrelated agent processes or files.
+4. Quit Agent Ground Control and move `/Applications/Agent Ground Control.app` to Trash.
+
+Do not delete the app while its LaunchAgent is still registered.
 
 ## Exact CLI grammar
 
@@ -65,6 +89,8 @@ Demo Lab needs no Codex, OpenClaw, or Hermes account. In **Inspector → Demo La
 
 Stop Demo Lab from the same screen when finished. The judge workflow is
 [docs/testing/judge-guide.md](docs/testing/judge-guide.md).
+
+![Real Demo Lab orphan-browser evidence in the Inspector](artifacts/task-9/agent-ground-control-inspector-dark.png)
 
 ## Architecture and safety boundary
 

@@ -31,7 +31,10 @@ Fresh packaged-idle evidence on 2026-07-20 used 300 one-second samples per run:
 - [ ] Devpost submission links, screenshots, and video URL are final.
 - [ ] `/feedback` has returned the Codex Session ID for the core implementation task.
 
-Unchecked items are remaining distribution or submission blockers. The final package completed
-an installed `SMAppService` register/run/unregister smoke on 2026-07-20; the detailed evidence is
-in [smappservice-smoke-2026-07-20.md](smappservice-smoke-2026-07-20.md). A clean install on a Mac
+Unchecked Developer ID, notarization, and clean-install items are production-distribution
+follow-ups, not claims made for the ad-hoc signed Build Week evaluation build. The public
+repository, Devpost assets, and `/feedback` Session ID remain submission blockers. The final
+package completed an installed `SMAppService` register/run/unregister smoke on 2026-07-20; the
+detailed evidence is in
+[smappservice-smoke-2026-07-20.md](smappservice-smoke-2026-07-20.md). A clean install on a Mac
 without prior Background Task Management history remains unchecked.

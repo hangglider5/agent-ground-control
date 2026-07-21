@@ -2,17 +2,22 @@
 
 Use only the submitted DMG, shipped app, and shipped `agentctl`. Do not run SwiftPM commands.
 
-## 0:00–1:30 — Install and approve
+## 0:00–1:30 — Install and approve the evaluation build
 
 1. Open `Agent-Ground-Control.dmg` and drag **Agent Ground Control.app** to `/Applications`.
 2. Open the app.
-3. In **Inspector → Settings**, select **Enable automatic daemon startup**.
-4. If macOS requests it, approve Agent Ground Control in
+3. This Build Week test build is ad-hoc signed rather than Developer ID signed or notarized. If
+   macOS says that the developer cannot be verified, choose **Done**, open **System Settings →
+   Privacy & Security**, scroll to **Security**, choose **Open Anyway** for Agent Ground Control,
+   authenticate, and confirm **Open**. Verify the published SHA-256 checksum first.
+4. In **Inspector → Settings**, select **Enable automatic daemon startup**.
+5. If macOS requests it, approve Agent Ground Control in
    **System Settings → General → Login Items**.
-5. Confirm Settings shows the daemon as Enabled and the snapshot as connected.
+6. Confirm Settings shows the daemon as Enabled and the snapshot as connected.
 
-If the final submission is not Developer ID signed and notarized, stop: the distribution release
-gate is incomplete.
+This evaluation path is intentionally separate from a future Developer ID-signed and notarized
+general-public release. No Apple Developer account, Agent account, API key, or rebuild is needed
+for the submitted test flow.
 
 ## 1:30–3:00 — Start the deterministic suite
 
