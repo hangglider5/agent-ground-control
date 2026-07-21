@@ -160,7 +160,8 @@ and a clean-install test on a Mac with no prior Background Task Management histo
   <https://github.com/hangglider5/agent-ground-control/releases/tag/v0.1.0-build-week>
 - Evaluation DMG SHA-256:
   `f523cc657af49535b502fdfa5d52628bddfbe18e3ff26bcde02d96f70d80fe9c`
-- Demo video (public, under three minutes, with audio): add the public video URL before submission.
+- Demo video (public, under three minutes, with audio):
+  <https://youtu.be/-nUVI6abenU>
 - Installation and judge guide:
   <https://github.com/hangglider5/agent-ground-control/blob/main/docs/testing/judge-guide.md>
 - Test and release evidence:
