@@ -18,10 +18,10 @@ notifications, and menu-bar apps before export.
 |---|---|---|
 | 0:00–0:14 | VideoZero auxiliary opening | Use generated 2D nodes only; no simulated app UI. Hard-cut from the held title card into the real macOS menu bar. |
 | 0:14–0:30 | Real menu-bar popover | Clean desktop background. Show the attention count, runtime list, and **Open Inspector**. |
-| 0:30–0:50 | Real Demo Lab | Start the complete suite. Keep the pointer still while scenarios populate. |
+| 0:30–0:50 | Real Demo Lab | Select **Start simulated suite**. Keep the pointer still while scenarios populate. |
 | 0:50–1:18 | Real orphan-browser Inspector | Show classification, process/port ownership evidence, confidence, and provenance. Avoid lingering on generated UUIDs. |
 | 1:18–1:40 | Real refusal states | Preview the dirty-worktree cleanup and show that no token is issued; then show Adapter timeout as Unknown/degraded. |
-| 1:40–2:12 | Real UI + CLI parity | Place Inspector and Terminal side by side. Run the shipped `agentctl … --dry-run --json`, compare plan IDs/operations, then confirm once. |
+| 1:40–2:12 | Real UI + CLI parity | Place Inspector and Terminal side by side. Run the shipped `agentctl … --dry-run --json`, compare the shared snapshot, resources, blockers, and ordered operations, then confirm once. Do not claim the current UI exposes IDs that are only visible in CLI/Receipts. |
 | 2:12–2:30 | Real post-state + receipt | Show the resource gone after post-scan, open the immutable receipt, and briefly show token reuse failing. |
 | 2:30–2:45 | English architecture graphic | Animate or pan across App/CLI → private socket → unprivileged daemon → native evidence → graph/rules → safety gate. |
 | 2:45–2:55 | Real product end card | Product name, promise, repository URL, “Built with Codex + GPT-5.6”, and “No runtime LLM”. |
@@ -92,14 +92,23 @@ no fake UI, terminal output, metrics, logos, or generated audio.
 The approved narration was synthesized as a voice-only WAV with the understated **Smooth Dev**
 English voice. No avatar or generated product UI is used.
 
-- Local file: `dist/video/agent-ground-control-heygen-voiceover.wav`
-- Duration: 155.193469 seconds
-- SHA-256: `6ced77c5ac22049d29e7a774e818488312b5b48eba284610686632a7478f4235`
+- Edit master: `dist/video/agent-ground-control-voiceover-master-normalized.wav`
+- Timed captions: `dist/video/agent-ground-control-en.srt`
+- Duration: 155.193479 seconds
+- Loudness: -16.0 LUFS integrated; -3.2 dBFS true peak
+- SHA-256: `e33e1bc1137793a81b860978a3dd940f50a0bb5546fb1dcf20f6dfb16c98b669`
 
 The duration fits the 2:45–2:55 edit when narration begins over the VideoZero opening and the
 final title card holds after the last spoken line. If the voice sounds less credible than a clean
 human read in the rough cut, replace it; do not mix two narrator identities. A stock presenter is
 not required and should not be added.
+
+### English video graphics
+
+- Architecture: `assets/design/agent-ground-control/architecture-en-video.png` (1600×900)
+- Editable architecture source: `assets/design/agent-ground-control/architecture-en-video.html`
+- End card: `assets/submission/video-end-card.png` (1600×900)
+- Editable end-card source: `assets/submission/video-end-card.html`
 
 ## Export acceptance
 
